@@ -260,9 +260,12 @@ def build_ui_overlays_header(out_dir: Path):
     wp_patched_step1 = wp_mod.patch_wallpaper_plist_to_any(wp_orig_bytes)
     wp_dict = plistlib.loads(wp_patched_step1)
     wp_dict["logicalScreenClass"] = "any"
+    wp_dict.pop("productTypes", None)
+    wp_dict.pop("unsupportedProductTypes", None)
     wp_bytes = plistlib.dumps(wp_dict, fmt=plistlib.FMT_BINARY)
     wp_check = plistlib.loads(wp_bytes)
-    assert wp_check["screenClass"] == "any" and wp_check["logicalScreenClass"] == "any"
+    assert (wp_check["screenClass"] == "any" and wp_check["logicalScreenClass"] == "any"
+            and "productTypes" not in wp_check and "unsupportedProductTypes" not in wp_check)
 
     # 2. AG-8 Part 2: Empty AVCaptureSession.plist
     av_bytes = av_mod.build_empty_avcapture_session_plist()

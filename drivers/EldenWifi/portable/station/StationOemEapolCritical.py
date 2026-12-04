@@ -97,6 +97,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '        if(sent)netQueuePop(tx_queue,true);unlock();if(!sent)return;',
         '        if(sent){const bool was_eapol=f->eapol;netQueuePop(tx_queue,true);unlock();if(was_eapol)return;}else{unlock();return;}',
     ))
+    edits.append((
+        '        if(f->eapol&&live&&!dp.txReady){unlock();return;}',
+        '        if(f->eapol&&live&&(!dp.txReady||!tx_ready_ms||rx_now-tx_ready_ms<150ull)){unlock();return;}',
+    ))
     if oem_target_pdev or oem_tcl_v1:
         dp_state = 'static Dp dp;'
         begin = '        sta.note=sta_notice;sta.report=station_report;sta.ctx=owner_io.owner;staBegin(sta,o,environment,now);'
@@ -215,7 +219,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const bool settle=!tx_ready_ms||(rx_now-tx_ready_ms<350);
+            const bool settle=!tx_ready_ms;
             const bool waiting_m2=last_m1_ms&&dp.st.txEapol==m1_tx_mark&&(rx_now-last_m1_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&last_m1_ms&&(rx_now-last_m1_ms<4000ull);
             const uint64_t m1_guard=4000ull;
@@ -231,6 +235,51 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         uint32_t facts[]={kind.message,eapol_bytes,(uint32_t)dp.txReady,(uint32_t)sta.vdevUp};diag_line("EAPOL_RX message/bytes/TXready/up",facts,4);
         if(n)(void)send_message(session,message,n);"""
     edits.append((rx_old,rx_new))
+    edits.append((
+        '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp){',
+        '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp||what==kStaRepDisconnect){',
+    ))
+    edits.append((
+        '    if(error)push_reply(request.seq,request.type,-error);\n    netWipeRequest(request);unlock();return error;',
+        '    const bool was_eapol_req=request.kind==kNetReqEapol;\n'
+        '    const uint32_t eapol_req_v[]={request.generation,request.pduLength,(uint32_t)snapshot.state,(uint32_t)error};\n'
+        '    if(error)push_reply(request.seq,request.type,-error);\n'
+        '    netWipeRequest(request);unlock();\n'
+        '    if(was_eapol_req)diag_line("EAPOL_PORT_RX gen/len/state/err",eapol_req_v,4);\n'
+        '    return error;',
+    ))
+    edits.append((
+        '    if(staFinished(sta)&&sta.error&&!network_notified){\n'
+        '        network_notified=1;notice(sta.failedStep,"station ended with a protocol failure");\n'
+        '        if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);\n'
+        '    }',
+        '    static uint32_t rejoin_tries;static uint64_t rejoin_at,rejoin_rev;\n'
+        '    if(sta.authorized||join_revision!=rejoin_rev){rejoin_tries=0;rejoin_at=0;rejoin_rev=join_revision;}\n'
+        '    if(staFinished(sta)&&!sta.authorized&&!sta.stopAsked&&!stopping&&!disabled&&rejoin_tries<3u){\n'
+        '        if(!rejoin_at){rejoin_at=now+1500ull;}\n'
+        '        else if(now>=rejoin_at){\n'
+        '            uint32_t new_gen=0;bool armed=false;\n'
+        '            lock();\n'
+        '            if(profile_set&&control_session&&!profile_pending&&!leave_pending){\n'
+        '                ++generation;if(!generation)++generation;\n'
+        '                new_gen=generation;\n'
+        '                profile_pending=true;profile_sent=false;profile_offered=false;profile_ready=false;\n'
+        '                link_sent=false;authorize_pending=false;netKeysReset(keys);group_completed=false;\n'
+        '                armed=true;\n'
+        '            }\n'
+        '            unlock();\n'
+        '            if(armed){\n'
+        '                ++rejoin_tries;rejoin_at=0;\n'
+        '                const uint32_t rv[]={rejoin_tries,new_gen,(uint32_t)sta.disconnect,sta.disconnectReason};\n'
+        '                diag_line("REJOIN_ARM tries/gen/disc/reason",rv,4);\n'
+        '            }else{rejoin_at=now+500ull;}\n'
+        '        }\n'
+        '    }else{rejoin_at=0;}\n'
+        '    if(staFinished(sta)&&sta.error&&!network_notified){\n'
+        '        network_notified=1;notice(sta.failedStep,"station ended with a protocol failure");\n'
+        '        if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);\n'
+        '    }',
+    ))
     edits.append((
         '}else if(live&&sta.authorized&&callbacks.rx){callbacks.rx(frame,bytes);}',
         '}else if(live&&sta.authorized&&callbacks.rx){\n'

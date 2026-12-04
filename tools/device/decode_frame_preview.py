@@ -7,7 +7,7 @@ from PIL import Image
 # This bounds IDs only; session, complete rows and CRC still qualify each image.
 MAX_PREVIEW_ID=12
 
-def _decode_segment(data,session):
+def _decode_segment(data,session,max_preview_id=MAX_PREVIEW_ID):
     frames={}
     # Status responses use a separate USB reply path and may land between two
     # chunks of a log row. Remove only the complete, session-bound control frame;
@@ -18,7 +18,7 @@ def _decode_segment(data,session):
     # Explicit command acknowledgements share the same reply endpoint and
     # can also split a pixel row. Remove only complete matching-session ACKs;
     # row extents and the complete image CRC still have to validate.
-    ack=r'\r?\nELDEN ACK (?:HOME|TAP_SETTINGS|SWIPE_UP|FASTBOOT|CHARGE) session='+re.escape(session)+r'[^\r\n]*\r?\n'
+    ack=r'\r?\nELDEN ACK (?:HOME|TAP_SETTINGS|SWIPE_UP|TAP|SWIPE|FRAME|FASTBOOT|CHARGE) session='+re.escape(session)+r'[^\r\n]*\r?\n'
     text=re.sub(ack,'',text)
     if not text.endswith('\n'):
         text=text.rsplit('\n',1)[0] if '\n' in text else ''
@@ -27,7 +27,7 @@ def _decode_segment(data,session):
         if m:
             token,ident,source=m.groups();ident=int(ident)
             if token!=session:raise ValueError('Preview session mismatch')
-            if not 1<=ident<=MAX_PREVIEW_ID or ident in frames:raise ValueError('Duplicate or unexpected frame')
+            if not 1<=ident<=max_preview_id or ident in frames:raise ValueError('Duplicate or unexpected frame')
             frames[ident]=dict(session=token,source_frame=int(source),rows={},end=None)
             continue
         m=re.fullmatch(r'ELDEN_FRAME_ROW id=(\d+) y=(\d+) hex=([0-9a-f]+)',line)
@@ -53,11 +53,11 @@ def _decode_segment(data,session):
         output.append((ident,f,raw))
     return output
 
-def decode(data,session,discontinuities=()):
+def decode(data,session,discontinuities=(),max_preview_id=MAX_PREVIEW_ID):
     offsets=list(discontinuities)
     if any(type(x) is not int or x<0 or x>len(data) for x in offsets) or offsets!=sorted(offsets):
         raise ValueError('Invalid capture discontinuities')
-    if not offsets:return _decode_segment(data,session)
+    if not offsets:return _decode_segment(data,session,max_preview_id=max_preview_id)
     boundaries=[0,*sorted(set(offsets)),len(data)];result=[];seen=set()
     for i,(start,end) in enumerate(zip(boundaries,boundaries[1:])):
         part=data[start:end]
@@ -67,7 +67,7 @@ def decode(data,session,discontinuities=()):
             begin=re.search(rb'(?m)^ELDEN_FRAME_BEGIN ',part)
             if begin is None:continue
             part=part[begin.start():]
-        for frame in _decode_segment(part,session):
+        for frame in _decode_segment(part,session,max_preview_id=max_preview_id):
             if frame[0] in seen:raise ValueError('Repeated frame across transport segments')
             seen.add(frame[0]);result.append(frame)
     return result
@@ -76,6 +76,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('log',type=Path)
     p.add_argument('--expect-session',required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--metadata',type=Path,help='logger JSON; defaults to the adjacent capture JSON when present')
+    p.add_argument('--max-preview-id',type=int,default=MAX_PREVIEW_ID,help='maximum accepted preview id (use 64 for elden-ui-replay=1)')
     a=p.parse_args();a.output.mkdir(parents=True,exist_ok=True);report=[]
     data=a.log.read_bytes();gaps=[]
     metadata=a.metadata or (a.log.with_suffix('.json') if a.log.with_suffix('.json').is_file() else None)
@@ -84,7 +85,7 @@ def main():
         if meta.get('candidate_session')!=a.expect_session:raise ValueError('Metadata session differs')
         if meta.get('raw_sha256') and meta['raw_sha256']!=hashlib.sha256(data).hexdigest():raise ValueError('Metadata raw hash differs')
         gaps=[x['offset'] for x in meta.get('discontinuities',[])]
-    for ident,frame,raw in decode(data,a.expect_session,gaps):
+    for ident,frame,raw in decode(data,a.expect_session,gaps,max_preview_id=a.max_preview_id):
         image=Image.new('RGB',(238,380))
         image.putdata([(((v>>11)&31)*255//31,((v>>5)&63)*255//63,(v&31)*255//31) for v, in struct.iter_unpack('<H',raw)])
         path=a.output/f'frame-{ident}.png';image.save(path)

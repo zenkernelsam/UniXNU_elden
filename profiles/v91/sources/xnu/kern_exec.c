@@ -7238,6 +7238,10 @@ volatile int native_gpu_addon2_stage = 0;
 volatile int native_gpu_addon2_status = -1;
 volatile int native_gpu_addon3_stage = 0;
 volatile int native_gpu_addon3_status = -1;
+volatile int native_gpu_addon4_stage = 0;
+volatile int native_gpu_addon4_status = -1;
+volatile int native_gpu_addon5_stage = 0;
+volatile int native_gpu_addon5_status = -1;
 static void
 native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
@@ -7528,6 +7532,25 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
 	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
+	/* J317 / iPad8,1 (834w-1112h@2x~ipad) default iPadOS 17 wallpaper Background + Floating layers with PNG images in place
+	 * of HEIC (no hardware HEVC decoder). Placed before native_gpu_addon3 to preserve Phase15LaunchSource.py tail anchor.
+	 * Missing source dirs safely return ENOENT without panicking. Pure-scalar ARM64, zero FP/SIMD. */
+	static const char wp834_bg_source[] = "/private/var/ngpu/wallpaper-834-bg",
+	    wp834_bg_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+	    "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca";
+	native_gpu_addon_mount(p, scratch, 0x800, wp834_bg_source, sizeof(wp834_bg_source), wp834_bg_point, sizeof(wp834_bg_point),
+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+	    "7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca/index.xml",
+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+	    "7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca/main.caml", &native_gpu_addon4_stage, &native_gpu_addon4_status);
+	static const char wp834_fg_source[] = "/private/var/ngpu/wallpaper-834-fg",
+	    wp834_fg_point[] = "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+	    "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca";
+	native_gpu_addon_mount(p, scratch, 0x800, wp834_fg_source, sizeof(wp834_fg_source), wp834_fg_point, sizeof(wp834_fg_point),
+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+	    "7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca/index.xml",
+	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+	    "7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca/main.caml", &native_gpu_addon5_stage, &native_gpu_addon5_status);
 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",

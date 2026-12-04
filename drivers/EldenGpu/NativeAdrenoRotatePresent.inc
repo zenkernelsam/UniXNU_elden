@@ -360,6 +360,13 @@ extern "C" int elden_gpu_rotate_present(
     IOMemoryDescriptor *deferredDesc = nullptr;
     IOReturn rc = kIOReturnSuccess;
 
+    struct EldenPresentWaitGuard {
+        bool active;
+        EldenPresentWaitGuard() : active(true) { __atomic_fetch_add(&gEldenPresentWaiting, 1u, __ATOMIC_ACQ_REL); }
+        void release() { if (active) { active = false; __atomic_fetch_sub(&gEldenPresentWaiting, 1u, __ATOMIC_ACQ_REL); } }
+        ~EldenPresentWaitGuard() { release(); }
+    } presentGuard;
+
     const uint64_t tEnter = g.clock.now_us(g.clock.cookie);
     IOLockLock(g.lock);
     const uint64_t tLocked = g.clock.now_us(g.clock.cookie);
@@ -372,6 +379,25 @@ extern "C" int elden_gpu_rotate_present(
         srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
         &deferredMemIdx, &deferredDesc);
     const uint64_t tMapped = g.clock.now_us(g.clock.cookie);
+    /* Wave 28l: drain prior VM outside g.lock in table_mode_==1 so neither present nor user submits hold g.lock across waitAll(). */
+    if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
+        const uint64_t drainBegan = g.clock.now_us(g.clock.cookie);
+        while (!g.ring->poisoned()) {
+            (void)g.submit->retireCompleted();
+            if (!g.submit->outstanding()) break;
+            const uint64_t elapsed = g.clock.now_us(g.clock.cookie) - drainBegan;
+            if (elapsed >= 200000ULL) break;
+            const uint32_t drainFence = g.ring->lastSubmitted();
+            IOLockUnlock(g.lock);
+            eldenWaitFenceOutsideLock(drainFence, 200000ULL - elapsed);
+            IOLockLock(g.lock);
+            if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned() || !gRotatePresent.ready) {
+                rc = kIOReturnNotReady;
+                break;
+            }
+        }
+    }
+    const uint64_t tDrained = g.clock.now_us(g.clock.cookie);
     if (!rc) {
         uint32_t *ibWords = static_cast<uint32_t *>(gRotatePresent.ibMem.mapping());
         const size_t wordCount = eldenBuildA830RotateBlitIb(
@@ -382,11 +408,15 @@ extern "C" int elden_gpu_rotate_present(
         g.submit->nextPriority(0);
         rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
         g.submit->nextPriority(-1);
-        if (!rc && srcSlot < EldenGpuRotatePresentState::kSrcSlots)
-            gRotatePresent.slots[srcSlot].lastFence = fence;
+        if (!rc) {
+            gEldenLastSubmitVm = gRotatePresent.vm->vm();
+            if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
+                gRotatePresent.slots[srcSlot].lastFence = fence;
+        }
     }
     const uint64_t tSubmitted = g.clock.now_us(g.clock.cookie);
     IOLockUnlock(g.lock);
+    presentGuard.release();
 
     /* Release evicted/duplicate descriptor memory outside g.lock, then return spare pool slot. */
     if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
@@ -404,19 +434,28 @@ extern "C" int elden_gpu_rotate_present(
         return rc;
     }
 
-    /* Wait outside g.lock (same pattern as NativeAdrenoMethodWaitFence), bounded 200 ms. */
+    /* Wave 28l: lock-free hardware fence poll outside g.lock (bounded 200 ms). Once HW fence retires,
+     * CCU_CLEAN_COLOR + CP_WAIT_FOR_IDLE have already flushed dst to DRAM; use TryLock for immediate
+     * job retirement, deferring to next retireCompleted() if g.lock is momentarily busy. */
     const uint64_t began = g.clock.now_us(g.clock.cookie);
     const uint64_t timeoutUs = 200000ULL;
     rc = kIOReturnTimeout;
     for (;;) {
         const uint64_t waited = g.clock.now_us(g.clock.cookie) - began;
-        if (waited >= timeoutUs || !fencePending(fence)) {
-            IOLockLock(g.lock);
-            rc = g.submit->wait(fence, &g.clock, 0);
-            IOLockUnlock(g.lock);
-            if (rc != kIOReturnTimeout || waited >= timeoutUs) break;
+        if (!eldenRingFencePending(fence)) {
+            if (g.ring->poisoned()) {
+                IOLockLock(g.lock);
+                rc = g.submit->wait(fence, &g.clock, 0);
+                IOLockUnlock(g.lock);
+            } else if (IOLockTryLock(g.lock)) {
+                rc = g.submit->wait(fence, &g.clock, 0);
+                IOLockUnlock(g.lock);
+            } else {
+                rc = kIOReturnSuccess;
+            }
+            break;
         }
-        if (!g.clock.idle || g.clock.idle(g.clock.cookie)) {
+        if (waited >= timeoutUs || !g.clock.idle || g.clock.idle(g.clock.cookie)) {
             IOLockLock(g.lock);
             rc = g.submit->wait(fence, &g.clock, 0);
             IOLockUnlock(g.lock);
@@ -435,10 +474,11 @@ extern "C" int elden_gpu_rotate_present(
     const uint64_t totalUs = tDone - tEnter;
     if (totalUs > 2000ULL && gRotatePresent.spikeLogCount < 32u) {
         ++gRotatePresent.spikeLogCount;
-        IOLog("ELDEN_GPU_PRESENT spike total_us=%llu lock_us=%llu map_us=%llu submit_us=%llu wait_us=%llu miss=%u evict=%u fence=%u\n",
+        IOLog("ELDEN_GPU_PRESENT spike total_us=%llu lock_us=%llu map_us=%llu drain_us=%llu submit_us=%llu wait_us=%llu miss=%u evict=%u fence=%u\n",
             (unsigned long long)totalUs, (unsigned long long)(tLocked - tEnter),
-            (unsigned long long)(tMapped - tLocked), (unsigned long long)(tSubmitted - tMapped),
-            (unsigned long long)(tDone - tSubmitted), (unsigned)mapMiss, (unsigned)mapEvict, fence);
+            (unsigned long long)(tMapped - tLocked), (unsigned long long)(tDrained - tMapped),
+            (unsigned long long)(tSubmitted - tDrained), (unsigned long long)(tDone - tSubmitted),
+            (unsigned)mapMiss, (unsigned)mapEvict, fence);
     }
 
     ++gRotatePresent.submittedCount;

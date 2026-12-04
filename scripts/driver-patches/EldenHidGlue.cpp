@@ -39,6 +39,10 @@ static unsigned touchSinkGeneration;
 static unsigned digitizerPublished;
 static unsigned buttonBuiltInPublished;
 static unsigned hidStopRequested,guardRunning,tapPending,tapAttempted,swipeAttempted;
+static unsigned rpcTouchBudgetUsed;
+static const unsigned kEldenUiRpcMaxActions=24u;
+struct EldenUiRpcParams { unsigned x1,y1,x2,y2,used; bool isSwipe; };
+static EldenUiRpcParams rpcTouchParams;
 #endif
 static IOLock *sinkLock;
 static void (*touchSink)(void *);
@@ -348,6 +352,59 @@ static void swipeWorker(void *,wait_result_t){
     if(!error&&!release&&elden_preview_after_input)elden_preview_after_input();
     __atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());
 }
+// Bounded arbitrary-coordinate software touch RPC for elden-ui-replay=1 only.
+// Reuses elden_touch_hid_publish(); never touches physical SPI or DMA routes.
+static void rpcTouchWorker(void *,wait_result_t){
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const EldenUiRpcParams p=rpcTouchParams;
+    char line[220];
+    if(!p.isSwipe){
+        int down=-1,up=-1;
+        if(!__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)){
+            elden_nvt_frame f={};f.count=1;f.contacts[0].id=0;
+            f.contacts[0].x=(uint16_t)p.x1;f.contacts[0].y=(uint16_t)p.y1;f.contacts[0].width=1;
+            down=elden_touch_hid_publish(&f);IOSleep(100);
+            elden_nvt_frame empty={};up=elden_touch_hid_publish(&empty);
+            if(!down&&!up&&elden_preview_after_input)elden_preview_after_input();
+        }
+        snprintf(line,sizeof(line),"\nELDEN_UI_REPLAY tap x=%u y=%u down=%d up=%d used=%u/%u source=software\n",
+            p.x1,p.y1,down,up,p.used,kEldenUiRpcMaxActions);say(line);
+    }else{
+        int error=0;unsigned sent=0;
+        for(unsigned step=0;step<25;++step){
+            if(__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)){error=-4;break;}
+            int32_t sx=(int32_t)p.x1+((int32_t)p.x2-(int32_t)p.x1)*(int32_t)step/24;
+            int32_t sy=(int32_t)p.y1+((int32_t)p.y2-(int32_t)p.y1)*(int32_t)step/24;
+            elden_nvt_frame f={};f.count=1;f.contacts[0].id=0;
+            f.contacts[0].x=(uint16_t)sx;f.contacts[0].y=(uint16_t)sy;f.contacts[0].width=1;
+            error=elden_touch_hid_publish(&f);if(error)break;++sent;IOSleep(16);
+        }
+        elden_nvt_frame empty={};int release=elden_touch_hid_publish(&empty);
+        snprintf(line,sizeof(line),"\nELDEN_UI_REPLAY swipe x1=%u y1=%u x2=%u y2=%u sent=%u error=%d release=%d used=%u/%u source=software\n",
+            p.x1,p.y1,p.x2,p.y2,sent,error,release,p.used,kEldenUiRpcMaxActions);say(line);
+        if(!error&&!release&&elden_preview_after_input)elden_preview_after_input();
+    }
+    __atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());
+}
+static int eldenHidQueueUiRpc(unsigned x1,unsigned y1,unsigned x2,unsigned y2,bool isSwipe){
+    if(x1>32767u||y1>32767u||x2>32767u||y2>32767u)return -5;
+    unsigned enabled=0;PE_parse_boot_argn("elden-ui-replay",&enabled,sizeof(enabled));
+    if(enabled!=1||!elden_touch_hid_ready()||!__atomic_load_n(&digitizerPublished,__ATOMIC_ACQUIRE)||
+       __atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)||native_touch_count||
+       native_owner_data_status||!elden_init_exec_accepted)return -1;
+    if(!__sync_bool_compare_and_swap(&tapPending,0u,1u))return -4;
+    unsigned used=0;
+    for(;;){
+        unsigned cur=__atomic_load_n(&rpcTouchBudgetUsed,__ATOMIC_ACQUIRE);
+        if(cur>=kEldenUiRpcMaxActions){__atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);return -2;}
+        if(__sync_bool_compare_and_swap(&rpcTouchBudgetUsed,cur,cur+1u)){used=cur+1u;break;}
+    }
+    rpcTouchParams={x1,y1,x2,y2,used,isSwipe};
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    thread_t thread=nullptr;
+    if(kernel_thread_start(rpcTouchWorker,nullptr,&thread)!=KERN_SUCCESS){__atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);return -3;}
+    thread_deallocate(thread);return 0;
+}
 #endif
 extern "C" int elden_hid_request_settings_tap(void){
 #if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
@@ -377,6 +434,20 @@ extern "C" int elden_hid_request_swipe_up(void){
     thread_deallocate(thread);return 0;
 #else
     return -1;
+#endif
+}
+extern "C" int elden_hid_request_tap(unsigned x,unsigned y){
+#if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
+    return eldenHidQueueUiRpc(x,y,x,y,false);
+#else
+    (void)x;(void)y;return -1;
+#endif
+}
+extern "C" int elden_hid_request_swipe(unsigned x1,unsigned y1,unsigned x2,unsigned y2){
+#if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
+    return eldenHidQueueUiRpc(x1,y1,x2,y2,true);
+#else
+    (void)x1;(void)y1;(void)x2;(void)y2;return -1;
 #endif
 }
 extern "C" int elden_hid_request_stop(void){

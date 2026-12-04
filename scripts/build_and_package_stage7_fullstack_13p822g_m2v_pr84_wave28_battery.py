@@ -144,6 +144,7 @@ BUILTIN_KERNEL_ARGS = [
     "elden-wlan-power",
     "elden-pcie-full-on",
     "elden-wcn-power=4",
+    "sheng-staged-apps=1",
 ]
 BUILTIN_BOOT_ARGS_STR = " ".join(BUILTIN_KERNEL_ARGS)
 BUILTIN_BOOT_ARG_KEYS = {t.partition("=")[0] for t in BUILTIN_KERNEL_ARGS}

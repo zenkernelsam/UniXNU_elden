@@ -416,12 +416,9 @@ bindfs_vfs_getattr(struct mount * mp, struct vfs_attr * vfap, vfs_context_t ctx)
 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
-			/* don't support vget */
-			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
-
+			/* File IDs are the lower file system's and bindfs_vget resolves them, so persistent object IDs and paths
+			 * from IDs are kept (LaunchServices records bundles and widget extensions by volume + file ID). */
 			capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
-
-			capabilities.valid[VOL_CAPABILITIES_FORMAT] &= ~(VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_PATH_FROM_ID);
 
 			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
 
@@ -542,6 +539,62 @@ bindfs_vfs_start(__unused struct mount * mp, __unused int flags, __unused vfs_co
 	return 0;
 }
 
+/*
+ * Lookup by file ID (fsgetpath, volfs paths). LaunchServices records a bundle's files by volume and file ID and resolves them
+ * back through fsgetpath; without vfs_vget every bundle seen through a bind mount comes back unresolvable, so it is registered
+ * with no platform and its plug-ins with no extension point (causing chronod to treat widget extensions as "restricted").
+ * Pure-scalar ARM64, zero FP/SIMD. Adapted from UniXNU-sheng zzzz-sheng-ipados27-bringup.patch.
+ */
+static int
+bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
+{
+	struct bind_mount * bindm = MOUNTTOBINDMOUNT(mp);
+	vnode_t lowervp = NULLVP;
+	char * lowerpath = NULL;
+	char * rootpath = NULL;
+	const char * relative = NULL;
+	size_t rootlen;
+	int len, error;
+
+	*vpp = NULLVP;
+	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
+		return ENOTSUP;
+	}
+	error = VFS_VGET(vnode_mount(bindm->bindm_lowerrootvp), ino, &lowervp, ctx);
+	if (error) {
+		return error;
+	}
+	if (lowervp == bindm->bindm_lowerrootvp) {
+		vnode_put(lowervp);
+		error = vnode_get(bindm->bindm_rootvp);
+		if (error == 0) {
+			*vpp = bindm->bindm_rootvp;
+		}
+		return error;
+	}
+	lowerpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+	rootpath = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_NOFAIL);
+	len = MAXPATHLEN;
+	error = vn_getpath(lowervp, lowerpath, &len);
+	vnode_put(lowervp);
+	if (error == 0) {
+		len = MAXPATHLEN;
+		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
+	}
+	if (error == 0) {
+		rootlen = strlen(rootpath);
+		if (rootlen == 1 && rootpath[0] == '/') {
+			relative = lowerpath + 1;
+		} else if (strncmp(lowerpath, rootpath, rootlen) == 0 && lowerpath[rootlen] == '/') {
+			relative = lowerpath + rootlen + 1;
+		}
+		error = relative && *relative ? vnode_lookupat(relative, VNODE_LOOKUP_NOFOLLOW, vpp, ctx, bindm->bindm_rootvp) : ENOENT;
+	}
+	kfree_data(lowerpath, MAXPATHLEN);
+	kfree_data(rootpath, MAXPATHLEN);
+	return error;
+}
+
 extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
 
 const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
@@ -555,6 +608,7 @@ struct vfsops bindfs_vfsops = {
 	.vfs_root               = bindfs_root,
 	.vfs_getattr            = bindfs_vfs_getattr,
 	.vfs_sync               = bindfs_sync,
+	.vfs_vget               = bindfs_vget,
 	.vfs_init               = bindfs_init,
 	.vfs_sysctl             = NULL,
 	.vfs_setattr            = NULL,

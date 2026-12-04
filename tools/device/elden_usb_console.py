@@ -24,13 +24,32 @@ def control_ready(kind,last_status,home_sent,home_release_ok,swipe_release_ok):
     return ((home_sent and home_release_ok) or swipe_release_ok) if kind=='tap-settings' else True
 
 def control_request(value,session):
-    if not isinstance(value,dict) or set(value)!={'id','session','command'}:
-        raise ValueError('control request must contain id, session, command only')
+    if not isinstance(value,dict) or 'id' not in value or 'session' not in value or 'command' not in value:
+        raise ValueError('control request must contain id, session, command')
     if not isinstance(value['id'],str) or not re.fullmatch('[a-z0-9-]{1,64}',value['id']):
         raise ValueError('invalid control request id')
-    if value['session']!=session or value['command'] not in ('home','tap-settings','swipe-up','fastboot'):
-        raise ValueError('wrong session or unsupported control command')
-    return value['id'],value['command'],(value['command']+' '+session+'\n').encode('ascii')
+    if value['session']!=session:
+        raise ValueError('wrong session')
+    cmd=value['command']
+    if cmd in ('home','tap-settings','swipe-up','fastboot','frame'):
+        if set(value)!={'id','session','command'}:
+            raise ValueError('control request must contain id, session, command only')
+        return value['id'],cmd,(cmd+' '+session+'\n').encode('ascii')
+    if cmd=='tap':
+        if set(value)!={'id','session','command','x','y'}:
+            raise ValueError('tap request must contain id, session, command, x, y only')
+        x,y=value['x'],value['y']
+        if type(x) is not int or type(y) is not int or not (0<=x<=32767 and 0<=y<=32767):
+            raise ValueError('tap coordinates must be integers in 0..32767')
+        return value['id'],cmd,f'tap {session} {x} {y}\n'.encode('ascii')
+    if cmd=='swipe':
+        if set(value)!={'id','session','command','x1','y1','x2','y2'}:
+            raise ValueError('swipe request must contain id, session, command, x1, y1, x2, y2 only')
+        coords=(value['x1'],value['y1'],value['x2'],value['y2'])
+        if any(type(v) is not int or not 0<=v<=32767 for v in coords):
+            raise ValueError('swipe coordinates must be integers in 0..32767')
+        return value['id'],cmd,f'swipe {session} {coords[0]} {coords[1]} {coords[2]} {coords[3]}\n'.encode('ascii')
+    raise ValueError('wrong session or unsupported control command')
 
 class ConsoleLines:
     """Keep every complete line in large USB reads; bound only fragments."""
@@ -292,7 +311,7 @@ def main():
                                        'ELDEN_DISPLAY frame=','ELDEN_TOUCH chip='):
                             if line.startswith(prefix) and prefix not in milestones_seen:
                                 milestones_seen.add(prefix);report['milestones'].append(dict(prefix=prefix,line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
-                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up')):
+                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame')):
                             report['control_events'].append(dict(line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
                             meta.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
                         if line=='ELDEN_UI_REPLAY swipe-up sent=25 error=0 release=0 source=software':

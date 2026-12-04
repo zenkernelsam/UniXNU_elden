@@ -4,6 +4,243 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 static volatile int elden_watchdog_policy_status = -1;
+
+/* Wave 28k: One-shot idempotent PosterBoard SNAPSHOT_GALLERY* cleanup on persistent Data.
+ * Pure-scalar ARM64, zero FP/SIMD, never hardcodes UUID, never touches configurations/. */
+static int
+elden_psnap_contains(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+    if (!hay || !needle || nlen == 0 || hlen < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        size_t j = 0;
+        while (j < nlen && hay[i + j] == needle[j]) ++j;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int
+elden_psnap_list_dir(proc_t p, user_addr_t scratch, const char *dir_path, uint8_t *kbuf,
+    char *out_names, size_t stride, unsigned max_items, unsigned *out_count, int dirs_only)
+{
+    *out_count = 0;
+    size_t plen = strlen(dir_path) + 1;
+    if (plen > 0x200) return ENAMETOOLONG;
+    int err = copyout(dir_path, scratch, plen);
+    if (err) return err;
+    int32_t fd = -1, cl_res = 0;
+    struct open_args op = {.path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
+    err = open(p, &op, &fd);
+    if (err) return err;
+    int64_t pos = 0;
+    err = copyout(&pos, scratch + 0x200, sizeof(pos));
+    for (unsigned iter = 0; !err && iter < 32 && *out_count < max_items; ++iter) {
+        user_ssize_t nread = 0;
+        struct getdirentries64_args gd = {
+            .fd = fd, .buf = scratch + 0x210, .bufsize = 2048, .position = scratch + 0x200
+        };
+        err = getdirentries64(p, &gd, &nread);
+        if (err || nread <= 0 || nread > 2048) break;
+        err = copyin(scratch + 0x210, kbuf, (size_t)nread);
+        if (err) break;
+        size_t off = 0;
+        while (off + 21 <= (size_t)nread && *out_count < max_items) {
+            uint16_t reclen = 0, namlen = 0;
+            memcpy(&reclen, kbuf + off + 16, sizeof(reclen));
+            memcpy(&namlen, kbuf + off + 18, sizeof(namlen));
+            uint8_t dtype = kbuf[off + 20];
+            if (reclen < 21 || off + reclen > (size_t)nread) break;
+            if (namlen > 0 && (size_t)namlen < (size_t)reclen - 21 && (size_t)namlen + 1 <= stride) {
+                const char *nm = (const char *)(kbuf + off + 21);
+                int is_dot = (namlen == 1 && nm[0] == '.') || (namlen == 2 && nm[0] == '.' && nm[1] == '.');
+                if (!is_dot && (!dirs_only || dtype == 4 || dtype == 0)) {
+                    char *dst = out_names + ((size_t)(*out_count) * stride);
+                    memcpy(dst, nm, namlen);
+                    dst[namlen] = '\0';
+                    (*out_count)++;
+                }
+            }
+            off += reclen;
+        }
+    }
+    struct close_args cl = {.fd = fd};
+    (void)sys_close(p, &cl, &cl_res);
+    return err;
+}
+
+static void
+elden_psnap_unlink_gallery(proc_t p, user_addr_t scratch, const char *ver_dir,
+    uint8_t *kbuf, char *pbuf, size_t pbuf_sz, unsigned *removed)
+{
+    size_t plen = strlen(ver_dir) + 1;
+    if (plen > 0x200) return;
+    if (copyout(ver_dir, scratch, plen)) return;
+    int32_t fd = -1, res = 0;
+    struct open_args op = {.path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
+    if (open(p, &op, &fd)) return;
+    int64_t pos = 0;
+    int err = copyout(&pos, scratch + 0x200, sizeof(pos));
+    for (unsigned iter = 0; !err && iter < 32; ++iter) {
+        user_ssize_t nread = 0;
+        struct getdirentries64_args gd = {
+            .fd = fd, .buf = scratch + 0x210, .bufsize = 2048, .position = scratch + 0x200
+        };
+        err = getdirentries64(p, &gd, &nread);
+        if (err || nread <= 0 || nread > 2048) break;
+        if (copyin(scratch + 0x210, kbuf, (size_t)nread)) break;
+        size_t off = 0;
+        while (off + 21 <= (size_t)nread) {
+            uint16_t reclen = 0, namlen = 0;
+            memcpy(&reclen, kbuf + off + 16, sizeof(reclen));
+            memcpy(&namlen, kbuf + off + 18, sizeof(namlen));
+            uint8_t dtype = kbuf[off + 20];
+            if (reclen < 21 || off + reclen > (size_t)nread) break;
+            if (dtype != 4 && namlen >= 16 && (size_t)namlen < (size_t)reclen - 21) {
+                const char *nm = (const char *)(kbuf + off + 21);
+                if (strncmp(nm, "SNAPSHOT_GALLERY", 16) == 0) {
+                    int n = snprintf(pbuf, pbuf_sz, "%s/%.*s", ver_dir, (int)namlen, nm);
+                    if (n > 0 && (size_t)n + 1 <= 0x200 && copyout(pbuf, scratch, (size_t)n + 1) == 0) {
+                        struct unlink_args ul = {.path = scratch};
+                        if (unlink(p, &ul, &res) == 0) (*removed)++;
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    struct close_args cl = {.fd = fd};
+    (void)sys_close(p, &cl, &res);
+}
+
+struct elden_psnap_ctx {
+    uint8_t dirbuf[2048];
+    char meta[2048];
+    char pbuf[512];
+    char store_root[512];
+    char app_uuids[128][64];
+    char ver_names[8][32];
+    char ext_names[32][128];
+    char desc_names[64][64];
+    char dver_names[16][32];
+};
+
+static void
+elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
+{
+    static const char marker_dir[] = "/private/var/mobile/Library/Caches";
+    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28k";
+    static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
+    static const char poster_id[] = "com.apple.PosterBoard";
+    static const char *const desc_kinds[2] = {"descriptors", "staticdescriptors"};
+    int32_t res = 0;
+    int resnap = 0;
+    PE_parse_boot_argn("elden-poster-resnap", &resnap, sizeof(resnap));
+    if (resnap != 1 && copyout(marker_path, scratch, sizeof(marker_path)) == 0) {
+        struct open_args chk = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+        if (open(p, &chk, &res) == 0) {
+            struct close_args cl = {.fd = res};
+            (void)sys_close(p, &cl, &res);
+            printf("ELDEN_POSTER_SNAP clean=0 marker=w28k removed=0 err=0\n");
+            return;
+        }
+    }
+    struct elden_psnap_ctx *c = (struct elden_psnap_ctx *)kalloc_data(sizeof(*c), Z_WAITOK);
+    if (!c) {
+        printf("ELDEN_POSTER_SNAP clean=1 marker=w28k removed=0 err=%d\n", ENOMEM);
+        return;
+    }
+    unsigned removed = 0;
+    unsigned app_cnt = 0;
+    int clean_err = elden_psnap_list_dir(p, scratch, apps_dir, c->dirbuf,
+        &c->app_uuids[0][0], sizeof(c->app_uuids[0]), 128, &app_cnt, 1);
+    int found_poster = 0;
+    for (unsigned i = 0; !clean_err && i < app_cnt && !found_poster; ++i) {
+        int n = snprintf(c->store_root, sizeof(c->store_root),
+            "%s/%s/Library/Application Support/PRBPosterExtensionDataStore", apps_dir, c->app_uuids[i]);
+        if (n <= 0 || (size_t)n + 1 > 0x200) continue;
+        if (copyout(c->store_root, scratch, (size_t)n + 1) != 0) continue;
+        struct open_args dop = {.path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
+        if (open(p, &dop, &res) != 0) continue;
+        struct close_args dcl = {.fd = res};
+        (void)sys_close(p, &dcl, &res);
+        int mn = snprintf(c->pbuf, sizeof(c->pbuf),
+            "%s/%s/.com.apple.mobile_container_manager.metadata.plist", apps_dir, c->app_uuids[i]);
+        if (mn > 0 && (size_t)mn + 1 <= 0x200 && copyout(c->pbuf, scratch, (size_t)mn + 1) == 0) {
+            struct open_args mop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            int32_t mfd = -1;
+            if (open(p, &mop, &mfd) == 0) {
+                user_ssize_t mr = 0;
+                struct read_args mrd = {.fd = mfd, .cbuf = scratch + 0x210, .nbyte = sizeof(c->meta)};
+                if (read(p, &mrd, &mr) == 0 && mr > 0 && mr <= (user_ssize_t)sizeof(c->meta)) {
+                    if (copyin(scratch + 0x210, c->meta, (size_t)mr) == 0 &&
+                        elden_psnap_contains(c->meta, (size_t)mr, poster_id, sizeof(poster_id) - 1)) {
+                        found_poster = 1;
+                    }
+                }
+                struct close_args mcl = {.fd = mfd};
+                (void)sys_close(p, &mcl, &res);
+            }
+        }
+    }
+    if (found_poster) {
+        unsigned ver_cnt = 0;
+        (void)elden_psnap_list_dir(p, scratch, c->store_root, c->dirbuf,
+            &c->ver_names[0][0], sizeof(c->ver_names[0]), 8, &ver_cnt, 1);
+        for (unsigned v = 0; v < ver_cnt; ++v) {
+            int en = snprintf(c->pbuf, sizeof(c->pbuf), "%s/%s/Extensions", c->store_root, c->ver_names[v]);
+            if (en <= 0 || (size_t)en >= sizeof(c->pbuf)) continue;
+            unsigned ext_cnt = 0;
+            (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
+                &c->ext_names[0][0], sizeof(c->ext_names[0]), 32, &ext_cnt, 1);
+            for (unsigned e = 0; e < ext_cnt; ++e) {
+                for (unsigned k = 0; k < 2; ++k) {
+                    int dn = snprintf(c->pbuf, sizeof(c->pbuf), "%s/%s/Extensions/%s/%s",
+                        c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k]);
+                    if (dn <= 0 || (size_t)dn >= sizeof(c->pbuf)) continue;
+                    unsigned desc_cnt = 0;
+                    (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
+                        &c->desc_names[0][0], sizeof(c->desc_names[0]), 64, &desc_cnt, 1);
+                    for (unsigned d = 0; d < desc_cnt; ++d) {
+                        int vn = snprintf(c->pbuf, sizeof(c->pbuf), "%s/%s/Extensions/%s/%s/%s/versions",
+                            c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k], c->desc_names[d]);
+                        if (vn <= 0 || (size_t)vn >= sizeof(c->pbuf)) continue;
+                        unsigned dver_cnt = 0;
+                        (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
+                            &c->dver_names[0][0], sizeof(c->dver_names[0]), 16, &dver_cnt, 1);
+                        for (unsigned dv = 0; dv < dver_cnt; ++dv) {
+                            char leaf[512];
+                            int ln = snprintf(leaf, sizeof(leaf), "%s/%s/Extensions/%s/%s/%s/versions/%s",
+                                c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k],
+                                c->desc_names[d], c->dver_names[dv]);
+                            if (ln > 0 && (size_t)ln < sizeof(leaf)) {
+                                elden_psnap_unlink_gallery(p, scratch, leaf, c->dirbuf, c->pbuf, sizeof(c->pbuf), &removed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    kfree_data(c, sizeof(*c));
+    if (clean_err == 0 || clean_err == ENOENT) {
+        if (copyout(marker_dir, scratch, sizeof(marker_dir)) == 0) {
+            struct mkdir_args md = {.path = scratch, .mode = 0755};
+            (void)mkdir(p, &md, &res);
+        }
+        if (copyout(marker_path, scratch, sizeof(marker_path)) == 0) {
+            struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_NOFOLLOW, .mode = 0644};
+            int32_t mfd = -1;
+            if (open(p, &mk, &mfd) == 0) {
+                struct fsync_args sy = {.fd = mfd};
+                (void)fsync(p, &sy, &res);
+                struct close_args cl = {.fd = mfd};
+                (void)sys_close(p, &cl, &res);
+            }
+        }
+    }
+    printf("ELDEN_POSTER_SNAP clean=1 marker=w28k removed=%u err=%d\n", removed, clean_err);
+}
+
 static int
 elden_watchdog_policy(proc_t p, user_addr_t scratch)
 {
@@ -139,6 +376,7 @@ done:
     }
     printf("ELDEN_BOOT timezone=Asia/Hong_Kong ok=%d err=%d zi_err=%d def_ok=%d\n",
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
+    elden_poster_snap_clean_w28k(p, scratch);
     elden_watchdog_policy_status=error;
     printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (nehelper; locationd=disabled)\n",error,reused,unported);
     return error;

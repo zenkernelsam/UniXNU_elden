@@ -158,7 +158,21 @@ extern "C" int elden_hid_home_ready(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_home(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_settings_tap(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_swipe_up(void) __attribute__((weak_import));
+extern "C" int elden_hid_request_tap(unsigned x,unsigned y) __attribute__((weak_import));
+extern "C" int elden_hid_request_swipe(unsigned x1,unsigned y1,unsigned x2,unsigned y2) __attribute__((weak_import));
+extern "C" int elden_preview_request_now(void) __attribute__((weak_import));
 extern "C" uint64_t early_random(void);
+static bool eldenParseU32(const char *&p,unsigned &out,unsigned maxVal) {
+  if(!p||*p<'0'||*p>'9')return false;
+  unsigned v=0,digits=0;
+  while(*p>='0'&&*p<='9') {
+    if(++digits>5)return false;
+    v=v*10u+(unsigned)(*p-'0');
+    if(v>maxVal)return false;
+    ++p;
+  }
+  out=v;return true;
+}
 static void eldenUsbCommand() {
   gEldenUsb.command[gEldenUsb.commandBytes]=0;
   if(gEldenUsb.commandOverflow)eldenUsbReply("ELDEN ERR command-length\r\n");
@@ -235,6 +249,46 @@ static void eldenUsbCommand() {
       eldenUsbReply("ELDEN ERR swipe-up unavailable or already attempted\r\n");
     else {
       char ack[128];snprintf(ack,sizeof(ack),"ELDEN ACK SWIPE_UP session=%s source=software; queued\r\n",gEldenUsb.session);eldenUsbReply(ack);
+    }
+  } else if(!strncmp(gEldenUsb.command,"tap ",4)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<24||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+4,gEldenUsb.session,16)||gEldenUsb.command[20]!=' ')
+      eldenUsbReply("ELDEN ERR tap session mismatch\r\n");
+    else {
+      const char *p=gEldenUsb.command+21;unsigned x=0,y=0;
+      if(!eldenParseU32(p,x,32767u)||*p!=' '||!eldenParseU32(++p,y,32767u)||*p!=0)
+        eldenUsbReply("ELDEN ERR tap args; expected x y in 0..32767\r\n");
+      else if(!elden_hid_request_tap)eldenUsbReply("ELDEN ERR tap unavailable\r\n");
+      else {
+        int rc=elden_hid_request_tap(x,y);
+        if(rc!=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR tap rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+        else {char ack[140];snprintf(ack,sizeof(ack),"ELDEN ACK TAP session=%s x=%u y=%u source=software; queued\r\n",gEldenUsb.session,x,y);eldenUsbReply(ack);}
+      }
+    }
+  } else if(!strncmp(gEldenUsb.command,"swipe ",6)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<30||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+6,gEldenUsb.session,16)||gEldenUsb.command[22]!=' ')
+      eldenUsbReply("ELDEN ERR swipe session mismatch\r\n");
+    else {
+      const char *p=gEldenUsb.command+23;unsigned x1=0,y1=0,x2=0,y2=0;
+      if(!eldenParseU32(p,x1,32767u)||*p!=' '||!eldenParseU32(++p,y1,32767u)||*p!=' '||
+         !eldenParseU32(++p,x2,32767u)||*p!=' '||!eldenParseU32(++p,y2,32767u)||*p!=0)
+        eldenUsbReply("ELDEN ERR swipe args; expected x1 y1 x2 y2 in 0..32767\r\n");
+      else if(!elden_hid_request_swipe)eldenUsbReply("ELDEN ERR swipe unavailable\r\n");
+      else {
+        int rc=elden_hid_request_swipe(x1,y1,x2,y2);
+        if(rc!=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR swipe rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+        else {char ack[160];snprintf(ack,sizeof(ack),"ELDEN ACK SWIPE session=%s x1=%u y1=%u x2=%u y2=%u source=software; queued\r\n",gEldenUsb.session,x1,y1,x2,y2);eldenUsbReply(ack);}
+      }
+    }
+  } else if(!strncmp(gEldenUsb.command,"frame ",6)) {
+    if(strlen(gEldenUsb.command)!=22||strlen(gEldenUsb.session)!=16||strcmp(gEldenUsb.command+6,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR frame session mismatch\r\n");
+    else if(!elden_preview_request_now)eldenUsbReply("ELDEN ERR frame unavailable\r\n");
+    else {
+      int rc=elden_preview_request_now();
+      if(rc<=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR frame rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+      else {char ack[128];snprintf(ack,sizeof(ack),"ELDEN ACK FRAME session=%s id=%d; queued\r\n",gEldenUsb.session,rc);eldenUsbReply(ack);}
     }
   } else if(!strcmp(gEldenUsb.command,"reboot-fastboot")||!strcmp(gEldenUsb.command,"reboot")) {
     eldenUsbReply("ELDEN ERR reboot-unqualified; use the validated recovery path\r\n");

@@ -177,7 +177,10 @@ def publisher(raw):
 // preserves the original guarded refusal path without an unreachable BL to0.
 using EldenGpuBootLogProvider=int (*)(uint32_t,uint32_t,uint32_t,const void *,uint32_t);
 static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
-    s=once(s,'struct Published {','#include "CallGate.h"\nstatic EldenGpuCallGate eldenGate;\nstruct Published {')
+    s=once(s,'struct Published {','#include "CallGate.h"\nstatic EldenGpuCallGate eldenGate;\n'
+        'static volatile uint32_t gEldenPresentWaiting=0;\n'
+        'static NativeAdrenoVm *gEldenLastSubmitVm=nullptr;\n'
+        'struct Published {')
     s=once(s,'        IOSleep(500);\n        IOLockLock(g.lock);','''        IOSleep(500);
         if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}
         IOLockLock(g.lock);
@@ -212,6 +215,85 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         '        IOLog("ELDEN_GPU_UC submit proc=%s rc=0x%x n=%u\\n",connection->name_,(unsigned)status,elden_uc_submit_logs);\n'
         '    }\n'
         '    return status;\n}')
+    s=once(s,'static bool fencePending(uint64_t fence)\n{\n'
+        '    uint32_t submitted=0,retired=0;\n'
+        '    if(!fence || fence>UINT32_MAX || !native_adreno_fences(&submitted,&retired) || g.ring->poisoned())return false;\n'
+        '    return fence<=submitted && retired<fence;\n'
+        '}',
+        'static bool eldenRingFencePending(uint32_t fence)\n{\n'
+        '    if(!fence || !g.ring || g.ring->poisoned())return false;\n'
+        '    uint32_t done=0;\n'
+        '    if(g.ring->fenceValue(&done)!=kIOReturnSuccess)return false;\n'
+        '    return (int32_t)(fence-done)>0;\n'
+        '}\n'
+        'static void eldenWaitFenceOutsideLock(uint32_t fence,uint64_t timeoutUs)\n{\n'
+        '    if(!fence || !g.clock.now_us || !eldenRingFencePending(fence))return;\n'
+        '    const uint64_t began=g.clock.now_us(g.clock.cookie);\n'
+        '    for(;;) {\n'
+        '        if(!eldenRingFencePending(fence))break;\n'
+        '        if(g.clock.now_us(g.clock.cookie)-began>=timeoutUs)break;\n'
+        '        if(!g.clock.idle || g.clock.idle(g.clock.cookie))break;\n'
+        '    }\n'
+        '}\n'
+        'static void eldenYieldToPresentOutsideLock(uint64_t maxWaitUs)\n{\n'
+        '    if(!g.clock.now_us || !g.clock.idle || !__atomic_load_n(&gEldenPresentWaiting,__ATOMIC_ACQUIRE))return;\n'
+        '    const uint64_t began=g.clock.now_us(g.clock.cookie);\n'
+        '    while(__atomic_load_n(&gEldenPresentWaiting,__ATOMIC_ACQUIRE)) {\n'
+        '        if(g.clock.now_us(g.clock.cookie)-began>=maxWaitUs)break;\n'
+        '        if(g.clock.idle(g.clock.cookie))break;\n'
+        '    }\n'
+        '}\n'
+        'static bool fencePending(uint64_t fence)\n{\n'
+        '    if(!fence || fence>UINT32_MAX || !g.published || !g.ring || g.ring->poisoned())return false;\n'
+        '    if(g.submit && !g.submit->preemption()) {\n'
+        '        const uint32_t f=uint32_t(fence);\n'
+        '        return (int32_t)(f-g.ring->lastSubmitted())<=0 && eldenRingFencePending(f);\n'
+        '    }\n'
+        '    uint32_t submitted=0,retired=0;\n'
+        '    if(!native_adreno_fences(&submitted,&retired))return false;\n'
+        '    return fence<=submitted && retired<fence;\n'
+        '}')
+    s=once(s,'        NativeAdrenoSystemPages freed{};\n'
+        '        const bool freeing=method==NativeAdrenoMethodBoFree;\n'
+        '        lockTimed(lockWait);',
+        '        NativeAdrenoSystemPages freed{};\n'
+        '        const bool freeing=method==NativeAdrenoMethodBoFree;\n'
+        '        const bool submitting=(method==NativeAdrenoMethodSubmit && input && input_size==sizeof(NativeAdrenoAbiSubmit)) ||\n'
+        '            (method==NativeAdrenoMethodSubmitManifest && input && input_size==sizeof(NativeAdrenoAbiSubmitManifest));\n'
+        '        if(submitting) {\n'
+        '            const auto *sub=static_cast<const NativeAdrenoAbiSubmit *>(input);\n'
+        '            uint64_t wf=0,wt=0;\n'
+        '            memcpy(&wf,&sub->wait_fence,sizeof(wf));memcpy(&wt,&sub->wait_timeout_ns,sizeof(wt));\n'
+        '            if(wf && wf<=UINT32_MAX && wt) {\n'
+        '                const uint64_t wus=wt/1000ULL;\n'
+        '                eldenWaitFenceOutsideLock(uint32_t(wf),wus>2000000ULL?2000000ULL:wus);\n'
+        '            }\n'
+        '            eldenYieldToPresentOutsideLock(4000ULL);\n'
+        '        }\n'
+        '        lockTimed(lockWait);\n'
+        '        if(submitting && connection->live_ && g.submit && g.submit->tableMode()==1 && g.clock.now_us) {\n'
+        '            NativeAdrenoVm *const targetVm=connection->kernel_?g.vm:(connection->space_?connection->space_->vm():nullptr);\n'
+        '            const uint64_t drainBegan=g.clock.now_us(g.clock.cookie);\n'
+        '            while(connection->live_ && !eldenGpuClosed(&eldenGate) && targetVm && targetVm!=gEldenLastSubmitVm && !g.ring->poisoned()) {\n'
+        '                (void)g.submit->retireCompleted();\n'
+        '                if(!g.submit->outstanding())break;\n'
+        '                const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-drainBegan;\n'
+        '                if(elapsed>=2000000ULL)break;\n'
+        '                const uint32_t drainFence=g.ring->lastSubmitted();\n'
+        '                unlockTimed(lockWait);\n'
+        '                eldenWaitFenceOutsideLock(drainFence,2000000ULL-elapsed);\n'
+        '                eldenYieldToPresentOutsideLock(4000ULL);\n'
+        '                lockTimed(lockWait);\n'
+        '            }\n'
+        '        }')
+    s=once(s,'        status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;',
+        '        status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;\n'
+        '        if(submitting && !status && connection->live_)gEldenLastSubmitVm=connection->kernel_?g.vm:(connection->space_?connection->space_->vm():nullptr);')
+    s=once(s,'        if(!status && space_)status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);',
+        '        if(!status && space_) {status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);gEldenLastSubmitVm=nullptr;}')
+    s=once(s,'                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);',
+        '                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);\n'
+        '                gEldenLastSubmitVm=nullptr;')
     s+='\n'+(HERE/'PublisherQuiesce.inc').read_text()
     s+='\n'+(HERE/'NativeAdrenoRotatePresent.inc').read_text()
     return s.encode()
