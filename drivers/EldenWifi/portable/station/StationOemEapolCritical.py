@@ -59,7 +59,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg});
         dp.tid=normal_tid;
-        if(sent)(void)owner_io.read(owner_io.owner,dp.tcl.r2);
+        if(sent)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
         if(sent&&!f->eapol&&f->length>=14){{
             static unsigned en0_tx_log,en0_tx_arp,en0_tx_v6;
             const uint32_t et=(((uint32_t)f->bytes[12])<<8)|f->bytes[13];
@@ -93,6 +93,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
             }}
         }}'''
     edits = [(send, replacement)]
+    edits.append((
+        '        if(sent)netQueuePop(tx_queue,true);unlock();if(!sent)return;',
+        '        if(sent){const bool was_eapol=f->eapol;netQueuePop(tx_queue,true);unlock();if(was_eapol)return;}else{unlock();return;}',
+    ))
     if oem_target_pdev or oem_tcl_v1:
         dp_state = 'static Dp dp;'
         begin = '        sta.note=sta_notice;sta.report=station_report;sta.ctx=owner_io.owner;staBegin(sta,o,environment,now);'
@@ -122,11 +126,11 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         diag_anchor = '    diag_line("TX_DESC metadata-only words2..7",desc,6);'
         diag_extra = diag_anchor + '''
     const uint32_t wbm_sum[]={
-        dp.st.lastTxSource,dp.st.lastTxReason,dp.st.txNotAcked,dp.st.txBadCookie,
+        dp.st.lastTxSource,dp.st.lastTxReason,dp.st.txNotAcked,dp.st.txFwReleased,dp.st.txBadCookie,
         dp.st.rxEntries,dp.st.excEntries
     };
-    diag_line("WBM_SUM src/rsn/nAck/badC/rx/exc",wbm_sum,6);
-    if(dp.st.txFrames&&!dp.st.txCompletions){
+    diag_line("WBM_SUM src/rsn/nAck/fwRel/badC/rx/exc",wbm_sum,7);
+    if(dp.st.txFrames&&(dp.st.txCompletions<dp.st.txFrames||(!dp.st.txAcked&&!dp.st.txFwReleased))){
         const uint32_t bhi=owner_io.read(owner_io.owner,0x28u);
         const uint32_t cepwr_tx[]={
             owner_io.read(owner_io.owner,0x1e04040u),owner_io.read(owner_io.owner,0x3004u),
@@ -202,8 +206,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const auto kind=netEapolKind(frame+14,bytes-14);
         uint32_t facts[]={kind.message,bytes-14,(uint32_t)dp.txReady,(uint32_t)sta.vdevUp};diag_line("EAPOL_RX message/bytes/TXready/up",facts,4);
         if(n)(void)send_message(session,message,n);"""
-    rx_new="""        static uint64_t last_m1_ms;static bool m3_seen;
-        if(!sta.vdevUp){last_m1_ms=0;m3_seen=false;}
+    rx_new="""        static uint64_t last_m1_ms;static uint32_t m1_tx_mark;static bool m3_seen;
+        if(!sta.vdevUp){last_m1_ms=0;m1_tx_mark=0;m3_seen=false;}
         uint32_t eapol_bytes=bytes-14;
         const uint32_t eapol_len=4u+(((uint32_t)frame[16]<<8)|frame[17]);
         if(eapol_len>=4&&eapol_len<eapol_bytes)eapol_bytes=eapol_len;
@@ -212,10 +216,13 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
             const bool settle=!tx_ready_ms||(rx_now-tx_ready_ms<350);
-            const uint64_t m1_guard=dp.st.txCompletions?4000ull:900ull;
-            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen||settle||(last_m1_ms&&rx_now-last_m1_ms<m1_guard);
+            const bool waiting_m2=last_m1_ms&&dp.st.txEapol==m1_tx_mark&&(rx_now-last_m1_ms<4000ull);
+            const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&last_m1_ms&&(rx_now-last_m1_ms<4000ull);
+            const uint64_t m1_guard=4000ull;
+            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen||settle||waiting_m2||tx_inflight||(last_m1_ms&&rx_now-last_m1_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen,(uint32_t)(last_m1_ms?rx_now-last_m1_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
             last_m1_ms=rx_now;
+            m1_tx_mark=dp.st.txEapol;
         }
         if(is_m3)m3_seen=true;
         uint8_t message[PIANO_WIFI_8021X_MSG_MAX];

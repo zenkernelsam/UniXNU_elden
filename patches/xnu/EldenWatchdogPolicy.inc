@@ -92,7 +92,7 @@ done:
     static const char tz_zi_target[] = "/usr/share/zoneinfo.default";
     static const char tz_def_hk[] = "/usr/share/zoneinfo.default/Asia/Hong_Kong";
     static const char tz_link[] = "/private/var/db/timezone/localtime";
-    static const char tz_target[] = "/private/var/db/timezone/zoneinfo/Asia/Hong_Kong";
+    static const char tz_target[] = "/var/db/timezone/zoneinfo/Asia/Hong_Kong";
     int tz_err = copyout(tz_dir, scratch, sizeof(tz_dir));
     int tz_zi_err = 0;
     int tz_def_ok = 0;

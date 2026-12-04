@@ -15,7 +15,7 @@ def main():
     for slide in (0,0x28000000):
         for name,mod,setter,disable in [('v135',old,BASE+0x216f34,BASE+0x216ee0),('fixed',fixed,fixed.SET_HCI,fixed.SET_VENDOR)]:
             im=mod.apply(Image(a.original).routing())
-            for bits in (0,0x20,0x40,0x60,0xff):
+            for bits in (0,0x20,0x40,0x60,0x80,0xe0,0xff):
                 for kind,entry in [('parameters',0x78a58),('refresh',0x67ef4),('enable',0x782fc)]:
                     u=Uc(UC_ARCH_ARM64,UC_MODE_ARM);u.mem_map(BASE+slide,0xa00000,UC_PROT_ALL);u.mem_map(0x300000000,0x20000,UC_PROT_ALL)
                     for seg,va,vs,fo,fs,prot in im.segments:
@@ -36,7 +36,8 @@ def main():
                     u.mem_write(fp-0x28,b'\x01');u.mem_write(fp-0x29,b'\x01');u.mem_write(fp-0x2c,struct.pack('<H',0x20));u.mem_write(fp-0x2e,struct.pack('<H',0x10));u.mem_write(BASE+slide+0x93c30d,b'\0\x01')
                     if kind=='refresh':u.reg_write(r.UC_ARM64_REG_X10,0x20)
                     u.emu_start(BASE+slide+entry,0,count=120)
-                    support=bits&0x60==0x60
+                    mask=0xe0 if name=='fixed' else 0x60
+                    support=(bits&mask)==mask
                     expected='vendor' if name=='v135' and support and kind=='enable' else (0xd8 if kind=='enable' else 0xd7) if name=='fixed' and support else (0xac if kind=='enable' else 0xab)
                     assert sent and sent[0][0]==expected,(name,kind,bits,sent,hex(u.reg_read(r.UC_ARM64_REG_PC)))
                     if expected in (0xab,0xd7):

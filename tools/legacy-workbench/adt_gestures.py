@@ -55,6 +55,7 @@ IPAD_PRO={
     '/product/product-description':b'iPad Pro (11-inch)\0',
     '/product/compatible-device-fallback':b'iPad8,1\0',
     '/product/artwork-device-subtype':struct.pack('<I',2388),
+    '/product/artwork-display-gamut':b'sRGB\0',
 }
 
 def apply_gestures(data,identity='inherit'):

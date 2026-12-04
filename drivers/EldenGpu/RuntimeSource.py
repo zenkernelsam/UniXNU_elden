@@ -247,15 +247,20 @@ IOReturn NativeAdrenoMemory::importDescriptor(IOMemoryDescriptor *desc,size_t by
     span_capacity_=bytes/4096;
     spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
-    for(size_t offset=0;offset<bytes;offset+=4096) {
+    for(size_t offset=0;offset<bytes;) {
         IOByteCount length=0;
         addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
         if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical) {
             status=kIOReturnUnsupported;goto failed;
         }
+        size_t step=size_t(length)&~size_t(4095);
+        if(step>bytes-offset)step=bytes-offset;
+        if(step>limit-physical)step=size_t(limit-physical)&~size_t(4095);
+        if(step<4096) {status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
-            spans_[span_count_-1].bytes+=4096;
-        else spans_[span_count_++]={offset,physical,4096};
+            spans_[span_count_-1].bytes+=step;
+        else spans_[span_count_++]={offset,physical,step};
+        offset+=step;
     }
     owner_uncached_=NativeAdrenoPagesUncached(spans_,span_count_);
     return kIOReturnSuccess;

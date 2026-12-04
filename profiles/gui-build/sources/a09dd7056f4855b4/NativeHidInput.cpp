@@ -171,11 +171,11 @@ static constexpr uint32_t kEldenButtonVendorID=0x17efu;
 static constexpr uint32_t kEldenButtonProductID=0x5102u;
 static constexpr uint32_t kEldenButtonProbeScore=10000u;
 static bool registerScopedEventDriverPersonality(
-    bool &registered,uint32_t vid,uint32_t pid,uint32_t usagePage,uint32_t usageVal,uint32_t probeScore,const char *tag,bool builtIn
+    bool &registered,uint32_t vid,uint32_t pid,uint32_t usagePage,uint32_t usageVal,uint32_t probeScore,const char *tag,bool builtIn,bool disableKeyboard
 ) {
     if(registered)return true;
     if(!gIOCatalogue)return false;
-    OSDictionary *dict=OSDictionary::withCapacity(9);
+    OSDictionary *dict=OSDictionary::withCapacity(11);
     OSDictionary *pair=OSDictionary::withCapacity(2);
     OSArray *pairs=OSArray::withCapacity(1);
     OSArray *personalities=OSArray::withCapacity(1);
@@ -201,6 +201,8 @@ static bool registerScopedEventDriverPersonality(
            dict->setObject("ProductID",product) &&
            dict->setObject("DeviceUsagePairs",pairs) &&
            (!builtIn || dict->setObject("Built-In",kOSBooleanTrue)) &&
+           (!disableKeyboard || (dict->setObject("KeyboardEnabledByEvent",kOSBooleanTrue) &&
+                                 dict->setObject("KeyboardEnabled",kOSBooleanFalse))) &&
            personalities->setObject(dict) &&
            elden_touch_catalogue_add(gIOCatalogue,personalities,false);
     }
@@ -209,18 +211,18 @@ static bool registerScopedEventDriverPersonality(
     OSSafeReleaseNULL(score);OSSafeReleaseNULL(ioClass);OSSafeReleaseNULL(provider);OSSafeReleaseNULL(bundle);
     if(ok)registered=true;
     char line[160];
-    int n=snprintf(line,sizeof(line),"\n%s add=%u score=%u vid=0x%04x pid=0x%04x usage=0x%02x,0x%02x built-in=%u\n",
-        tag,(unsigned)ok,(unsigned)probeScore,(unsigned)vid,(unsigned)pid,(unsigned)usagePage,(unsigned)usageVal,(unsigned)builtIn);
+    int n=snprintf(line,sizeof(line),"\n%s add=%u score=%u vid=0x%04x pid=0x%04x usage=0x%02x,0x%02x built-in=%u kbd-gate=%u\n",
+        tag,(unsigned)ok,(unsigned)probeScore,(unsigned)vid,(unsigned)pid,(unsigned)usagePage,(unsigned)usageVal,(unsigned)builtIn,(unsigned)disableKeyboard);
     if(n>0 && (unsigned)n<sizeof(line))edge::elden_usb_preview_line(line,(unsigned)n);
     return ok;
 }
 static bool registerTouchEventDriverPersonality() {
     static bool registered=false;
-    return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",false);
+    return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",true,false);
 }
 static bool registerButtonEventDriverPersonality() {
     static bool registered=false;
-    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true);
+    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,true);
 }
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
@@ -378,7 +380,10 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
-    bool secondaryHelper() const {unsigned enabled=0;return touchOnly && PE_parse_boot_argn("elden-touch-helper",&enabled,sizeof(enabled)) && enabled==1;}
+    // Wave 28j: ELDEN_TOUCH_PERSONALITY (score=10000, 0x0d/0x04, Built-In=true) matches
+    // IOHIDEventDriver directly without prepending 0x0c/0x01 Consumer Control (before=12,1).
+    // Keep elden-touch-helper=2 as an explicit cmdline rollback while ignoring PE_builtin_boot_args's =1.
+    bool secondaryHelper() const {unsigned enabled=0;return touchOnly && PE_parse_boot_argn("elden-touch-helper",&enabled,sizeof(enabled)) && enabled==2;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly&&!secondaryHelper()?"SPI":"GPIO");}
     OSString *newProductString() const override {return OSString::withCString(touchOnly?"Lenovo Y700 Touch Screen":"Offline HID input probe");}

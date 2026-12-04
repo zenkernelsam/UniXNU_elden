@@ -1,8 +1,9 @@
 """Publish real standard extended-scan support for exact 21H461 type zero.
 
-Policy follows QcaBluetooth Type0.c: both 0x2041/0x2042 must be supported,
-and Apple's vendor scanning extension remains disabled. iOS17 addresses below
-are independently decoded from its original constructor, vtable and setters.
+Policy follows QcaBluetooth Type0.c: 0x2041/0x2042/0x2043 (SUPPORT[37] bits
+5, 6 and 7) must be supported, and Apple's vendor scanning extension remains
+disabled. iOS17 addresses below are independently decoded from its original
+constructor, vtable and setters.
 """
 import struct
 from Native17 import BASE,branch,address
@@ -27,8 +28,8 @@ def scan(image):
     start=image.cursor;target=SUPPORT+37
     get=image.emit('extended_scan_support',[
         address(start,8,target)[0],0x39400000|((target&4095)<<10)|(8<<5)|9,
-        0x121b0529, # and w9,w9,#0x60
-        0x7101813f, # cmp w9,#0x60
+        0x121b0929, # and w9,w9,#0xe0 (0x2041|0x2042|0x2043)
+        0x7103813f, # cmp w9,#0xe0
         0x1a9f17e0, # cset w0,eq
         0xd65f03c0])
     image.put(GETTER,[branch(GETTER,get)],[0xb942a808])

@@ -38,7 +38,7 @@ static inline uint32_t eldenA2dRegXy(uint32_t x, uint32_t y) {
 }
 
 struct EldenGpuRotatePresentState {
-    static constexpr unsigned kSrcSlots = 16;
+    static constexpr unsigned kSrcSlots = 32;
     static constexpr uint64_t kIbIova  = 0x100000000ULL;
     static constexpr uint64_t kDstIova = 0x104000000ULL;
     static constexpr uint64_t kSrcBase = 0x108000000ULL;
@@ -60,12 +60,17 @@ struct EldenGpuRotatePresentState {
         uint64_t iova = 0;
         uint64_t handle = 0;
         uint64_t used = 0;
-        NativeAdrenoMemory mem;
+        uint32_t lastFence = 0;
+        unsigned memIdx = 0;
     };
     SrcSlot slots[kSrcSlots] = {};
+    NativeAdrenoMemory memPool[kSrcSlots + 1];
+    unsigned spareMemIdx = kSrcSlots;
+    bool importBusy = false;
     uint64_t useSeq = 0;
     uint64_t submittedCount = 0;
     uint64_t failedCount = 0;
+    uint32_t spikeLogCount = 0;
     bool loggedInit = false;
 };
 
@@ -105,23 +110,85 @@ static IOReturn eldenRotatePresentEnsureInitLocked(uint64_t dstPhys, size_t dstM
         return rc;
     }
 
+    for (unsigned i = 0; i < EldenGpuRotatePresentState::kSrcSlots; ++i)
+        gRotatePresent.slots[i].memIdx = i;
+    gRotatePresent.spareMemIdx = EldenGpuRotatePresentState::kSrcSlots;
+    gRotatePresent.importBusy = false;
     gRotatePresent.dstPhys = dstPhys;
     gRotatePresent.dstBytes = dstMapBytes;
     gRotatePresent.ready = true;
     return kIOReturnSuccess;
 }
 
-static IOReturn eldenRotatePresentMapSrcLocked(IOMemoryDescriptor *desc, size_t srcMapBytes, uint64_t *outIova) {
+static unsigned eldenRotatePresentFindSlotLocked(IOMemoryDescriptor *desc, size_t srcMapBytes) {
     for (unsigned i = 0; i < EldenGpuRotatePresentState::kSrcSlots; ++i) {
         auto &s = gRotatePresent.slots[i];
-        if (s.desc == desc && s.bytes == srcMapBytes && s.handle) {
-            s.used = ++gRotatePresent.useSeq;
-            if (!s.mem.ownerUncached())
-                (void)s.mem.publishForDevice(0, srcMapBytes, false, false, NativeAdrenoPhaseSubmit);
-            *outIova = s.iova;
-            return kIOReturnSuccess;
-        }
+        if (s.desc == desc && s.bytes == srcMapBytes && s.handle) return i;
     }
+    return EldenGpuRotatePresentState::kSrcSlots;
+}
+
+/* Map or reuse a cached source IOSurface slot.
+ * - Runs heavy importDescriptor() and evicted release() OUTSIDE g.lock so App launch
+ *   BoMap/Submit calls never contend with 23 MiB surface page walks.
+ * - On LRU eviction, waits only on the victim slot's own private-VM lastFence (never
+ *   global waitAll(), which previously drained unrelated MobileSMS/backboardd 3D jobs).
+ * - Skips redundant second publishForDevice() on miss (vm->map() already publishes once). */
+static IOReturn eldenRotatePresentMapSrcLocked(
+    IOMemoryDescriptor *desc, size_t srcMapBytes,
+    uint64_t *outIova, unsigned *outSlot, bool *outMiss, bool *outEvict,
+    unsigned *outDeferredMemIdx, IOMemoryDescriptor **outDeferredDesc) {
+    *outMiss = false;
+    *outEvict = false;
+    *outDeferredMemIdx = EldenGpuRotatePresentState::kSrcSlots + 1u;
+    *outDeferredDesc = nullptr;
+
+    unsigned hit = eldenRotatePresentFindSlotLocked(desc, srcMapBytes);
+    if (hit < EldenGpuRotatePresentState::kSrcSlots) {
+        auto &s = gRotatePresent.slots[hit];
+        auto &mem = gRotatePresent.memPool[s.memIdx];
+        s.used = ++gRotatePresent.useSeq;
+        if (!mem.ownerUncached())
+            (void)mem.publishForDevice(0, srcMapBytes, false, false, NativeAdrenoPhaseSubmit);
+        *outIova = s.iova;
+        *outSlot = hit;
+        return kIOReturnSuccess;
+    }
+
+    *outMiss = true;
+    /* Acquire the single static spare NativeAdrenoMemory slot for lock-free import. */
+    if (gRotatePresent.importBusy) return kIOReturnBusy;
+    const unsigned spareIdx = gRotatePresent.spareMemIdx;
+    gRotatePresent.importBusy = true;
+
+    IOLockUnlock(g.lock);
+    IOReturn rc = gRotatePresent.memPool[spareIdx].importDescriptor(desc, srcMapBytes, g.output_bits);
+    IOLockLock(g.lock);
+    if (rc) {
+        gRotatePresent.importBusy = false;
+        return rc;
+    }
+    if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned() || !gRotatePresent.ready) {
+        IOLockUnlock(g.lock);
+        (void)gRotatePresent.memPool[spareIdx].release();
+        IOLockLock(g.lock);
+        gRotatePresent.importBusy = false;
+        return kIOReturnNotReady;
+    }
+
+    hit = eldenRotatePresentFindSlotLocked(desc, srcMapBytes);
+    if (hit < EldenGpuRotatePresentState::kSrcSlots) {
+        auto &s = gRotatePresent.slots[hit];
+        auto &mem = gRotatePresent.memPool[s.memIdx];
+        s.used = ++gRotatePresent.useSeq;
+        if (!mem.ownerUncached())
+            (void)mem.publishForDevice(0, srcMapBytes, false, false, NativeAdrenoPhaseSubmit);
+        *outIova = s.iova;
+        *outSlot = hit;
+        *outDeferredMemIdx = spareIdx;
+        return kIOReturnSuccess;
+    }
+
     unsigned victim = 0;
     for (unsigned i = 0; i < EldenGpuRotatePresentState::kSrcSlots; ++i) {
         if (!gRotatePresent.slots[i].desc) { victim = i; break; }
@@ -129,36 +196,61 @@ static IOReturn eldenRotatePresentMapSrcLocked(IOMemoryDescriptor *desc, size_t 
     }
     auto &slot = gRotatePresent.slots[victim];
     NativeAdrenoVm *vm = gRotatePresent.vm->vm();
-    if (slot.desc) {
-        (void)g.submit->waitAll(&g.clock, 500000);
+    unsigned oldMemIdx = slot.memIdx;
+    IOMemoryDescriptor *oldDesc = slot.desc;
+    if (oldDesc) {
+        *outEvict = true;
+        if (slot.lastFence && fencePending(slot.lastFence))
+            (void)g.submit->wait(slot.lastFence, &g.clock, 500000);
         if (slot.handle) {
             IOReturn urc = vm->unmap(slot.handle);
-            if (urc) return urc;
+            if (urc) {
+                *outDeferredMemIdx = spareIdx;
+                return urc;
+            }
             slot.handle = 0;
         }
-        IOReturn rrc = slot.mem.release();
-        if (rrc) return rrc;
-        slot.desc->release();
         slot.desc = nullptr;
         slot.bytes = 0;
         slot.used = 0;
+        slot.lastFence = 0;
     }
+
     const uint64_t iova = EldenGpuRotatePresentState::kSrcBase + uint64_t(victim) * EldenGpuRotatePresentState::kSrcStep;
-    IOReturn rc = slot.mem.importDescriptor(desc, srcMapBytes, g.output_bits);
-    if (rc) return rc;
-    rc = vm->map(&slot.mem, 0, iova, 1u /*R*/, 0, 2, &slot.handle);
+    rc = vm->map(&gRotatePresent.memPool[spareIdx], 0, iova, 1u /*R*/, 0, 2, &slot.handle);
     if (rc) {
-        (void)slot.mem.release();
+        if (oldDesc) {
+            /* Both spareIdx and oldMemIdx need release outside g.lock. */
+            gRotatePresent.spareMemIdx = oldMemIdx;
+            IOLockUnlock(g.lock);
+            (void)gRotatePresent.memPool[spareIdx].release();
+            (void)gRotatePresent.memPool[oldMemIdx].release();
+            oldDesc->release();
+            IOLockLock(g.lock);
+            gRotatePresent.importBusy = false;
+        } else {
+            *outDeferredMemIdx = spareIdx;
+        }
         return rc;
     }
-    if (!slot.mem.ownerUncached())
-        (void)slot.mem.publishForDevice(0, srcMapBytes, false, false, NativeAdrenoPhaseSubmit);
+
+    /* Swap newly mapped spareIdx into victim slot; defer oldMemIdx release outside g.lock. */
+    slot.memIdx = spareIdx;
+    gRotatePresent.spareMemIdx = oldMemIdx;
     desc->retain();
     slot.desc = desc;
     slot.bytes = srcMapBytes;
     slot.iova = iova;
     slot.used = ++gRotatePresent.useSeq;
+    slot.lastFence = 0;
     *outIova = iova;
+    *outSlot = victim;
+    if (oldDesc) {
+        *outDeferredMemIdx = oldMemIdx;
+        *outDeferredDesc = oldDesc;
+    } else {
+        gRotatePresent.importBusy = false;
+    }
     return kIOReturnSuccess;
 }
 
@@ -261,15 +353,25 @@ extern "C" int elden_gpu_rotate_present(
     const uint32_t a2dRotate = (rotateMode == 0) ? 0u : ((rotateMode == 1) ? 3u : 1u);
     uint32_t fence = 0;
     uint64_t srcIova = 0;
+    unsigned srcSlot = EldenGpuRotatePresentState::kSrcSlots;
+    bool mapMiss = false;
+    bool mapEvict = false;
+    unsigned deferredMemIdx = EldenGpuRotatePresentState::kSrcSlots + 1u;
+    IOMemoryDescriptor *deferredDesc = nullptr;
     IOReturn rc = kIOReturnSuccess;
 
+    const uint64_t tEnter = g.clock.now_us(g.clock.cookie);
     IOLockLock(g.lock);
+    const uint64_t tLocked = g.clock.now_us(g.clock.cookie);
     if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned()) {
         IOLockUnlock(g.lock);
         return kIOReturnNotReady;
     }
     rc = eldenRotatePresentEnsureInitLocked(dstPhysical, dstMapBytes);
-    if (!rc) rc = eldenRotatePresentMapSrcLocked(srcMemory, srcMapBytes, &srcIova);
+    if (!rc) rc = eldenRotatePresentMapSrcLocked(
+        srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
+        &deferredMemIdx, &deferredDesc);
+    const uint64_t tMapped = g.clock.now_us(g.clock.cookie);
     if (!rc) {
         uint32_t *ibWords = static_cast<uint32_t *>(gRotatePresent.ibMem.mapping());
         const size_t wordCount = eldenBuildA830RotateBlitIb(
@@ -280,8 +382,20 @@ extern "C" int elden_gpu_rotate_present(
         g.submit->nextPriority(0);
         rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
         g.submit->nextPriority(-1);
+        if (!rc && srcSlot < EldenGpuRotatePresentState::kSrcSlots)
+            gRotatePresent.slots[srcSlot].lastFence = fence;
     }
+    const uint64_t tSubmitted = g.clock.now_us(g.clock.cookie);
     IOLockUnlock(g.lock);
+
+    /* Release evicted/duplicate descriptor memory outside g.lock, then return spare pool slot. */
+    if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
+        (void)gRotatePresent.memPool[deferredMemIdx].release();
+        if (deferredDesc) deferredDesc->release();
+        IOLockLock(g.lock);
+        gRotatePresent.importBusy = false;
+        IOLockUnlock(g.lock);
+    }
 
     if (rc) {
         ++gRotatePresent.failedCount;
@@ -315,6 +429,16 @@ extern "C" int elden_gpu_rotate_present(
         if (gRotatePresent.failedCount <= 4)
             IOLog("ELDEN_GPU_PRESENT wait fail fence=%u rc=0x%x\n", fence, (unsigned)rc);
         return rc;
+    }
+
+    const uint64_t tDone = g.clock.now_us(g.clock.cookie);
+    const uint64_t totalUs = tDone - tEnter;
+    if (totalUs > 2000ULL && gRotatePresent.spikeLogCount < 32u) {
+        ++gRotatePresent.spikeLogCount;
+        IOLog("ELDEN_GPU_PRESENT spike total_us=%llu lock_us=%llu map_us=%llu submit_us=%llu wait_us=%llu miss=%u evict=%u fence=%u\n",
+            (unsigned long long)totalUs, (unsigned long long)(tLocked - tEnter),
+            (unsigned long long)(tMapped - tLocked), (unsigned long long)(tSubmitted - tMapped),
+            (unsigned long long)(tDone - tSubmitted), (unsigned)mapMiss, (unsigned)mapEvict, fence);
     }
 
     ++gRotatePresent.submittedCount;
