@@ -99,7 +99,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         '        if(f->eapol&&live&&!dp.txReady){unlock();return;}',
-        '        if(f->eapol&&live&&(!dp.txReady||!tx_ready_ms||rx_now-tx_ready_ms<150ull)){unlock();return;}',
+        '        if(f->eapol&&live&&(!dp.txReady||!tx_ready_ms||rx_now-tx_ready_ms<300ull)){unlock();return;}',
     ))
     if oem_target_pdev or oem_tcl_v1:
         dp_state = 'static Dp dp;'
@@ -147,6 +147,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         wake_anchor = 'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);'
         wake_extra = wake_anchor + '''
     {static bool pre_stats_sent;
+     if(!dp.txReady)pre_stats_sent=false;
      if(dp.txReady&&!pre_stats_sent){
        uint8_t sb[64];WmiWriter ww;wmiBegin(ww,sb,sizeof(sb),kWmiCmdRequestStats);
        uint8_t *sc=wmiStruct(ww,kWmiTagRequestStatsCmd,5);
@@ -254,7 +255,19 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '        if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);\n'
         '    }',
         '    static uint32_t rejoin_tries;static uint64_t rejoin_at,rejoin_rev;\n'
+        '    static uint64_t hs_arm_ms;static uint32_t hs_eapol_tx;\n'
         '    if(sta.authorized||join_revision!=rejoin_rev){rejoin_tries=0;rejoin_at=0;rejoin_rev=join_revision;}\n'
+        '    if(sta.step==kStaAssociated&&!sta.authorized&&!sta.stopAsked&&!stopping&&!disabled&&dp.txReady&&rejoin_tries<3u){\n'
+        '        if(dp.st.txEapol>hs_eapol_tx){\n'
+        '            if(!hs_arm_ms){hs_arm_ms=now;}\n'
+        '            else if(now>=hs_arm_ms+3500ull){\n'
+        '                const uint32_t hv[]={rejoin_tries,dp.st.txEapol,dp.st.txCompletions,link.events};\n'
+        '                diag_line("HANDSHAKE_STALL tries/txEapol/done/ev",hv,4);\n'
+        '                hs_arm_ms=0;hs_eapol_tx=dp.st.txEapol;\n'
+        '                stadetail::beginTeardown(sta,now);\n'
+        '            }\n'
+        '        }else{hs_arm_ms=0;}\n'
+        '    }else{hs_arm_ms=0;hs_eapol_tx=dp.st.txEapol;}\n'
         '    if(staFinished(sta)&&!sta.authorized&&!sta.stopAsked&&!stopping&&!disabled&&rejoin_tries<3u){\n'
         '        if(!rejoin_at){rejoin_at=now+1500ull;}\n'
         '        else if(now>=rejoin_at){\n'

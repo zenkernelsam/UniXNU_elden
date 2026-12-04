@@ -7753,6 +7753,10 @@ native_staged_apps_dir(proc_t p, user_addr_t scratch, vnode_t dir, char *path, s
 			if (child_error) {
 				native_staged_apps_fail(child_error);
 			}
+			if (child_error == ENOSPC) {
+				error = ENOSPC;
+				break;
+			}
 			path[base] = '\0';
 		}
 	}
@@ -7775,7 +7779,7 @@ native_staged_apps_walk(proc_t p, user_addr_t scratch, vnode_t source, char *pat
 	size_t root = strlen(path);
 	if (pending.pool && pending.at && entries) {
 		native_staged_apps_dir(p, scratch, source, path, path_size, root + 1, &pending, entries, entries_size, buffer, chunk, ctx);
-		while (pending.count) {
+		while (pending.count && native_staged_apps_error != ENOSPC) {
 			const char *rel = pending.pool + pending.at[--pending.count];
 			if (root + 1 + strlen(rel) >= path_size) {
 				native_staged_apps_fail(ENAMETOOLONG);
@@ -7806,11 +7810,186 @@ native_staged_apps_walk(proc_t p, user_addr_t scratch, vnode_t source, char *pat
 		kfree_data(pending.pool, NATIVE_STAGED_APPS_POOL);
 	}
 }
+/* Wave 28m: One-time idempotent cleanup of leftover partial /private/var/staged_system_apps files
+ * written onto 2 GiB disk1s1 by Wave 28k's sheng-staged-apps=1. Pure-scalar ARM64, iterative
+ * (no kernel-stack recursion), never follows symlinks, never crosses mounts. */
+static const char elden_staged_cleanup_marker[] = "/private/var/db/.elden_staged_cleanup_w28m";
+#define ELDEN_STAGED_CLEAN_POOL (1024 * 1024)
+#define ELDEN_STAGED_CLEAN_DIRS 8192
+static int
+elden_staged_unlink_or_rmdir(proc_t p, user_addr_t scratch, const char *path, int is_dir)
+{
+	int32_t res = 0;
+	int err = copyout(path, scratch + 0xa00, strlen(path) + 1);
+	if (err) {
+		return err;
+	}
+	if (is_dir) {
+		struct rmdir_args rm = {.path = scratch + 0xa00};
+		err = rmdir(p, &rm, &res);
+	} else {
+		struct unlink_args ul = {.path = scratch + 0xa00};
+		err = unlink(p, &ul, &res);
+	}
+	return err == ENOENT ? 0 : err;
+}
+static void
+elden_staged_apps_cleanup_once(proc_t p, user_addr_t scratch, mount_t data_mount)
+{
+	vfs_context_t ctx = vfs_context_current();
+	vnode_t vp = NULLVP;
+	if (!vnode_lookup(elden_staged_cleanup_marker, VNODE_LOOKUP_NOFOLLOW, &vp, ctx)) {
+		vnode_put(vp);
+		printf("ELDEN_STAGED_CLEAN clean=0 marker=w28m files=0 dirs=0 err=0\n");
+		return;
+	}
+	unsigned rm_files = 0, rm_dirs = 0;
+	int clean_err = 0;
+	vnode_t root_vp = NULLVP;
+	int lerr = vnode_lookup("/private/var/staged_system_apps", VNODE_LOOKUP_NOFOLLOW, &root_vp, ctx);
+	if (!lerr) {
+		int valid_root = (vnode_vtype(root_vp) == VDIR && vnode_mount(root_vp) == data_mount);
+		vnode_put(root_vp);
+		if (valid_root) {
+			char *pool = kalloc_data(ELDEN_STAGED_CLEAN_POOL, Z_WAITOK);
+			uint32_t *at = kalloc_data(ELDEN_STAGED_CLEAN_DIRS * sizeof(uint32_t), Z_WAITOK);
+			uint8_t *entries = kalloc_data(8192, Z_WAITOK);
+			char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
+			if (pool && at && entries && path) {
+				uint32_t used = 0, count = 0;
+				static const char base_dir[] = "/private/var/staged_system_apps";
+				memcpy(pool, base_dir, sizeof(base_dir));
+				at[count++] = 0;
+				used = (uint32_t)sizeof(base_dir);
+				for (uint32_t idx = 0; idx < count; ++idx) {
+					const char *cur = pool + at[idx];
+					vnode_t dvp = NULLVP;
+					if (vnode_lookup(cur, VNODE_LOOKUP_NOFOLLOW, &dvp, ctx)) {
+						continue;
+					}
+					if (vnode_vtype(dvp) != VDIR || vnode_mount(dvp) != data_mount) {
+						vnode_put(dvp);
+						continue;
+					}
+					if (!VNOP_OPEN(dvp, FREAD, ctx)) {
+						off_t off = 0;
+						for (int eof = 0; !eof;) {
+							uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+							if (!uio) {
+								clean_err = ENOMEM;
+								break;
+							}
+							uio_addiov(uio, CAST_USER_ADDR_T(entries), 8192);
+							int cnt = 0;
+							int rerr = vnode_readdir64(dvp, uio, VNODE_READDIR_EXTENDED, &eof, &cnt, ctx);
+							uint32_t filled = 8192 - (uint32_t)uio_resid(uio);
+							off = uio_offset(uio);
+							uio_free(uio);
+							if (rerr || !filled) {
+								if (rerr && !clean_err) clean_err = rerr;
+								break;
+							}
+							for (uint32_t pos = 0; pos + offsetof(struct direntry, d_name) < filled;) {
+								struct direntry *ent = (struct direntry *)(entries + pos);
+								if (!ent->d_reclen || pos + ent->d_reclen > filled) {
+									break;
+								}
+								pos += ent->d_reclen;
+								const char *name = ent->d_name;
+								if (!ent->d_ino || !strcmp(name, ".") || !strcmp(name, "..")) {
+									continue;
+								}
+								int n = snprintf(path, MAXPATHLEN, "%s/%s", cur, name);
+								if (n <= 0 || (size_t)n >= MAXPATHLEN) {
+									continue;
+								}
+								vnode_t cvp = NULLVP;
+								if (!vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT, &cvp, ctx, dvp)) {
+									enum vtype vt = vnode_vtype(cvp);
+									int same_mnt = (vnode_mount(cvp) == data_mount);
+									vnode_put(cvp);
+									if (!same_mnt) continue;
+									if (vt == VDIR) {
+										size_t plen = (size_t)n + 1;
+										if (count < ELDEN_STAGED_CLEAN_DIRS && ELDEN_STAGED_CLEAN_POOL - used >= plen) {
+											memcpy(pool + used, path, plen);
+											at[count++] = used;
+											used += (uint32_t)plen;
+										}
+									} else {
+										int uerr = elden_staged_unlink_or_rmdir(p, scratch, path, 0);
+										if (!uerr) rm_files++;
+										else if (!clean_err) clean_err = uerr;
+									}
+								}
+							}
+						}
+						VNOP_CLOSE(dvp, FREAD, ctx);
+					}
+					vnode_put(dvp);
+				}
+				for (uint32_t idx = count; idx > 0; --idx) {
+					int derr = elden_staged_unlink_or_rmdir(p, scratch, pool + at[idx - 1], 1);
+					if (!derr) rm_dirs++;
+					else if (!clean_err) clean_err = derr;
+				}
+			} else {
+				clean_err = ENOMEM;
+			}
+			if (path) kfree_data(path, MAXPATHLEN);
+			if (entries) kfree_data(entries, 8192);
+			if (at) kfree_data(at, ELDEN_STAGED_CLEAN_DIRS * sizeof(uint32_t));
+			if (pool) kfree_data(pool, ELDEN_STAGED_CLEAN_POOL);
+		}
+	}
+	(void)elden_staged_unlink_or_rmdir(p, scratch, native_staged_apps_marker, 0);
+	if (!clean_err) {
+		vnode_t marker = NULLVP;
+		int merr = vnode_open(elden_staged_cleanup_marker, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0644, 0, &marker, ctx);
+		if (!merr) {
+			(void)VNOP_FSYNC(marker, MNT_WAIT, ctx);
+			merr = vnode_close(marker, FWRITE, ctx);
+		}
+		if (merr) clean_err = merr;
+	}
+	struct vfsstatfs *sf = vfs_statfs(data_mount);
+	uint64_t free_mib = sf ? (((uint64_t)sf->f_bavail * (uint64_t)sf->f_bsize) >> 20) : 0;
+	printf("ELDEN_STAGED_CLEAN clean=1 marker=w28m files=%u dirs=%u err=%d free_mib=%llu\n",
+	    rm_files, rm_dirs, clean_err, (unsigned long long)free_mib);
+}
+/* Wave 28m: Zero-copy read-only bindfs union of OS /private/var/staged_system_apps over /Applications
+ * (adapted from UniXNU-sheng owner-staged-apps=1). Mounted BEFORE Data covers /private/var; writes 0 B to disk1s1. */
+volatile int native_staged_union_stage = 0;
+volatile int native_staged_union_status = -1;
+static void
+native_staged_apps_union(proc_t p, user_addr_t scratch)
+{
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
+		return;
+	}
+	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";
+	native_gpu_addon_mount(p, scratch, 0x800, source, sizeof(source), point, sizeof(point),
+	    "/Applications/Preferences.app/Info.plist", "/Applications/Weather.app/Info.plist",
+	    &native_staged_union_stage, &native_staged_union_status);
+	printf("ELDEN_STAGED_UNION stage=%d status=%d\n", native_staged_union_stage, native_staged_union_status);
+}
 static void
 native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
 {
 	uint32_t enabled = 0;
 	if (!PE_parse_boot_argn("sheng-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
+		elden_staged_apps_cleanup_once(p, scratch, data_mount);
+		return;
+	}
+	/* Hard free-space floor (512 MiB) so manual sheng-staged-apps=1 can never exhaust 2 GiB disk1s1. */
+	struct vfsstatfs *sf = vfs_statfs(data_mount);
+	uint64_t free_bytes = sf ? ((uint64_t)sf->f_bavail * (uint64_t)sf->f_bsize) : 0;
+	if (free_bytes < (UINT64_C(512) << 20)) {
+		native_staged_apps_error = ENOSPC;
+		native_staged_apps_stage = -3;
+		printf("ELDEN_STAGED_COPY refused_low_space free_mib=%llu need_mib=512\n",
+		    (unsigned long long)(free_bytes >> 20));
 		return;
 	}
 	vfs_context_t ctx = vfs_context_current();
@@ -7915,6 +8094,8 @@ native_owner_data_prepare(proc_t p, user_addr_t scratch)
 	    (error = copyout("/private/var", request.path, 13)) ||
 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) ||
 	    (error = copyout(payload, request.data, sizeof(payload)))) goto done;
+	/* Still the OS volume's /private/var before Data mounts over it. */
+	native_staged_apps_union(p, scratch);
 	native_owner_data_stage = 2;
 	vnode_t check_target = NULLVP, check_spec = NULLVP;
 	int target_error = vnode_lookup("/private/var", 0, &check_target, vfs_context_current());

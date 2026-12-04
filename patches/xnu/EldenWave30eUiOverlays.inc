@@ -91,6 +91,22 @@ elden_w30e_verify_bindfs_file(const char *path, size_t expected_len)
     return error ? error : closed;
 }
 
+static int
+elden_w30e_verify_bindfs_present(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULLVP;
+    int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+    if (error) return error;
+    mount_t mount = vnode_mount(vp);
+    if (vnode_vtype(vp) != VREG || strcmp(vfs_statfs(mount)->f_fstypename, "bindfs") ||
+        (vfs_flags(mount) & (MNT_RDONLY | MNT_UNION)) != (MNT_RDONLY | MNT_UNION)) {
+        error = EIO;
+    }
+    int closed = vnode_close(vp, FREAD, ctx);
+    return error ? error : closed;
+}
+
 static void
 elden_wave30e_ui_overlays_prepare(proc_t p, user_addr_t scratch)
 {
@@ -134,6 +150,18 @@ elden_wave30e_ui_overlays_prepare(proc_t p, user_addr_t scratch)
         if (!err) err = elden_w30e_verify_bindfs_file(wp_own, sizeof(elden_w30e_wallpaper_plist));
         printf("ELDEN_W30E_OVERLAY name=wallpaper_any stage=%d error=%d bytes=%lu\n",
             m_stage, err, (unsigned long)sizeof(elden_w30e_wallpaper_plist));
+        /* Verify parent wallpaper_any union fallthrough reaches native_gpu_addon4/5 PNG sub-mounts. */
+        int bg_err = elden_w30e_verify_bindfs_present(
+            "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+            "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+            "7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca/main.caml");
+        int fg_err = elden_w30e_verify_bindfs_present(
+            "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+            "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+            "7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca/main.caml");
+        printf("ELDEN_W30E_OVERLAY name=wallpaper_any_submounts wp4=%d/%d wp5=%d/%d bg_err=%d fg_err=%d\n",
+            native_gpu_addon4_stage, native_gpu_addon4_status,
+            native_gpu_addon5_stage, native_gpu_addon5_status, bg_err, fg_err);
     }
 
     /* 2. AG-8 Part 2: Empty AVCaptureSession.plist read-only bindfs union on CMCapture.framework */
