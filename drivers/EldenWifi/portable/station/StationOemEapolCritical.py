@@ -153,9 +153,12 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
             owner_io.read(owner_io.owner,0x1e04040u),owner_io.read(owner_io.owner,0x3004u),
             owner_io.read(owner_io.owner,0x3278u),
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x28u):0xffffffffu,
-            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x30u):0xffffffffu,link.events
+            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x30u):0xffffffffu,
+            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x34u):0xffffffffu,
+            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x38u):0xffffffffu,
+            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x3cu):0xffffffffu,link.events
         };
-        diag_line("CEPWR_TX scratch/wake/win/ee/err/ev",cepwr_tx,6);}'''
+        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cepwr_tx,9);}'''
         edits.append((diag_anchor, diag_extra))
         wake_anchor = 'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);'
         wake_extra = wake_anchor + '''
@@ -281,7 +284,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
             const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const uint64_t m1_guard=4000ull;
-            const bool skip=m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen_flag,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
             m1_last_ms=rx_now;
             m1_tx_seen=dp.st.txEapol;
