@@ -454,24 +454,39 @@ done:
     printf("ELDEN_BOOT timezone=Asia/Hong_Kong ok=%d err=%d zi_err=%d def_ok=%d\n",
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
     elden_poster_snap_clean_w28k(p, scratch);
-    /* Wave 28r: Clear stale persistent HardwareKeyboardLastSeen / KeyboardMinimized state
-     * left from pre-28j 0x01/0x06 HID boots and seed Managed Preferences before cfprefsd starts
-     * (matching ios-on-switch-lmao kern_exec.c:8747,8791). Pure-scalar, zero FP/SIMD. */
+    /* Wave 28s: Clear stale persistent HardwareKeyboardLastSeen / KeyboardMinimized state
+     * left from pre-28j 0x01/0x06 HID boots and seed Managed Preferences in BOTH
+     * com.apple.keyboard.preferences AND com.apple.Preferences before cfprefsd starts
+     * (UIKitCore UIKeyboardPreferencesController reads AutomaticMinimizationEnabled and
+     * HardwareKeyboardLastSeen from com.apple.Preferences). Pure-scalar, zero FP/SIMD. */
     {
         static const char mp_root[] = "/private/var/Managed Preferences";
         static const char mp_mob[] = "/private/var/Managed Preferences/mobile";
         static const char mp_kbd[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
+        static const char mp_pref[] = "/private/var/Managed Preferences/mobile/com.apple.Preferences.plist";
         static const char usr_kbd[] = "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist";
-        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28r";
+        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28s";
         static const char mp_body[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
             "<plist version=\"1.0\"><dict>"
             "<key>HardwareKeyboardLastSeen</key><false/>"
             "<key>KeyboardMinimized</key><false/>"
+            "<key>KeyboardAutomaticMinimizationEnabled</key><false/>"
             "<key>KeyboardUseProLayout</key><false/>"
             "</dict></plist>\n";
-        int mp_err = 0, usr_ul = -1, kbd_clean = 0;
+        static const char pref_body[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+            "<plist version=\"1.0\"><dict>"
+            "<key>HardwareKeyboardLastSeen</key><false/>"
+            "<key>KeyboardMinimized</key><false/>"
+            "<key>KeyboardAutomaticMinimizationEnabled</key><false/>"
+            "<key>UIKeyboardAutomaticMinimizationEnabled</key><false/>"
+            "<key>KeyboardFloating</key><false/>"
+            "<key>KeyboardSplit</key><false/>"
+            "</dict></plist>\n";
+        int mp_err = 0, pref_err = 0, usr_ul = -1, kbd_clean = 0;
         int32_t kres = 0;
         if (copyout(mp_root, scratch, sizeof(mp_root)) == 0) {
             struct mkdir_args m1 = {.path = scratch, .mode = 0755};
@@ -503,6 +518,28 @@ done:
                 (void)sys_close(p, &kc, &kres);
             }
         }
+        if (!mp_err && copyout(mp_pref, scratch, sizeof(mp_pref)) == 0) {
+            struct open_args po = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            int32_t pfd = -1;
+            pref_err = open(p, &po, &pfd);
+            if (!pref_err) {
+                size_t plen = sizeof(pref_body) - 1;
+                pref_err = copyout(pref_body, scratch + 0x200, plen);
+                if (!pref_err) {
+                    struct write_args pw = {.fd = pfd, .cbuf = scratch + 0x200, .nbyte = plen};
+                    user_ssize_t pwr = 0;
+                    pref_err = write(p, &pw, &pwr);
+                    if (!pref_err && pwr != (user_ssize_t)plen) pref_err = EIO;
+                }
+                if (!pref_err) { struct fchown_args po2 = {.fd = pfd, .uid = 0, .gid = 0}; (void)fchown(p, &po2, &kres); }
+                if (!pref_err) { struct fchmod_args pm2 = {.fd = pfd, .mode = 0644}; (void)fchmod(p, &pm2, &kres); }
+                if (!pref_err) { struct fsync_args ps = {.fd = pfd}; (void)fsync(p, &ps, &kres); }
+                struct close_args pc = {.fd = pfd};
+                (void)sys_close(p, &pc, &kres);
+            }
+        } else {
+            pref_err = mp_err;
+        }
         int marker_exists = 0;
         if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
             struct open_args chk = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
@@ -529,7 +566,7 @@ done:
                 }
             }
         }
-        printf("ELDEN_KBD_PREFS clean=%d marker=w28r managed_err=%d user_unlink=%d\n", kbd_clean, mp_err, usr_ul);
+        printf("ELDEN_KBD_PREFS clean=%d marker=w28s managed_err=%d pref_err=%d user_unlink=%d\n", kbd_clean, mp_err, pref_err, usr_ul);
     }
     elden_watchdog_policy_status=error;
     printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (nehelper; locationd=disabled)\n",error,reused,unported);

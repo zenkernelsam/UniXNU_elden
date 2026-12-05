@@ -5,7 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-enum { EldenSpmiAdcOwner=1, EldenSpmiBtOwner=2, EldenSpmiRtcOwner=3 };
+enum { EldenSpmiAdcOwner=1, EldenSpmiBtOwner=2, EldenSpmiRtcOwner=3, EldenSpmiButtonsOwner=4 };
 typedef void (*EldenSpmiDelay)(void *,unsigned);
 /* One bus0/EE0 gate shared by ADC, WCN and the rare RTC callbacks. Called from
  * their workers or early platform clock initialization, never IRQ context.

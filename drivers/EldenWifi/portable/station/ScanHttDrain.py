@@ -32,19 +32,17 @@ def link_header(data):
              link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
           const uint32_t mstat = link.io.read(link.io.ctx, 0x48u);
           const uint32_t mstate = (mstat >> 8) & 0xffu;
-          if (mstate != 0u && mstat != 0xffffffffu) {
+          if ((mstate == 3u || mstate == 4u) && mstat != 0xffffffffu) {
             const uint32_t chdb = link.io.read(link.io.ctx, 0x18u);
             if (chdb >= 0x100u && (chdb & 3u) == 0u && chdb + 8u * 127u + 8u <= 0x100000u) {
               link.io.write(link.io.ctx, chdb + 8u * 127u + 4u, 0u);
               link.io.write(link.io.ctx, chdb + 8u * 127u, 1u);
             }
           }
-          if (mstate == 3u && mstat != 0xffffffffu) {
+          if ((mstate == 5u || mstate == 6u) && mstat != 0xffffffffu) {
             const uint32_t mctrl = link.io.read(link.io.ctx, 0x38u);
-            link.io.write(link.io.ctx, 0x38u, mctrl & ~0xff02u);
+            link.io.write(link.io.ctx, 0x38u, (mctrl & ~0xff02u) | 0x0200u);
           }
-          link.io.write(link.io.ctx, 0x3004u, 0u);
-          (void)link.io.read(link.io.ctx, 0x3004u);
           link.io.write(link.io.ctx, 0x3004u, 1u);
           for (unsigned wk = 0; wk < 16u; ++wk) {
             const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);
@@ -78,19 +76,17 @@ def link_header(data):
                  link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
               const uint32_t mstat = link.io.read(link.io.ctx, 0x48u);
               const uint32_t mstate = (mstat >> 8) & 0xffu;
-              if (mstate != 0u && mstat != 0xffffffffu) {
+              if ((mstate == 3u || mstate == 4u) && mstat != 0xffffffffu) {
                 const uint32_t chdb = link.io.read(link.io.ctx, 0x18u);
                 if (chdb >= 0x100u && (chdb & 3u) == 0u && chdb + 8u * 127u + 8u <= 0x100000u) {
                   link.io.write(link.io.ctx, chdb + 8u * 127u + 4u, 0u);
                   link.io.write(link.io.ctx, chdb + 8u * 127u, 1u);
                 }
               }
-              if (mstate == 3u && mstat != 0xffffffffu) {
+              if ((mstate == 5u || mstate == 6u) && mstat != 0xffffffffu) {
                 const uint32_t mctrl = link.io.read(link.io.ctx, 0x38u);
-                link.io.write(link.io.ctx, 0x38u, mctrl & ~0xff02u);
+                link.io.write(link.io.ctx, 0x38u, (mctrl & ~0xff02u) | 0x0200u);
               }
-              link.io.write(link.io.ctx, 0x3004u, 0u);
-              (void)link.io.read(link.io.ctx, 0x3004u);
               link.io.write(link.io.ctx, 0x3004u, 1u);
               for (unsigned wk = 0; wk < 16u; ++wk) {
                 const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);

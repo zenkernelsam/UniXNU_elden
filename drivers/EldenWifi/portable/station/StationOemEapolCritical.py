@@ -149,7 +149,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         wake_extra = '''follow(now);
     if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else tx_ready_ms=0;
     if(!live||early_m1_gen!=generation||m3_seen_flag){early_m1_len=0;}
-    else if(early_m1_len>=21u&&dp.txReady&&sta.vdevUp&&tx_ready_ms&&!m1_last_ms){
+    else if(early_m1_len>=21u&&dp.txReady&&sta.vdevUp&&tx_ready_ms&&now>=tx_ready_ms+350ull&&!m1_last_ms){
         uint64_t rsession;lock();rsession=control_session;unlock();
         if(rsession){
             uint32_t ebytes=early_m1_len-14u;
@@ -200,8 +200,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     edits.append((
         'prepared=1;owner_io=*io;arenaInit(arena,(uint8_t *)cpu,bus,bytes);',
         'prepared=1;owner_io=*io;raw_io_write=owner_io.write;owner_io.write=barrier_io_write;'
-        '{const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);'
-        'if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);owner_io.write(owner_io.owner,chdb+8u*127u,1u);}}'
         'arenaInit(arena,(uint8_t *)cpu,bus,bytes);'
     ))
     edits.append((
@@ -216,22 +214,23 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '    if(old_w==1u&&scr==2u)return true;\n'
         '    uint32_t mstat=owner_io.read(owner_io.owner,0x48u);\n'
         '    uint32_t mstate=(mstat>>8)&0xffu;\n'
-        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
-        '    if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){\n'
-        '        owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
-        '        owner_io.write(owner_io.owner,chdb+8u*127u,1u);\n'
-        '    }\n'
-        '    /* Preserve MHIcontrol=0x200 in M2 (wave28m PASS had MHIcontrol=0x200, MHIstatus=0x201).\n'
-        '     * Only clear M3 suspend state (mstate==3u) to avoid wiping M2 into 0x0000. */\n'
-        '    if(mstate==3u&&mstat!=0xffffffffu){\n'
-        '        const uint32_t mctrl=owner_io.read(owner_io.owner,0x38u);\n'
-        '        owner_io.write(owner_io.owner,0x38u,mctrl&~0xff02u);\n'
-        '        for(unsigned mi=0;mi<32u;++mi){\n'
-        '            mstat=owner_io.read(owner_io.owner,0x48u);\n'
-        '            if(((mstat>>8)&0xffu)==0u||mstat==0xffffffffu)break;\n'
+        '    /* linux/mhi.h: M0=2, M1=3, M2=4, M3=5, M3_FAST=6. Only ring DEV_WAKE_DB (127)\n'
+        '     * in M1/M2 autonomous sleep, and only transition M3/M3_FAST back to M0 (0x0200). */\n'
+        '    if((mstate==3u||mstate==4u)&&mstat!=0xffffffffu){\n'
+        '        const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
+        '        if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){\n'
+        '            owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
+        '            owner_io.write(owner_io.owner,chdb+8u*127u,1u);\n'
         '        }\n'
         '    }\n'
-        '    if(old_w==1u){owner_io.write(owner_io.owner,0x3004u,0u);(void)owner_io.read(owner_io.owner,0x3004u);}\n'
+        '    if((mstate==5u||mstate==6u)&&mstat!=0xffffffffu){\n'
+        '        const uint32_t mctrl=owner_io.read(owner_io.owner,0x38u);\n'
+        '        owner_io.write(owner_io.owner,0x38u,(mctrl&~0xff02u)|0x0200u);\n'
+        '        for(unsigned mi=0;mi<32u;++mi){\n'
+        '            mstat=owner_io.read(owner_io.owner,0x48u);\n'
+        '            if(((mstat>>8)&0xffu)==2u||mstat==0xffffffffu)break;\n'
+        '        }\n'
+        '    }\n'
         '    owner_io.write(owner_io.owner,0x3004u,1u);\n'
         '    for(unsigned i=0;i<32u;++i){\n'
         '        scr=owner_io.read(owner_io.owner,0x01e04040u);\n'
@@ -334,7 +333,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const bool settle=!tx_ready_ms;
+            const bool settle=!tx_ready_ms||(rx_now-tx_ready_ms<350ull);
             if(live&&(!dp.txReady||!sta.vdevUp||settle)&&!m3_seen_flag&&bytes<=sizeof(early_m1_buf)){
                 for(uint32_t ci=0;ci<bytes;++ci)early_m1_buf[ci]=frame[ci];
                 early_m1_len=bytes;early_m1_gen=generation;
@@ -342,9 +341,9 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
                 diag_line("EAPOL_M1_CACHE ready/up/bytes/gen",cv,4);
                 return;
             }
-            const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<1500ull);
-            const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<1500ull);
-            const uint64_t m1_guard=1500ull;
+            const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
+            const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
+            const uint64_t m1_guard=4000ull;
             const bool skip=!dp.txReady||!sta.vdevUp||m3_seen_flag||settle||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen_flag,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
             m1_last_ms=rx_now;
