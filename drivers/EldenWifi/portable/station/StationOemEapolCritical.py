@@ -158,7 +158,16 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x38u):0xffffffffu,
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x3cu):0xffffffffu,link.events
         };
-        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cepwr_tx,9);}'''
+        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cepwr_tx,9);
+        const uint32_t dp_ring_ro[]={
+            owner_io.read(owner_io.owner,kDpIdleLinkR2),
+            owner_io.read(owner_io.owner,kDpIdleLinkR2+4u),
+            owner_io.read(owner_io.owner,kDpSw2WbmR2),
+            owner_io.read(owner_io.owner,kDpSw2WbmR2+4u),
+            owner_io.read(owner_io.owner,kUnitTcl),
+            owner_io.read(owner_io.owner,kUnitWbm)
+        };
+        diag_line("DP_RING_RO idlH/idlT/s2wH/s2wT/tcl0/wbm0",dp_ring_ro,6);}'''
         edits.append((diag_anchor, diag_extra))
         wake_anchor = 'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);'
         wake_extra = wake_anchor + '''
@@ -492,7 +501,7 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
     text = replace_once(
         text,
         '  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware',
-        '  put32(e + 16, length & 0xffffu); // r98: clean logs + silent post-TX flush + full L3 telemetry',
+        '  put32(e + 16, (length & 0xffffu) | (critical ? (1u << 21) : 0u)); // wave29p: HAL_TCL_DATA_CMD_INFO2_TO_FW for EAPOL',
         'r88: pktOff=0 in w4',
     )
     text = replace_once(
