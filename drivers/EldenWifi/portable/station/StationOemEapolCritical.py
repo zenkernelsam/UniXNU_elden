@@ -58,6 +58,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
+        if(f->eapol&&owner_io.read(owner_io.owner,0x3004u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg});
         dp.tid=normal_tid;
         if(sent)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
@@ -137,6 +138,15 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         dp.st.rxEntries,dp.st.excEntries
     };
     diag_line("WBM_SUM src/rsn/nAck/fwRel/badC/rx/exc",wbm_sum,7);
+    const uint32_t wbm_alt[]={
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+1u*kDpWbm2SwR2Stride),
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+1u*kDpWbm2SwR2Stride+4u),
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+2u*kDpWbm2SwR2Stride),
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+2u*kDpWbm2SwR2Stride+4u),
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+4u*kDpWbm2SwR2Stride),
+        owner_io.read(owner_io.owner,kDpWbm2Sw0R2+4u*kDpWbm2SwR2Stride+4u)
+    };
+    diag_line("WBM_ALT sw1H/sw1T/sw2H/sw2T/sw4H/sw4T",wbm_alt,6);
     if(dp.st.txFrames&&(dp.st.txCompletions<dp.st.txFrames||(!dp.st.txAcked&&!dp.st.txFwReleased))){
         const uint32_t bhi=owner_io.read(owner_io.owner,0x28u);
         const uint32_t cepwr_tx[]={
@@ -189,6 +199,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
+        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);}\n'
         '    linkRun(link,now);\n'
         '    {static unsigned scan_ce_diag;if(!scan_ce_diag&&(link.step==612||link.error==-4)){\n'
         '      scan_ce_diag=1;\n'
@@ -267,11 +278,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const bool settle=!tx_ready_ms;
             const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const uint64_t m1_guard=4000ull;
-            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen_flag||settle||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            const bool skip=m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen_flag,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
             m1_last_ms=rx_now;
             m1_tx_seen=dp.st.txEapol;
