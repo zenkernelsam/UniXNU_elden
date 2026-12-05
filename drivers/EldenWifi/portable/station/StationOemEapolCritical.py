@@ -57,7 +57,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        if(f->eapol)(void)umac_ensure_awake(5u,(uint32_t)sta.step);
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg});
         dp.tid=normal_tid;
         if(sent)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
@@ -146,26 +145,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         diag_line("CEPWR_TX scratch/wake/win/ee/err/ev",cepwr_tx,6);}'''
         edits.append((diag_anchor, diag_extra))
         wake_anchor = 'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);'
-        wake_extra = '''follow(now);
-    if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else tx_ready_ms=0;
-    if(!live||early_m1_gen!=generation||m3_seen_flag){early_m1_len=0;}
-    else if(early_m1_len>=21u&&dp.txReady&&sta.vdevUp&&tx_ready_ms&&now>=tx_ready_ms+350ull&&!m1_last_ms){
-        uint64_t rsession;lock();rsession=control_session;unlock();
-        if(rsession){
-            uint32_t ebytes=early_m1_len-14u;
-            const uint32_t elen=4u+(((uint32_t)early_m1_buf[16]<<8)|early_m1_buf[17]);
-            if(elen>=4u&&elen<ebytes)ebytes=elen;
-            m1_last_ms=now;m1_tx_seen=dp.st.txEapol;
-            uint8_t rmsg[PIANO_WIFI_8021X_MSG_MAX];
-            const uint32_t rn=netBuildEapolRx(rmsg,sizeof(rmsg),++message_sequence,generation,early_m1_buf+6,early_m1_buf+14,ebytes);
-            const auto rkind=netEapolKind(early_m1_buf+14,ebytes);
-            const uint32_t rfacts[]={rkind.message,ebytes,(uint32_t)dp.txReady,(uint32_t)sta.vdevUp};
-            early_m1_len=0;
-            diag_line("EAPOL_M1_REPLAY msg/bytes/TXready/up",rfacts,4);
-            if(rn)(void)send_message(rsession,rmsg,rn);
-        }
-    }
-    key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);
+        wake_extra = wake_anchor + '''
     {static bool pre_stats_sent;
      if(!dp.txReady)pre_stats_sent=false;
      if(dp.txReady&&!pre_stats_sent){
@@ -179,10 +159,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         'static uint64_t control_session,profile_revision,join_revision;',
         'static uint64_t control_session,profile_revision,join_revision;\n'
         'static uint64_t rx_now,tx_ready_ms,m1_last_ms;\n'
-        'static uint32_t m1_tx_seen,early_m1_len,early_m1_gen;\n'
-        'static bool m3_seen_flag;\n'
-        'static uint8_t early_m1_buf[256];\n'
-        'static bool umac_ensure_awake(uint32_t tag,uint32_t step);'
+        'static uint32_t m1_tx_seen;\n'
+        'static bool m3_seen_flag;'
     ))
     edits.append((
         'static EldenPortableIo owner_io;',
@@ -207,49 +185,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         'httFill(htt);const ChipIo chip{owner_io.owner,owner_io.read,owner_io.write};'
     ))
     edits.append((
-        'static void station_turn(uint64_t now){',
-        'static bool umac_ensure_awake(uint32_t tag,uint32_t step){\n'
-        '    const uint32_t old_w=owner_io.read(owner_io.owner,0x3004u);\n'
-        '    uint32_t scr=(old_w==1u)?owner_io.read(owner_io.owner,0x01e04040u):0u;\n'
-        '    if(old_w==1u&&scr==2u)return true;\n'
-        '    uint32_t mstat=owner_io.read(owner_io.owner,0x48u);\n'
-        '    uint32_t mstate=(mstat>>8)&0xffu;\n'
-        '    /* linux/mhi.h: M0=2, M1=3, M2=4, M3=5, M3_FAST=6. Only ring DEV_WAKE_DB (127)\n'
-        '     * in M1/M2 autonomous sleep, and only transition M3/M3_FAST back to M0 (0x0200). */\n'
-        '    if((mstate==3u||mstate==4u)&&mstat!=0xffffffffu){\n'
-        '        const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
-        '        if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){\n'
-        '            owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
-        '            owner_io.write(owner_io.owner,chdb+8u*127u,1u);\n'
-        '        }\n'
-        '    }\n'
-        '    if((mstate==5u||mstate==6u)&&mstat!=0xffffffffu){\n'
-        '        const uint32_t mctrl=owner_io.read(owner_io.owner,0x38u);\n'
-        '        owner_io.write(owner_io.owner,0x38u,(mctrl&~0xff02u)|0x0200u);\n'
-        '        for(unsigned mi=0;mi<32u;++mi){\n'
-        '            mstat=owner_io.read(owner_io.owner,0x48u);\n'
-        '            if(((mstat>>8)&0xffu)==2u||mstat==0xffffffffu)break;\n'
-        '        }\n'
-        '    }\n'
-        '    owner_io.write(owner_io.owner,0x3004u,1u);\n'
-        '    for(unsigned i=0;i<32u;++i){\n'
-        '        scr=owner_io.read(owner_io.owner,0x01e04040u);\n'
-        '        if(scr==2u||scr==0xffffffffu)break;\n'
-        '    }\n'
-        '    static unsigned umac_rewake_logs;\n'
-        '    if(umac_rewake_logs<16u){\n'
-        '        ++umac_rewake_logs;\n'
-        '        const uint32_t mhi_packed=(mstat&0xffffu)|((owner_io.read(owner_io.owner,0x38u)&0xffffu)<<16);\n'
-        '        const uint32_t uv[]={tag,step,old_w,scr,mhi_packed,link.events};\n'
-        '        diag_line("UMAC_REWAKE tag/step/oldW/scr/mhi/ev",uv,6);\n'
-        '    }\n'
-        '    return scr==2u;\n'
-        '}\n'
-        'static void station_turn(uint64_t now){'
-    ))
-    edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    if(link.step==kLinkRxRings)(void)umac_ensure_awake(1u,(uint32_t)link.step);\n'
         '    linkRun(link,now);\n'
         '    {static unsigned scan_ce_diag;if(!scan_ce_diag&&(link.step==612||link.error==-4)){\n'
         '      scan_ce_diag=1;\n'
@@ -268,17 +204,13 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '      const uint32_t cpw[]={cio.read(cio.ctx,0x1e04040),cio.read(cio.ctx,0x3008),cio.read(cio.ctx,0x38),cio.read(cio.ctx,0x48),cio.read(cio.ctx,0x3004),link.events};\n'
         '      diag_line("CEPWR_SCAN scratch/reset/mhictrl/mhistat/wake/ev",cpw,6);\n'
         '    }}\n'
-        '    static uint32_t rescan_tries,rescan_wake_tries;static uint64_t rescan_at;\n'
-        '    if(link.scan.count>0){rescan_tries=0;rescan_wake_tries=0;rescan_at=0;}\n'
+        '    static uint32_t rescan_tries;static uint64_t rescan_at;\n'
+        '    if(link.scan.count>0){rescan_tries=0;rescan_at=0;}\n'
         '    const bool need_rescan=!stopping&&!disabled&&link.ready.seen&&link.endpoint>0&&link.scan.count==0&&rescan_tries<4u&&\n'
         '        ((link.step==kLinkHandOff&&link.scanCompleted)||(link.step==kLinkStopped&&link.error==kLinkErrTransport));\n'
         '    if(need_rescan){\n'
         '        if(!rescan_at){rescan_at=now+1000ull;}\n'
         '        else if(now>=rescan_at){\n'
-        '            if(!umac_ensure_awake(2u,(uint32_t)link.step)&&rescan_wake_tries<10u){\n'
-        '                ++rescan_wake_tries;rescan_at=now+50ull;\n'
-        '            }else{\n'
-        '            rescan_wake_tries=0;\n'
         '            const int prev_step=link.step,prev_err=link.error;\n'
         '            if(link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
         '                const auto &ep=link.htc.ep[link.httEndpoint];\n'
@@ -307,9 +239,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '            }\n'
         '            const uint32_t rv[]={rescan_tries,(uint32_t)prev_step,(uint32_t)prev_err,link.scan.count};\n'
         '            diag_line("RESCAN_ARM tries/step/err/bss",rv,4);\n'
-        '            }\n'
         '        }\n'
-        '    }else{rescan_at=0;rescan_wake_tries=0;}\n'
+        '    }else{rescan_at=0;}\n'
         '    if(link.step==kLinkHandOff&&!need_rescan){'
     ))
     edits.append((
@@ -333,14 +264,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const bool settle=!tx_ready_ms||(rx_now-tx_ready_ms<350ull);
-            if(live&&(!dp.txReady||!sta.vdevUp||settle)&&!m3_seen_flag&&bytes<=sizeof(early_m1_buf)){
-                for(uint32_t ci=0;ci<bytes;++ci)early_m1_buf[ci]=frame[ci];
-                early_m1_len=bytes;early_m1_gen=generation;
-                const uint32_t cv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,bytes,generation};
-                diag_line("EAPOL_M1_CACHE ready/up/bytes/gen",cv,4);
-                return;
-            }
+            const bool settle=!tx_ready_ms;
             const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const uint64_t m1_guard=4000ull;
@@ -380,7 +304,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '            if(rc==1){staSent(sta,now);wmi_out_wait_ms=0;wmi_out_next_ms=0;}\n'
         '            else if(rc==0){\n'
         '                wmi_out_next_ms=now+200ull;\n'
-        '                (void)umac_ensure_awake(4u,(uint32_t)sta.step);\n'
         '                if(link.endpoint>0&&link.endpoint<int(kHtcEndpoints)){\n'
         '                    const int wp=ceIndexOf(link.htc.ep[link.endpoint].ulPipe);\n'
         '                    if(wp>=0&&ce.pipes[wp].hasSrc){\n'
@@ -417,7 +340,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '                const uint32_t hv[]={rejoin_tries,dp.st.txEapol,dp.st.txCompletions,link.events};\n'
         '                diag_line("HANDSHAKE_STALL tries/txEapol/done/ev",hv,4);\n'
         '                hs_arm_ms=0;hs_eapol_tx=dp.st.txEapol;\n'
-        '                (void)umac_ensure_awake(3u,(uint32_t)sta.step);\n'
         '                stadetail::beginTeardown(sta,now);\n'
         '                if(link.endpoint>0&&link.endpoint<int(kHtcEndpoints)&&link.htc.ep[link.endpoint].credits<=2)\n'
         '                    sta.tdPhase=1;\n'
@@ -434,7 +356,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '                new_gen=generation;\n'
         '                profile_pending=true;profile_sent=false;profile_offered=false;profile_ready=false;\n'
         '                link_sent=false;authorize_pending=false;netKeysReset(keys);group_completed=false;\n'
-        '                dpTxStop(dp);tx_target_pdev=0;tx_ready_ms=0;early_m1_len=0;m1_last_ms=0;m1_tx_seen=0;m3_seen_flag=false;\n'
+        '                dpTxStop(dp);tx_target_pdev=0;tx_ready_ms=0;m1_last_ms=0;m1_tx_seen=0;m3_seen_flag=false;\n'
         '                armed=true;\n'
         '            }\n'
         '            unlock();\n'

@@ -27,28 +27,6 @@ def link_header(data):
       if (!srng_drain_rekick_ms) srng_drain_rekick_ms = nowMs;
       else if (nowMs >= srng_drain_rekick_ms + 250ull) {
         srng_drain_rekick_ms = nowMs;
-        if (link.io.read && link.io.write &&
-            (link.io.read(link.io.ctx, 0x3004u) != 1u ||
-             link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
-          const uint32_t mstat = link.io.read(link.io.ctx, 0x48u);
-          const uint32_t mstate = (mstat >> 8) & 0xffu;
-          if ((mstate == 3u || mstate == 4u) && mstat != 0xffffffffu) {
-            const uint32_t chdb = link.io.read(link.io.ctx, 0x18u);
-            if (chdb >= 0x100u && (chdb & 3u) == 0u && chdb + 8u * 127u + 8u <= 0x100000u) {
-              link.io.write(link.io.ctx, chdb + 8u * 127u + 4u, 0u);
-              link.io.write(link.io.ctx, chdb + 8u * 127u, 1u);
-            }
-          }
-          if ((mstate == 5u || mstate == 6u) && mstat != 0xffffffffu) {
-            const uint32_t mctrl = link.io.read(link.io.ctx, 0x38u);
-            link.io.write(link.io.ctx, 0x38u, (mctrl & ~0xff02u) | 0x0200u);
-          }
-          link.io.write(link.io.ctx, 0x3004u, 1u);
-          for (unsigned wk = 0; wk < 16u; ++wk) {
-            const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);
-            if (sc == 2u || sc == 0xffffffffu) break;
-          }
-        }
         cedetail::chipWrite(*link.ce, link.io, source.r2, cedetail::pointerOf(source, source.ours));
       }
       if (nowMs >= link.deadline) return fail(link, kLinkErrTransport);
@@ -71,38 +49,12 @@ def link_header(data):
           if (!srng_step_rekick_ms) srng_step_rekick_ms = nowMs;
           else if (nowMs >= srng_step_rekick_ms + 250ull) {
             srng_step_rekick_ms = nowMs;
-            if (link.io.read && link.io.write &&
-                (link.io.read(link.io.ctx, 0x3004u) != 1u ||
-                 link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
-              const uint32_t mstat = link.io.read(link.io.ctx, 0x48u);
-              const uint32_t mstate = (mstat >> 8) & 0xffu;
-              if ((mstate == 3u || mstate == 4u) && mstat != 0xffffffffu) {
-                const uint32_t chdb = link.io.read(link.io.ctx, 0x18u);
-                if (chdb >= 0x100u && (chdb & 3u) == 0u && chdb + 8u * 127u + 8u <= 0x100000u) {
-                  link.io.write(link.io.ctx, chdb + 8u * 127u + 4u, 0u);
-                  link.io.write(link.io.ctx, chdb + 8u * 127u, 1u);
-                }
-              }
-              if ((mstate == 5u || mstate == 6u) && mstat != 0xffffffffu) {
-                const uint32_t mctrl = link.io.read(link.io.ctx, 0x38u);
-                link.io.write(link.io.ctx, 0x38u, (mctrl & ~0xff02u) | 0x0200u);
-              }
-              link.io.write(link.io.ctx, 0x3004u, 1u);
-              for (unsigned wk = 0; wk < 16u; ++wk) {
-                const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);
-                if (sc == 2u || sc == 0xffffffffu) break;
-              }
-            }
             cedetail::chipWrite(*link.ce, link.io, hsrc.r2, cedetail::pointerOf(hsrc, hsrc.ours));
           }
           return false;
         }
         srng_step_rekick_ms = 0;
       }
-    }
-    if (link.io.read && link.io.write && link.io.read(link.io.ctx, 0x3004u) != 1u) {
-      link.io.write(link.io.ctx, 0x3004u, 1u);
-      (void)link.io.read(link.io.ctx, 0x01e04040u);
     }
     const HttRing ring = rx->ring[link.srngSent];'''
     if text.count(srng_old) != 1:
