@@ -26,19 +26,15 @@ extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
-// Consumer Control Application collection (0x05/0x0C, 0x09/0x01) without
-// a Generic Desktop/Keyboard (0x01/0x06) collection:
-// - Report 2: Consumer buttons (bit 0 Menu, bit 1 Power, bit 2 Vol+, bit 3 Vol-)
-// - Report 7: Keyboard Power (0x07/0x66) Input + Feature, always 0 so iPadOS
-//   IOHIDEventDriver sets KeyboardEnabled=false and shows the on-screen keyboard
-//   (matching UniXNU-sheng/package/KeyboardCover.cpp & IOHIDEventDriver.cpp:2285-2324).
+// Pure Consumer Control Application collection (0x05/0x0C, 0x09/0x01) matching
+// 21H461 SwitchHIDDevice.cpp (no 0x01/0x06 Keyboard collection and no 0x07/xx
+// KeyboardOrKeypad usages so IOHIDEventService keeps keyboardDevice=false).
+// Report 2: bit 0 Menu (Home), bit 1 Power, bit 2 Volume+, bit 3 Volume-.
 static const unsigned char descriptor[]={
     0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
     0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
-    0x75,0x04,0x95,0x01,0x81,0x03,
-    0x05,0x07,0x85,0x07,0x09,0x66,0x15,0x00,0x25,0x01,0x95,0x01,0x75,0x01,0x81,0x02,0x75,0x07,0x81,0x03,
-    0x09,0x66,0x75,0x01,0xb1,0x02,0x75,0x07,0xb1,0x03,0xc0
+    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
 // Report 3: ten-finger Touch Screen collection (Tip Switch, Touch Valid, Contact Identifier, X, Y per finger, then Contact Count).
 // Touch Valid (0x47) is the finger confidence: IOHIDEventDriver turns a finger transducer whose value is 0 into a hand (palm), which
@@ -235,12 +231,11 @@ static bool registerTouchEventDriverPersonality() {
     static bool registered=false;
     return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",true,false);
 }
-// Wave 28q Option B (KeyboardCover.cpp + IOHIDEventDriver.cpp:1639,2285-2324):
-// Descriptor carries 0x07/0x66 (Keyboard Power) Feature+Input returning 0, paired with full
-// KeyboardEnabledByEvent=true, KeyboardEnabled=false, KeyboardEnabledEvent={3,7,0x66}.
+// Wave 28r: pure 0x0c/0x01 Consumer Control personality (disableKeyboard=false, matching
+// 21H461 SwitchHIDDevice.cpp) paired with Managed Preferences HardwareKeyboardLastSeen=false.
 static bool registerButtonEventDriverPersonality() {
     static bool registered=false;
-    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,true);
+    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,false);
 }
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
@@ -248,7 +243,6 @@ class NativeHidInput : public IOHIDDevice {
     IOTimerEventSource *timer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
-    bool kbdPowerSent=false;
     bool touchEnabled=false;
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
@@ -386,12 +380,6 @@ class NativeHidInput : public IOHIDDevice {
             return;
         }
         native_hid_input_observed(3,1);
-        if(!self->kbdPowerSent) {
-            const unsigned char pwr[2]={7u,0u};
-            IOBufferMemoryDescriptor *pbuf=IOBufferMemoryDescriptor::withBytes(pwr,sizeof(pwr),kIODirectionNone);
-            if(pbuf){(void)self->handleReport(pbuf,0,0);OSSafeReleaseNULL(pbuf);}
-            self->kbdPowerSent=true;
-        }
         if(!self->down && !native_hid_input_requested()) {source->setTimeoutMS(1000);return;}
         unsigned char report[]={2,static_cast<unsigned char>((self->down?0:1)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
@@ -425,14 +413,6 @@ public:
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
-    }
-    // Feature report 7 (Keyboard Power 0x07/0x66): always return 0 (no physical keyboard attached).
-    IOReturn getReport(IOMemoryDescriptor *report,unsigned reportType,IOOptionBits options) override {
-        if(!touchOnly && report && reportType==2u && (options&0xffu)==7u) {
-            const uint8_t bytes[2]={7u,0u};
-            return report->writeBytes(0,bytes,sizeof(bytes))==sizeof(bytes)?kIOReturnSuccess:kIOReturnNoSpace;
-        }
-        return kIOReturnUnsupported;
     }
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;

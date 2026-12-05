@@ -20,6 +20,8 @@ def _decode_segment(data,session,max_preview_id=MAX_PREVIEW_ID):
     # row extents and the complete image CRC still have to validate.
     ack=r'\r?\nELDEN ACK (?:HOME|TAP_SETTINGS|SWIPE_UP|TAP|SWIPE|FRAME|FASTBOOT|CHARGE) session='+re.escape(session)+r'[^\r\n]*\r?\n'
     text=re.sub(ack,'',text)
+    err_reply=r'\r?\nELDEN ERR [^\r\n]+\r?\n'
+    text=re.sub(err_reply,'',text)
     if not text.endswith('\n'):
         text=text.rsplit('\n',1)[0] if '\n' in text else ''
     for line in text.splitlines():

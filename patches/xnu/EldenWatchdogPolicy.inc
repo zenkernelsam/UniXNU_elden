@@ -70,8 +70,53 @@ elden_psnap_list_dir(proc_t p, user_addr_t scratch, const char *dir_path, uint8_
 }
 
 static void
-elden_psnap_unlink_gallery(proc_t p, user_addr_t scratch, const char *ver_dir,
+elden_psnap_unlink_all_reg(proc_t p, user_addr_t scratch, const char *dir_path,
     uint8_t *kbuf, char *pbuf, size_t pbuf_sz, unsigned *removed)
+{
+    size_t plen = strlen(dir_path) + 1;
+    if (plen > 0x200) return;
+    if (copyout(dir_path, scratch, plen)) return;
+    int32_t fd = -1, res = 0;
+    struct open_args op = {.path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
+    if (open(p, &op, &fd)) return;
+    int64_t pos = 0;
+    int err = copyout(&pos, scratch + 0x200, sizeof(pos));
+    for (unsigned iter = 0; !err && iter < 32; ++iter) {
+        user_ssize_t nread = 0;
+        struct getdirentries64_args gd = {
+            .fd = fd, .buf = scratch + 0x210, .bufsize = 2048, .position = scratch + 0x200
+        };
+        err = getdirentries64(p, &gd, &nread);
+        if (err || nread <= 0 || nread > 2048) break;
+        if (copyin(scratch + 0x210, kbuf, (size_t)nread)) break;
+        size_t off = 0;
+        while (off + 21 <= (size_t)nread) {
+            uint16_t reclen = 0, namlen = 0;
+            memcpy(&reclen, kbuf + off + 16, sizeof(reclen));
+            memcpy(&namlen, kbuf + off + 18, sizeof(namlen));
+            uint8_t dtype = kbuf[off + 20];
+            if (reclen < 21 || off + reclen > (size_t)nread) break;
+            if (dtype != 4 && namlen > 0 && (size_t)namlen < (size_t)reclen - 21) {
+                const char *nm = (const char *)(kbuf + off + 21);
+                int is_dot = (namlen == 1 && nm[0] == '.') || (namlen == 2 && nm[0] == '.' && nm[1] == '.');
+                if (!is_dot) {
+                    int n = snprintf(pbuf, pbuf_sz, "%s/%.*s", dir_path, (int)namlen, nm);
+                    if (n > 0 && (size_t)n + 1 <= 0x200 && copyout(pbuf, scratch, (size_t)n + 1) == 0) {
+                        struct unlink_args ul = {.path = scratch};
+                        if (unlink(p, &ul, &res) == 0) (*removed)++;
+                    }
+                }
+            }
+            off += reclen;
+        }
+    }
+    struct close_args cl = {.fd = fd};
+    (void)sys_close(p, &cl, &res);
+}
+
+static void
+elden_psnap_unlink_gallery(proc_t p, user_addr_t scratch, const char *ver_dir,
+    uint8_t *kbuf, char *pbuf, size_t pbuf_sz, unsigned *removed, unsigned *rt_removed)
 {
     size_t plen = strlen(ver_dir) + 1;
     if (plen > 0x200) return;
@@ -98,11 +143,17 @@ elden_psnap_unlink_gallery(proc_t p, user_addr_t scratch, const char *ver_dir,
             if (reclen < 21 || off + reclen > (size_t)nread) break;
             if (dtype != 4 && namlen >= 9 && (size_t)namlen < (size_t)reclen - 21) {
                 const char *nm = (const char *)(kbuf + off + 21);
-                if (strncmp(nm, "SNAPSHOT_", 9) == 0) {
+                int is_snap = (strncmp(nm, "SNAPSHOT_", 9) == 0);
+                int is_rt = (namlen >= 16 && strncmp(nm, "RuntimeSnapshot-", 16) == 0) ||
+                    (namlen >= 24 && strncmp(nm, "RuntimeSnapshotMetadata-", 24) == 0);
+                if (is_snap || is_rt) {
                     int n = snprintf(pbuf, pbuf_sz, "%s/%.*s", ver_dir, (int)namlen, nm);
                     if (n > 0 && (size_t)n + 1 <= 0x200 && copyout(pbuf, scratch, (size_t)n + 1) == 0) {
                         struct unlink_args ul = {.path = scratch};
-                        if (unlink(p, &ul, &res) == 0) (*removed)++;
+                        if (unlink(p, &ul, &res) == 0) {
+                            if (is_rt) (*rt_removed)++;
+                            else (*removed)++;
+                        }
                     }
                 }
             }
@@ -123,13 +174,14 @@ struct elden_psnap_ctx {
     char ext_names[32][128];
     char desc_names[64][64];
     char dver_names[16][32];
+    char bundle_names[32][96];
 };
 
 static void
 elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
 {
     static const char marker_dir[] = "/private/var/mobile/Library/Caches";
-    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28q";
+    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28r";
     static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
     static const char poster_id[] = "com.apple.PosterBoard";
     static const char *const desc_kinds[3] = {"descriptors", "staticdescriptors", "configurations"};
@@ -141,16 +193,16 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
         if (open(p, &chk, &res) == 0) {
             struct close_args cl = {.fd = res};
             (void)sys_close(p, &cl, &res);
-            printf("ELDEN_POSTER_SNAP clean=0 marker=w28q removed=0 err=0\n");
+            printf("ELDEN_POSTER_SNAP clean=0 marker=w28r removed=0 runtime=0 bundles=0 err=0\n");
             return;
         }
     }
     struct elden_psnap_ctx *c = (struct elden_psnap_ctx *)kalloc_data(sizeof(*c), Z_WAITOK);
     if (!c) {
-        printf("ELDEN_POSTER_SNAP clean=1 marker=w28q removed=0 err=%d\n", ENOMEM);
+        printf("ELDEN_POSTER_SNAP clean=1 marker=w28r removed=0 runtime=0 bundles=0 err=%d\n", ENOMEM);
         return;
     }
-    unsigned removed = 0;
+    unsigned removed = 0, rt_removed = 0, bundle_removed = 0;
     unsigned app_cnt = 0;
     int clean_err = elden_psnap_list_dir(p, scratch, apps_dir, c->dirbuf,
         &c->app_uuids[0][0], sizeof(c->app_uuids[0]), 128, &app_cnt, 1);
@@ -214,7 +266,31 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
                                 c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k],
                                 c->desc_names[d], c->dver_names[dv]);
                             if (ln > 0 && (size_t)ln < sizeof(leaf)) {
-                                elden_psnap_unlink_gallery(p, scratch, leaf, c->dirbuf, c->pbuf, sizeof(c->pbuf), &removed);
+                                elden_psnap_unlink_gallery(p, scratch, leaf, c->dirbuf, c->pbuf, sizeof(c->pbuf), &removed, &rt_removed);
+                                /* iOS 17 active lock/home snapshots live under
+                                 * scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/<id>/Snapshot.pks/{Contents,Resources} */
+                                int bn = snprintf(c->pbuf, sizeof(c->pbuf),
+                                    "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles", leaf);
+                                if (bn > 0 && (size_t)bn < sizeof(c->pbuf)) {
+                                    unsigned bcnt = 0;
+                                    (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
+                                        &c->bundle_names[0][0], sizeof(c->bundle_names[0]), 32, &bcnt, 1);
+                                    for (unsigned b = 0; b < bcnt; ++b) {
+                                        char sub[512];
+                                        int rn = snprintf(sub, sizeof(sub),
+                                            "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/%s/Snapshot.pks/Resources",
+                                            leaf, c->bundle_names[b]);
+                                        if (rn > 0 && (size_t)rn < sizeof(sub)) {
+                                            elden_psnap_unlink_all_reg(p, scratch, sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
+                                        }
+                                        int cn = snprintf(sub, sizeof(sub),
+                                            "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/%s/Snapshot.pks/Contents",
+                                            leaf, c->bundle_names[b]);
+                                        if (cn > 0 && (size_t)cn < sizeof(sub)) {
+                                            elden_psnap_unlink_all_reg(p, scratch, sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -239,7 +315,7 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
             }
         }
     }
-    printf("ELDEN_POSTER_SNAP clean=1 marker=w28q removed=%u err=%d\n", removed, clean_err);
+    printf("ELDEN_POSTER_SNAP clean=1 marker=w28r removed=%u runtime=%u bundles=%u err=%d\n", removed, rt_removed, bundle_removed, clean_err);
 }
 
 static int
@@ -378,6 +454,83 @@ done:
     printf("ELDEN_BOOT timezone=Asia/Hong_Kong ok=%d err=%d zi_err=%d def_ok=%d\n",
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
     elden_poster_snap_clean_w28k(p, scratch);
+    /* Wave 28r: Clear stale persistent HardwareKeyboardLastSeen / KeyboardMinimized state
+     * left from pre-28j 0x01/0x06 HID boots and seed Managed Preferences before cfprefsd starts
+     * (matching ios-on-switch-lmao kern_exec.c:8747,8791). Pure-scalar, zero FP/SIMD. */
+    {
+        static const char mp_root[] = "/private/var/Managed Preferences";
+        static const char mp_mob[] = "/private/var/Managed Preferences/mobile";
+        static const char mp_kbd[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
+        static const char usr_kbd[] = "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist";
+        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28r";
+        static const char mp_body[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+            "<plist version=\"1.0\"><dict>"
+            "<key>HardwareKeyboardLastSeen</key><false/>"
+            "<key>KeyboardMinimized</key><false/>"
+            "<key>KeyboardUseProLayout</key><false/>"
+            "</dict></plist>\n";
+        int mp_err = 0, usr_ul = -1, kbd_clean = 0;
+        int32_t kres = 0;
+        if (copyout(mp_root, scratch, sizeof(mp_root)) == 0) {
+            struct mkdir_args m1 = {.path = scratch, .mode = 0755};
+            int e = mkdir(p, &m1, &kres);
+            if (e && e != EEXIST) mp_err = e;
+        }
+        if (!mp_err && copyout(mp_mob, scratch, sizeof(mp_mob)) == 0) {
+            struct mkdir_args m2 = {.path = scratch, .mode = 0755};
+            int e = mkdir(p, &m2, &kres);
+            if (e && e != EEXIST) mp_err = e;
+        }
+        if (!mp_err && copyout(mp_kbd, scratch, sizeof(mp_kbd)) == 0) {
+            struct open_args ko = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            int32_t kfd = -1;
+            mp_err = open(p, &ko, &kfd);
+            if (!mp_err) {
+                size_t klen = sizeof(mp_body) - 1;
+                mp_err = copyout(mp_body, scratch + 0x200, klen);
+                if (!mp_err) {
+                    struct write_args kw = {.fd = kfd, .cbuf = scratch + 0x200, .nbyte = klen};
+                    user_ssize_t kwr = 0;
+                    mp_err = write(p, &kw, &kwr);
+                    if (!mp_err && kwr != (user_ssize_t)klen) mp_err = EIO;
+                }
+                if (!mp_err) { struct fchown_args ko2 = {.fd = kfd, .uid = 0, .gid = 0}; (void)fchown(p, &ko2, &kres); }
+                if (!mp_err) { struct fchmod_args km2 = {.fd = kfd, .mode = 0644}; (void)fchmod(p, &km2, &kres); }
+                if (!mp_err) { struct fsync_args ks = {.fd = kfd}; (void)fsync(p, &ks, &kres); }
+                struct close_args kc = {.fd = kfd};
+                (void)sys_close(p, &kc, &kres);
+            }
+        }
+        int marker_exists = 0;
+        if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
+            struct open_args chk = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            if (open(p, &chk, &kres) == 0) {
+                marker_exists = 1;
+                struct close_args kc = {.fd = kres};
+                (void)sys_close(p, &kc, &kres);
+            }
+        }
+        if (!marker_exists) {
+            kbd_clean = 1;
+            if (copyout(usr_kbd, scratch, sizeof(usr_kbd)) == 0) {
+                struct unlink_args kul = {.path = scratch};
+                usr_ul = unlink(p, &kul, &kres);
+            }
+            if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
+                struct open_args km = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_NOFOLLOW, .mode = 0644};
+                int32_t mfd = -1;
+                if (open(p, &km, &mfd) == 0) {
+                    struct fsync_args ms = {.fd = mfd};
+                    (void)fsync(p, &ms, &kres);
+                    struct close_args mc = {.fd = mfd};
+                    (void)sys_close(p, &mc, &kres);
+                }
+            }
+        }
+        printf("ELDEN_KBD_PREFS clean=%d marker=w28r managed_err=%d user_unlink=%d\n", kbd_clean, mp_err, usr_ul);
+    }
     elden_watchdog_policy_status=error;
     printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (nehelper; locationd=disabled)\n",error,reused,unported);
     return error;
