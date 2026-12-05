@@ -155,13 +155,17 @@ elden_wave30e_ui_overlays_prepare(proc_t p, user_addr_t scratch)
             "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
             "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
             "7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca/main.caml");
+        int bg_png_err = elden_w30e_verify_bindfs_present(
+            "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
+            "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
+            "7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca/assets/Background Light.png");
         int fg_err = elden_w30e_verify_bindfs_present(
             "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/"
             "7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/"
             "7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca/main.caml");
-        printf("ELDEN_W30E_OVERLAY name=wallpaper_any_submounts wp4=%d/%d wp5=%d/%d bg_err=%d fg_err=%d\n",
+        printf("ELDEN_W30E_OVERLAY name=wallpaper_any_submounts wp4=%d/%d wp5=%d/%d bg_err=%d bg_png_err=%d fg_err=%d\n",
             native_gpu_addon4_stage, native_gpu_addon4_status,
-            native_gpu_addon5_stage, native_gpu_addon5_status, bg_err, fg_err);
+            native_gpu_addon5_stage, native_gpu_addon5_status, bg_err, bg_png_err, fg_err);
     }
 
     /* 2. AG-8 Part 2: Empty AVCaptureSession.plist read-only bindfs union on CMCapture.framework */

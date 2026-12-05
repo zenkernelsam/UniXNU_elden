@@ -220,9 +220,12 @@ static bool registerTouchEventDriverPersonality() {
     static bool registered=false;
     return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",true,false);
 }
+// Align with SwitchHIDDevice.cpp (21H461 proven): pure Consumer Control (0x0c/0x01) Built-In
+// buttons must NOT carry KeyboardEnabledByEvent/KeyboardEnabled without a 0x07/0x66 KeyboardPower
+// element, otherwise UIKit/backboardd treats the service as an attached hardware keyboard.
 static bool registerButtonEventDriverPersonality() {
     static bool registered=false;
-    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,true);
+    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,false);
 }
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
@@ -386,7 +389,7 @@ public:
     bool secondaryHelper() const {unsigned enabled=0;return touchOnly && PE_parse_boot_argn("elden-touch-helper",&enabled,sizeof(enabled)) && enabled==2;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString(touchOnly&&!secondaryHelper()?"SPI":"GPIO");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Lenovo Y700 Touch Screen":"Offline HID input probe");}
+    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Lenovo Y700 Touch Screen":"Elden Built-In Buttons");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
@@ -403,9 +406,9 @@ public:
     }
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;
-        // Request the normal generic HID event personality for this owned
-        // built-in consumer button device. This is a matching property, not a client entitlement.
-        if(!setProperty("HIDDefaultBehavior",true))return false;
+        // Do NOT set HIDDefaultBehavior=true: scoped IOProbeScore=10000 personalities match
+        // IOHIDEventDriver directly (matching SwitchHIDDevice.cpp on 21H461) without exposing
+        // this built-in button device to generic keyboard personalities.
         setProperty("Built-In",true);
         unsigned touch=0;
         touchEnabled=PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1;

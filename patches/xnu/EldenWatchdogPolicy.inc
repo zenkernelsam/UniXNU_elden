@@ -5,8 +5,9 @@
 #include <sys/stat.h>
 static volatile int elden_watchdog_policy_status = -1;
 
-/* Wave 28k: One-shot idempotent PosterBoard SNAPSHOT_GALLERY* cleanup on persistent Data.
- * Pure-scalar ARM64, zero FP/SIMD, never hardcodes UUID, never touches configurations/. */
+/* Wave 28p: One-shot idempotent PosterBoard SNAPSHOT_* cleanup on persistent Data.
+ * Pure-scalar ARM64, zero FP/SIMD, never hardcodes UUID; unlinks SNAPSHOT_* regular files only
+ * (preserves contents/, metadata plists, and PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3). */
 static int
 elden_psnap_contains(const char *hay, size_t hlen, const char *needle, size_t nlen)
 {
@@ -95,9 +96,9 @@ elden_psnap_unlink_gallery(proc_t p, user_addr_t scratch, const char *ver_dir,
             memcpy(&namlen, kbuf + off + 18, sizeof(namlen));
             uint8_t dtype = kbuf[off + 20];
             if (reclen < 21 || off + reclen > (size_t)nread) break;
-            if (dtype != 4 && namlen >= 16 && (size_t)namlen < (size_t)reclen - 21) {
+            if (dtype != 4 && namlen >= 9 && (size_t)namlen < (size_t)reclen - 21) {
                 const char *nm = (const char *)(kbuf + off + 21);
-                if (strncmp(nm, "SNAPSHOT_GALLERY", 16) == 0) {
+                if (strncmp(nm, "SNAPSHOT_", 9) == 0) {
                     int n = snprintf(pbuf, pbuf_sz, "%s/%.*s", ver_dir, (int)namlen, nm);
                     if (n > 0 && (size_t)n + 1 <= 0x200 && copyout(pbuf, scratch, (size_t)n + 1) == 0) {
                         struct unlink_args ul = {.path = scratch};
@@ -128,10 +129,10 @@ static void
 elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
 {
     static const char marker_dir[] = "/private/var/mobile/Library/Caches";
-    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28o";
+    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28p";
     static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
     static const char poster_id[] = "com.apple.PosterBoard";
-    static const char *const desc_kinds[2] = {"descriptors", "staticdescriptors"};
+    static const char *const desc_kinds[3] = {"descriptors", "staticdescriptors", "configurations"};
     int32_t res = 0;
     int resnap = 0;
     PE_parse_boot_argn("elden-poster-resnap", &resnap, sizeof(resnap));
@@ -140,13 +141,13 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
         if (open(p, &chk, &res) == 0) {
             struct close_args cl = {.fd = res};
             (void)sys_close(p, &cl, &res);
-            printf("ELDEN_POSTER_SNAP clean=0 marker=w28o removed=0 err=0\n");
+            printf("ELDEN_POSTER_SNAP clean=0 marker=w28p removed=0 err=0\n");
             return;
         }
     }
     struct elden_psnap_ctx *c = (struct elden_psnap_ctx *)kalloc_data(sizeof(*c), Z_WAITOK);
     if (!c) {
-        printf("ELDEN_POSTER_SNAP clean=1 marker=w28o removed=0 err=%d\n", ENOMEM);
+        printf("ELDEN_POSTER_SNAP clean=1 marker=w28p removed=0 err=%d\n", ENOMEM);
         return;
     }
     unsigned removed = 0;
@@ -193,7 +194,7 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
             (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
                 &c->ext_names[0][0], sizeof(c->ext_names[0]), 32, &ext_cnt, 1);
             for (unsigned e = 0; e < ext_cnt; ++e) {
-                for (unsigned k = 0; k < 2; ++k) {
+                for (unsigned k = 0; k < 3; ++k) {
                     int dn = snprintf(c->pbuf, sizeof(c->pbuf), "%s/%s/Extensions/%s/%s",
                         c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k]);
                     if (dn <= 0 || (size_t)dn >= sizeof(c->pbuf)) continue;
@@ -238,7 +239,7 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
             }
         }
     }
-    printf("ELDEN_POSTER_SNAP clean=1 marker=w28o removed=%u err=%d\n", removed, clean_err);
+    printf("ELDEN_POSTER_SNAP clean=1 marker=w28p removed=%u err=%d\n", removed, clean_err);
 }
 
 static int

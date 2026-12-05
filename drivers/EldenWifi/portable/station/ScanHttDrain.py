@@ -22,20 +22,66 @@ def link_header(data):
     if (!endpoint.used || pipe < 0 || !link.ce->pipes[pipe].hasSrc)
       return fail(link, kLinkErrState);
     const CeRing &source = link.ce->pipes[pipe].src;
+    static uint64_t srng_drain_rekick_ms;
     if (source.taken != source.ours) {
-      static uint64_t srng_drain_rekick_ms;
       if (!srng_drain_rekick_ms) srng_drain_rekick_ms = nowMs;
       else if (nowMs >= srng_drain_rekick_ms + 250ull) {
         srng_drain_rekick_ms = nowMs;
+        if (link.io.read && link.io.write &&
+            (link.io.read(link.io.ctx, 0x3004u) != 1u ||
+             link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
+          link.io.write(link.io.ctx, 0x3004u, 1u);
+          for (unsigned wk = 0; wk < 4u; ++wk) {
+            const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);
+            if (sc == 2u || sc == 0xffffffffu) break;
+          }
+        }
         cedetail::chipWrite(*link.ce, link.io, source.r2, cedetail::pointerOf(source, source.ours));
       }
       if (nowMs >= link.deadline) return fail(link, kLinkErrTransport);
       return link.step;
     }
+    srng_drain_rekick_ms = 0;
     link.ringSettle = 0;'''
     if text.count(anchor) != 1:
         raise ValueError('Second scan transition differs')
     text = text.replace(anchor, replacement, 1)
+    # Wave 28p: 1-in-flight CE4 SRNG pacing + UMAC force-wake guard before each HTT SRNG setup
+    srng_old = '    const HttRing ring = rx->ring[link.srngSent];'
+    srng_new = '''    if (link.httEndpoint > 0 && link.httEndpoint < int(kHtcEndpoints)) {
+      const auto &hep = link.htc.ep[link.httEndpoint];
+      const int hpipe = ceIndexOf(hep.ulPipe);
+      if (hep.used && hpipe >= 0 && link.ce->pipes[hpipe].hasSrc) {
+        const CeRing &hsrc = link.ce->pipes[hpipe].src;
+        static uint64_t srng_step_rekick_ms;
+        if (link.srngSent > 0 && hsrc.taken != hsrc.ours) {
+          if (!srng_step_rekick_ms) srng_step_rekick_ms = nowMs;
+          else if (nowMs >= srng_step_rekick_ms + 250ull) {
+            srng_step_rekick_ms = nowMs;
+            if (link.io.read && link.io.write &&
+                (link.io.read(link.io.ctx, 0x3004u) != 1u ||
+                 link.io.read(link.io.ctx, 0x01e04040u) != 2u)) {
+              link.io.write(link.io.ctx, 0x3004u, 1u);
+              for (unsigned wk = 0; wk < 4u; ++wk) {
+                const uint32_t sc = link.io.read(link.io.ctx, 0x01e04040u);
+                if (sc == 2u || sc == 0xffffffffu) break;
+              }
+            }
+            cedetail::chipWrite(*link.ce, link.io, hsrc.r2, cedetail::pointerOf(hsrc, hsrc.ours));
+          }
+          return false;
+        }
+        srng_step_rekick_ms = 0;
+      }
+    }
+    if (link.io.read && link.io.write && link.io.read(link.io.ctx, 0x3004u) != 1u) {
+      link.io.write(link.io.ctx, 0x3004u, 1u);
+      (void)link.io.read(link.io.ctx, 0x01e04040u);
+    }
+    const HttRing ring = rx->ring[link.srngSent];'''
+    if text.count(srng_old) != 1:
+        raise ValueError('SRNG 1-in-flight pacing anchor differs')
+    text = text.replace(srng_old, srng_new, 1)
     vdev_old = 'return wmiBuildVdevCreate(w, at, capacity, vdevId, mac, kWmiPdevIdSoc, chains);'
     vdev_new = ('const uint32_t n = wmiBuildVdevCreate(w, at, capacity, vdevId, mac, kWmiPdevIdSoc, chains);\n'
                 '      if (n && !w.overflow) { (void)wmiTlv(w, kWmiTagArrayStruct, 0); return wmiEnd(w); }\n'
