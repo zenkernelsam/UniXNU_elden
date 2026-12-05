@@ -7,6 +7,7 @@ from ProfileReadySource import derive
 
 READY_SOURCE_SHA = '66585bb02c6a5428a23efbc1ab7de8b29482ebb202d99f500ad8ca741f81c592'
 DP_SOURCE_SHA = 'e34fd826570c827b3c20790a895296a963066450790196df55b8d2d4a3afa5ef'
+CE_SOURCE_SHA = '8d706d0995947a76d928da31d931219d0cf491372d86f871b97a8ed35d12eb74'
 
 
 # r86: the r55-era ScanHttDrain residue accidentally discards the intended
@@ -129,6 +130,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         ])
         diag_anchor = '    diag_line("TX_DESC metadata-only words2..7",desc,6);'
         diag_extra = diag_anchor + '''
+    const uint32_t desc01[]={dpdetail::get32(dp.tcl.va+0),dpdetail::get32(dp.tcl.va+4)};
+    diag_line("TX_DESC_W01 busLo/hiRbmCookie",desc01,2);
     const uint32_t wbm_sum[]={
         dp.st.lastTxSource,dp.st.lastTxReason,dp.st.txNotAcked,dp.st.txFwReleased,dp.st.txBadCookie,
         dp.st.rxEntries,dp.st.excEntries
@@ -168,7 +171,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         'static void (*raw_io_write)(void *,uint32_t,uint32_t);\n'
         'static void barrier_io_write(void *ctx,uint32_t address,uint32_t value){\n'
         '#if defined(__aarch64__)\n'
-        '    __asm__ volatile("dmb oshst" ::: "memory");\n'
+        '    __asm__ volatile("dsb oshst" ::: "memory");\n'
         '#else\n'
         '    __atomic_thread_fence(__ATOMIC_RELEASE);\n'
         '#endif\n'
@@ -249,7 +252,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         '    dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);',
-        '    rx_now=now;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else tx_ready_ms=0;{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(++txAge[bi]>120){dp.tx[bi].busy=false;txAge[bi]=0;}}else txAge[bi]=0;}dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);}'
+        '    rx_now=now;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else tx_ready_ms=0;{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){const uint32_t av[]={bi,txAge[bi],dp.st.txFrames,dp.st.txCompletions};diag_line("TX_SLOT_AGED bi/age/txF/txC",av,4);}}else txAge[bi]=0;}dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);}'
     ))
     rx_old="""        uint8_t message[PIANO_WIFI_8021X_MSG_MAX];
         const uint32_t n=netBuildEapolRx(message,sizeof(message),++message_sequence,generation,frame+6,frame+14,bytes-14);
@@ -632,5 +635,60 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
         '    dp.blocksDone = block + 1;',
         '    dp.blocksDone = position + 1;',
         'Peek ring programming order position',
+    )
+    # Wave 29e: ARM64 Normal-NC Write-Combine & Outer-Shareable DMA barrier fixes
+    text = replace_once(
+        text,
+        'inline void put32(uint8_t *at, uint32_t v)\n{\n  for (unsigned i = 0; i < 4; ++i) at[i] = uint8_t(v >> (8 * i));\n}',
+        'inline void put32(uint8_t *at, uint32_t v)\n{\n  *(volatile uint32_t *)at = v;\n}',
+        'Wave 29e single 32-bit aligned put32',
+    )
+    text = replace_once(
+        text,
+        '  __asm__ volatile("dmb oshst" ::: "memory");',
+        '  __asm__ volatile("dsb oshst" ::: "memory");',
+        'Wave 29e publishBarrier dsb oshst',
+    )
+    text = replace_once(
+        text,
+        'inline uint32_t load(const volatile uint32_t *at)\n{\n  if (!at) return 0;\n  const uint32_t v = *at;\n  __atomic_thread_fence(__ATOMIC_ACQUIRE);\n  return v;\n}',
+        'inline uint32_t load(const volatile uint32_t *at)\n{\n  if (!at) return 0;\n  const uint32_t v = *at;\n#if defined(__aarch64__)\n  __asm__ volatile("dmb oshld" ::: "memory");\n#else\n  __atomic_thread_fence(__ATOMIC_ACQUIRE);\n#endif\n  return v;\n}',
+        'Wave 29e dpdetail::load dmb oshld',
+    )
+    text = replace_once(
+        text,
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) dp.tx[cookie - 1u].busy = false;\n'
+        '      else ++dp.st.txBadCookie;\n'
+        '      r.ours = (r.ours + 1) % r.entries;\n'
+        '      moved = true;\n'
+        '      ++seen;\n'
+        '    }\n'
+        '    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);',
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) dp.tx[cookie - 1u].busy = false;\n'
+        '      else ++dp.st.txBadCookie;\n'
+        '      r.ours = (r.ours + 1) % r.entries;\n'
+        '      moved = true;\n'
+        '      ++seen;\n'
+        '    }\n'
+        '    if (moved) {\n'
+        '#if defined(__aarch64__)\n'
+        '      __asm__ volatile("dsb osh" ::: "memory");\n'
+        '#endif\n'
+        '      write(dp, io, r.r2 + 4, r.ours * r.words);\n'
+        '    }',
+        'Wave 29e WBM2SW0 tail update dsb osh',
+    )
+    return text.encode()
+
+
+def ce_header(data):
+    if sha(data) != CE_SOURCE_SHA:
+        raise ValueError('Wave 29e CE barrier patch requires the fixed donor Ce header')
+    text = data.decode()
+    text = replace_once(
+        text,
+        'inline uint32_t load(const volatile uint32_t *at)\n{\n  if (!at) return 0;\n  const uint32_t value = *at;\n  __atomic_thread_fence(__ATOMIC_ACQUIRE);\n  return value;\n}',
+        'inline uint32_t load(const volatile uint32_t *at)\n{\n  if (!at) return 0;\n  const uint32_t value = *at;\n#if defined(__aarch64__)\n  __asm__ volatile("dmb oshld" ::: "memory");\n#else\n  __atomic_thread_fence(__ATOMIC_ACQUIRE);\n#endif\n  return value;\n}',
+        'Wave 29e cedetail::load dmb oshld',
     )
     return text.encode()
