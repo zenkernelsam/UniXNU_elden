@@ -129,7 +129,7 @@ static void
 elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
 {
     static const char marker_dir[] = "/private/var/mobile/Library/Caches";
-    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28p";
+    static const char marker_path[] = "/private/var/mobile/Library/Caches/.elden_poster_snap_clean_w28q";
     static const char apps_dir[] = "/private/var/mobile/Containers/Data/Application";
     static const char poster_id[] = "com.apple.PosterBoard";
     static const char *const desc_kinds[3] = {"descriptors", "staticdescriptors", "configurations"};
@@ -141,13 +141,13 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
         if (open(p, &chk, &res) == 0) {
             struct close_args cl = {.fd = res};
             (void)sys_close(p, &cl, &res);
-            printf("ELDEN_POSTER_SNAP clean=0 marker=w28p removed=0 err=0\n");
+            printf("ELDEN_POSTER_SNAP clean=0 marker=w28q removed=0 err=0\n");
             return;
         }
     }
     struct elden_psnap_ctx *c = (struct elden_psnap_ctx *)kalloc_data(sizeof(*c), Z_WAITOK);
     if (!c) {
-        printf("ELDEN_POSTER_SNAP clean=1 marker=w28p removed=0 err=%d\n", ENOMEM);
+        printf("ELDEN_POSTER_SNAP clean=1 marker=w28q removed=0 err=%d\n", ENOMEM);
         return;
     }
     unsigned removed = 0;
@@ -239,7 +239,7 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
             }
         }
     }
-    printf("ELDEN_POSTER_SNAP clean=1 marker=w28p removed=%u err=%d\n", removed, clean_err);
+    printf("ELDEN_POSTER_SNAP clean=1 marker=w28q removed=%u err=%d\n", removed, clean_err);
 }
 
 static int

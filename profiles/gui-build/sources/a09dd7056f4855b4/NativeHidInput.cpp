@@ -26,16 +26,19 @@ extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
-// Pure Consumer Control Application collection (0x05/0x0C, 0x09/0x01) without
-// a Generic Desktop/Keyboard (0x01/0x06) collection, so iPadOS does not treat
-// built-in hardware buttons as an external hardware keyboard and hide the
-// on-screen software keyboard. Report 2 carries the Consumer buttons:
-// bit 0 Menu (Home), bit 1 Power, bit 2 Volume Increment, bit 3 Volume Decrement.
+// Consumer Control Application collection (0x05/0x0C, 0x09/0x01) without
+// a Generic Desktop/Keyboard (0x01/0x06) collection:
+// - Report 2: Consumer buttons (bit 0 Menu, bit 1 Power, bit 2 Vol+, bit 3 Vol-)
+// - Report 7: Keyboard Power (0x07/0x66) Input + Feature, always 0 so iPadOS
+//   IOHIDEventDriver sets KeyboardEnabled=false and shows the on-screen keyboard
+//   (matching UniXNU-sheng/package/KeyboardCover.cpp & IOHIDEventDriver.cpp:2285-2324).
 static const unsigned char descriptor[]={
     0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
     0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
-    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+    0x75,0x04,0x95,0x01,0x81,0x03,
+    0x05,0x07,0x85,0x07,0x09,0x66,0x15,0x00,0x25,0x01,0x95,0x01,0x75,0x01,0x81,0x02,0x75,0x07,0x81,0x03,
+    0x09,0x66,0x75,0x01,0xb1,0x02,0x75,0x07,0xb1,0x03,0xc0
 };
 // Report 3: ten-finger Touch Screen collection (Tip Switch, Touch Valid, Contact Identifier, X, Y per finger, then Contact Count).
 // Touch Valid (0x47) is the finger confidence: IOHIDEventDriver turns a finger transducer whose value is 0 into a hand (palm), which
@@ -175,7 +178,7 @@ static bool registerScopedEventDriverPersonality(
 ) {
     if(registered)return true;
     if(!gIOCatalogue)return false;
-    OSDictionary *dict=OSDictionary::withCapacity(11);
+    OSDictionary *dict=OSDictionary::withCapacity(13);
     OSDictionary *pair=OSDictionary::withCapacity(2);
     OSArray *pairs=OSArray::withCapacity(1);
     OSArray *personalities=OSArray::withCapacity(1);
@@ -187,8 +190,18 @@ static bool registerScopedEventDriverPersonality(
     const OSString *ioClass=OSString::withCString("IOHIDEventDriver");
     const OSString *provider=OSString::withCString("IOHIDInterface");
     const OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily");
+    OSDictionary *kbdEv=disableKeyboard?OSDictionary::withCapacity(3):nullptr;
+    const OSNumber *kbdEvType=disableKeyboard?OSNumber::withNumber(3u,32):nullptr;
+    const OSNumber *kbdEvPage=disableKeyboard?OSNumber::withNumber(0x07u,32):nullptr;
+    const OSNumber *kbdEvUsage=disableKeyboard?OSNumber::withNumber(0x66u,32):nullptr;
     bool ok=dict && pair && pairs && personalities && page && usage &&
-            vendor && product && score && ioClass && provider && bundle;
+            vendor && product && score && ioClass && provider && bundle &&
+            (!disableKeyboard || (kbdEv && kbdEvType && kbdEvPage && kbdEvUsage));
+    if(ok && disableKeyboard) {
+        ok=kbdEv->setObject("EventType",kbdEvType) &&
+           kbdEv->setObject("UsagePage",kbdEvPage) &&
+           kbdEv->setObject("Usage",kbdEvUsage);
+    }
     if(ok) {
         ok=pair->setObject("DeviceUsagePage",page) &&
            pair->setObject("DeviceUsage",usage) &&
@@ -202,13 +215,15 @@ static bool registerScopedEventDriverPersonality(
            dict->setObject("DeviceUsagePairs",pairs) &&
            (!builtIn || dict->setObject("Built-In",kOSBooleanTrue)) &&
            (!disableKeyboard || (dict->setObject("KeyboardEnabledByEvent",kOSBooleanTrue) &&
-                                 dict->setObject("KeyboardEnabled",kOSBooleanFalse))) &&
+                                 dict->setObject("KeyboardEnabled",kOSBooleanFalse) &&
+                                 dict->setObject("KeyboardEnabledEvent",kbdEv))) &&
            personalities->setObject(dict) &&
            elden_touch_catalogue_add(gIOCatalogue,personalities,false);
     }
     OSSafeReleaseNULL(personalities);OSSafeReleaseNULL(dict);OSSafeReleaseNULL(pair);OSSafeReleaseNULL(pairs);
     OSSafeReleaseNULL(page);OSSafeReleaseNULL(usage);OSSafeReleaseNULL(vendor);OSSafeReleaseNULL(product);
     OSSafeReleaseNULL(score);OSSafeReleaseNULL(ioClass);OSSafeReleaseNULL(provider);OSSafeReleaseNULL(bundle);
+    OSSafeReleaseNULL(kbdEv);OSSafeReleaseNULL(kbdEvType);OSSafeReleaseNULL(kbdEvPage);OSSafeReleaseNULL(kbdEvUsage);
     if(ok)registered=true;
     char line[160];
     int n=snprintf(line,sizeof(line),"\n%s add=%u score=%u vid=0x%04x pid=0x%04x usage=0x%02x,0x%02x built-in=%u kbd-gate=%u\n",
@@ -220,12 +235,12 @@ static bool registerTouchEventDriverPersonality() {
     static bool registered=false;
     return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",true,false);
 }
-// Align with SwitchHIDDevice.cpp (21H461 proven): pure Consumer Control (0x0c/0x01) Built-In
-// buttons must NOT carry KeyboardEnabledByEvent/KeyboardEnabled without a 0x07/0x66 KeyboardPower
-// element, otherwise UIKit/backboardd treats the service as an attached hardware keyboard.
+// Wave 28q Option B (KeyboardCover.cpp + IOHIDEventDriver.cpp:1639,2285-2324):
+// Descriptor carries 0x07/0x66 (Keyboard Power) Feature+Input returning 0, paired with full
+// KeyboardEnabledByEvent=true, KeyboardEnabled=false, KeyboardEnabledEvent={3,7,0x66}.
 static bool registerButtonEventDriverPersonality() {
     static bool registered=false;
-    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,false);
+    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,true);
 }
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
@@ -233,6 +248,7 @@ class NativeHidInput : public IOHIDDevice {
     IOTimerEventSource *timer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
+    bool kbdPowerSent=false;
     bool touchEnabled=false;
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
@@ -370,6 +386,12 @@ class NativeHidInput : public IOHIDDevice {
             return;
         }
         native_hid_input_observed(3,1);
+        if(!self->kbdPowerSent) {
+            const unsigned char pwr[2]={7u,0u};
+            IOBufferMemoryDescriptor *pbuf=IOBufferMemoryDescriptor::withBytes(pwr,sizeof(pwr),kIODirectionNone);
+            if(pbuf){(void)self->handleReport(pbuf,0,0);OSSafeReleaseNULL(pbuf);}
+            self->kbdPowerSent=true;
+        }
         if(!self->down && !native_hid_input_requested()) {source->setTimeoutMS(1000);return;}
         unsigned char report[]={2,static_cast<unsigned char>((self->down?0:1)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
@@ -403,6 +425,14 @@ public:
         }
         *out=IOBufferMemoryDescriptor::withBytes(combined,size,kIODirectionNone);
         return *out?kIOReturnSuccess:kIOReturnNoMemory;
+    }
+    // Feature report 7 (Keyboard Power 0x07/0x66): always return 0 (no physical keyboard attached).
+    IOReturn getReport(IOMemoryDescriptor *report,unsigned reportType,IOOptionBits options) override {
+        if(!touchOnly && report && reportType==2u && (options&0xffu)==7u) {
+            const uint8_t bytes[2]={7u,0u};
+            return report->writeBytes(0,bytes,sizeof(bytes))==sizeof(bytes)?kIOReturnSuccess:kIOReturnNoSpace;
+        }
+        return kIOReturnUnsupported;
     }
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;

@@ -174,7 +174,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         'prepared=1;owner_io=*io;arenaInit(arena,(uint8_t *)cpu,bus,bytes);',
-        'prepared=1;owner_io=*io;raw_io_write=owner_io.write;owner_io.write=barrier_io_write;arenaInit(arena,(uint8_t *)cpu,bus,bytes);'
+        'prepared=1;owner_io=*io;raw_io_write=owner_io.write;owner_io.write=barrier_io_write;'
+        '{const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);'
+        'if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);owner_io.write(owner_io.owner,chdb+8u*127u,1u);}}'
+        'arenaInit(arena,(uint8_t *)cpu,bus,bytes);'
     ))
     edits.append((
         'httFill(htt);const ChipIo chip{io->owner,io->read,io->write};',
@@ -183,19 +186,36 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     edits.append((
         'static void station_turn(uint64_t now){',
         'static bool umac_ensure_awake(uint32_t tag,uint32_t step){\n'
+        '    uint32_t mstat=owner_io.read(owner_io.owner,0x48u);\n'
+        '    uint32_t mstate=(mstat>>8)&0xffu;\n'
         '    const uint32_t old_w=owner_io.read(owner_io.owner,0x3004u);\n'
-        '    uint32_t scr=(old_w==1u)?owner_io.read(owner_io.owner,0x01e04040u):0u;\n'
-        '    if(old_w==1u&&scr==2u)return true;\n'
+        '    uint32_t scr=(mstate==0u&&old_w==1u)?owner_io.read(owner_io.owner,0x01e04040u):0u;\n'
+        '    if(mstate==0u&&old_w==1u&&scr==2u)return true;\n'
+        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
+        '    if(chdb>=0x100u&&(chdb&3u)==0u&&chdb+8u*127u+8u<=0x100000u){\n'
+        '        owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
+        '        owner_io.write(owner_io.owner,chdb+8u*127u,1u);\n'
+        '    }\n'
+        '    if(mstate!=0u&&mstat!=0xffffffffu){\n'
+        '        const uint32_t mctrl=owner_io.read(owner_io.owner,0x38u);\n'
+        '        owner_io.write(owner_io.owner,0x38u,mctrl&~0xff02u);\n'
+        '        for(unsigned mi=0;mi<32u;++mi){\n'
+        '            mstat=owner_io.read(owner_io.owner,0x48u);\n'
+        '            if(((mstat>>8)&0xffu)==0u||mstat==0xffffffffu)break;\n'
+        '        }\n'
+        '    }\n'
+        '    if(old_w==1u){owner_io.write(owner_io.owner,0x3004u,0u);(void)owner_io.read(owner_io.owner,0x3004u);}\n'
         '    owner_io.write(owner_io.owner,0x3004u,1u);\n'
-        '    for(unsigned i=0;i<4u;++i){\n'
+        '    for(unsigned i=0;i<32u;++i){\n'
         '        scr=owner_io.read(owner_io.owner,0x01e04040u);\n'
         '        if(scr==2u||scr==0xffffffffu)break;\n'
         '    }\n'
         '    static unsigned umac_rewake_logs;\n'
         '    if(umac_rewake_logs<16u){\n'
         '        ++umac_rewake_logs;\n'
-        '        const uint32_t uv[]={tag,step,old_w,scr,owner_io.read(owner_io.owner,0x3004u),link.events};\n'
-        '        diag_line("UMAC_REWAKE tag/step/oldW/scr/newW/ev",uv,6);\n'
+        '        const uint32_t mhi_packed=(mstat&0xffffu)|((owner_io.read(owner_io.owner,0x38u)&0xffffu)<<16);\n'
+        '        const uint32_t uv[]={tag,step,old_w,scr,mhi_packed,link.events};\n'
+        '        diag_line("UMAC_REWAKE tag/step/oldW/scr/mhi/ev",uv,6);\n'
         '    }\n'
         '    return scr==2u;\n'
         '}\n'
