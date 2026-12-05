@@ -463,10 +463,10 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
         # Keep the existing station search mode and the descriptor's VDEV ID.
         bank = 'kDpBankStation & ~kDpBankVdevCheck'
         if oem_index_bank:
-            # r92: restore exact OEM STA index bank 0x00000204u alongside HTT V2
-            # fw_metadata (0x0001 instead of V1 0x0401 which decoded as vdev=128)
-            # and pre-WMI dpProgram() timing.
-            bank = '0x00000204u'
+            # wave29r: restore ADDRY_EN (BIT(11)=0x0800) in TX_BANK_CONFIG
+            # (ENCAP=ETH(2) | INDEX_LOOKUP_EN(1) | ADDRY_EN(1), VDEV_ID_CHECK_EN=0)
+            # matching Ath12kWifi STA+ETH contract.
+            bank = '0x00000a04u'
         text = replace_once(
             text,
             '  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);',
@@ -497,8 +497,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
         '  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);',
         '  put32(e + 20, kDpTclTidOverwrite |\n'
         '                    (dp.tid & 0xfu) << kDpTclTidShift |\n'
-        '                    ((dp.pdevId & 0x3u) << 9) | (dp.vdevId & 0xffu) << kDpTclVdevShift);',
-        'critical queue fields',
+        '                    (dp.vdevId & 0xffu) << kDpTclVdevShift);',
+        'wave29r: PMAC_ID=0 for single-PDEV chip (W5=0x00000001)',
     )
     text = replace_once(
         text,
@@ -510,8 +510,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
     text = replace_once(
         text,
         '  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware',
-        '  put32(e + 16, (length & 0xffffu) | (critical ? (1u << 21) : 0u)); // wave29p: HAL_TCL_DATA_CMD_INFO2_TO_FW for EAPOL',
-        'r88: pktOff=0 in w4',
+        '  put32(e + 16, length & 0xffffu); // wave29r: pure ETH BUFFER (undo isolated TO_FW without EXT_DESC)',
+        'wave29r: pktOff=0 pure ETH BUFFER in w4',
     )
     text = replace_once(
         text,
@@ -575,6 +575,26 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
       program(dp, io, dp.tcl, true);
       program(dp, io, dp.tcl1, true);
       program(dp, io, dp.tcl2, true);
+      {
+        // wave29r: initialize 32x24B DSCP_TID_MAP tables (linux-ath12k-7.0.14 wifi7/hal_tx.c:69-138)
+        const uint32_t cmn = io.read(io.ctx, kUnitTcl + 0x20u);
+        write(dp, io, kUnitTcl + 0x20u, cmn | (1u << 23));
+        uint8_t tbl[24];
+        for (uint32_t i = 0, d = 0; i < 24u; i += 3u) {
+          uint32_t v = 0;
+          for (uint32_t k = 0; k < 8u; ++k, ++d) v |= ((d >> 3) & 7u) << (3u * k);
+          tbl[i] = uint8_t(v);
+          tbl[i + 1u] = uint8_t(v >> 8);
+          tbl[i + 2u] = uint8_t(v >> 16);
+        }
+        for (uint32_t id = 0; id < 32u; ++id) {
+          uint32_t a = kUnitTcl + 0x240u + id * 24u;
+          for (uint32_t i = 0; i < 24u; i += 4u, a += 4u)
+            write(dp, io, a, uint32_t(tbl[i]) | (uint32_t(tbl[i + 1u]) << 8) |
+                             (uint32_t(tbl[i + 2u]) << 16) | (uint32_t(tbl[i + 3u]) << 24));
+        }
+        write(dp, io, kUnitTcl + 0x20u, io.read(io.ctx, kUnitTcl + 0x20u) & ~(1u << 23));
+      }
       break;''',
         'Peach three TCL rings programmed',
     )
