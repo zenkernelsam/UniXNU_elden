@@ -23,6 +23,12 @@ def link_header(data):
       return fail(link, kLinkErrState);
     const CeRing &source = link.ce->pipes[pipe].src;
     if (source.taken != source.ours) {
+      static uint64_t srng_drain_rekick_ms;
+      if (!srng_drain_rekick_ms) srng_drain_rekick_ms = nowMs;
+      else if (nowMs >= srng_drain_rekick_ms + 250ull) {
+        srng_drain_rekick_ms = nowMs;
+        cedetail::chipWrite(*link.ce, link.io, source.r2, cedetail::pointerOf(source, source.ours));
+      }
       if (nowMs >= link.deadline) return fail(link, kLinkErrTransport);
       return link.step;
     }
