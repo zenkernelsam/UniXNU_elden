@@ -454,39 +454,52 @@ done:
     printf("ELDEN_BOOT timezone=Asia/Hong_Kong ok=%d err=%d zi_err=%d def_ok=%d\n",
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
     elden_poster_snap_clean_w28k(p, scratch);
-    /* Wave 28s: Clear stale persistent HardwareKeyboardLastSeen / KeyboardMinimized state
-     * left from pre-28j 0x01/0x06 HID boots and seed Managed Preferences in BOTH
-     * com.apple.keyboard.preferences AND com.apple.Preferences before cfprefsd starts
-     * (UIKitCore UIKeyboardPreferencesController reads AutomaticMinimizationEnabled and
-     * HardwareKeyboardLastSeen from com.apple.Preferences). Pure-scalar, zero FP/SIMD. */
+    /* Wave 28t: Seed exact 21H461 TextInput/UIKitCore preference keys (extracted from
+     * dyld_shared_cache_arm64.05/.03: AutomaticMinimizationEnabled=false,
+     * SuppressAutomaticMinimization=true, SoftwareKeyboardShownByTouch=true,
+     * HardwareKeyboardLastSeen=false, KeyboardIsFloating=false, RivenKeyboard=false,
+     * UIKeyboardPersistentSplitLock=false, KeyboardUseProLayout=false) in BOTH
+     * com.apple.keyboard.preferences AND com.apple.Preferences Managed Preferences
+     * before cfprefsd starts. Pure-scalar, zero FP/SIMD. */
     {
         static const char mp_root[] = "/private/var/Managed Preferences";
         static const char mp_mob[] = "/private/var/Managed Preferences/mobile";
         static const char mp_kbd[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
         static const char mp_pref[] = "/private/var/Managed Preferences/mobile/com.apple.Preferences.plist";
+        static const char mp_ti[] = "/private/var/Managed Preferences/mobile/com.apple.TextInput.preferences.plist";
         static const char usr_kbd[] = "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist";
-        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28s";
+        static const char usr_pref[] = "/private/var/mobile/Library/Preferences/com.apple.Preferences.plist";
+        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28u";
         static const char mp_body[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
             "<plist version=\"1.0\"><dict>"
+            "<key>AutomaticMinimizationEnabled</key><false/>"
+            "<key>SuppressAutomaticMinimization</key><true/>"
+            "<key>SoftwareKeyboardShownByTouch</key><true/>"
             "<key>HardwareKeyboardLastSeen</key><false/>"
-            "<key>KeyboardMinimized</key><false/>"
-            "<key>KeyboardAutomaticMinimizationEnabled</key><false/>"
+            "<key>KeyboardIsFloating</key><false/>"
+            "<key>RivenKeyboard</key><false/>"
+            "<key>UIKeyboardPersistentSplitLock</key><false/>"
             "<key>KeyboardUseProLayout</key><false/>"
+            "<key>AutomaticMinimization</key><false/>"
+            "<key>KeyboardMinimized</key><false/>"
             "</dict></plist>\n";
         static const char pref_body[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
             "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
             "<plist version=\"1.0\"><dict>"
+            "<key>AutomaticMinimizationEnabled</key><false/>"
+            "<key>SuppressAutomaticMinimization</key><true/>"
+            "<key>SoftwareKeyboardShownByTouch</key><true/>"
             "<key>HardwareKeyboardLastSeen</key><false/>"
+            "<key>KeyboardIsFloating</key><false/>"
+            "<key>RivenKeyboard</key><false/>"
+            "<key>UIKeyboardPersistentSplitLock</key><false/>"
+            "<key>AutomaticMinimization</key><false/>"
             "<key>KeyboardMinimized</key><false/>"
-            "<key>KeyboardAutomaticMinimizationEnabled</key><false/>"
-            "<key>UIKeyboardAutomaticMinimizationEnabled</key><false/>"
-            "<key>KeyboardFloating</key><false/>"
-            "<key>KeyboardSplit</key><false/>"
             "</dict></plist>\n";
-        int mp_err = 0, pref_err = 0, usr_ul = -1, kbd_clean = 0;
+        int mp_err = 0, pref_err = 0, ti_err = 0, usr_ul = -1, pref_ul = -1, kbd_clean = 0;
         int32_t kres = 0;
         if (copyout(mp_root, scratch, sizeof(mp_root)) == 0) {
             struct mkdir_args m1 = {.path = scratch, .mode = 0755};
@@ -504,12 +517,16 @@ done:
             mp_err = open(p, &ko, &kfd);
             if (!mp_err) {
                 size_t klen = sizeof(mp_body) - 1;
-                mp_err = copyout(mp_body, scratch + 0x200, klen);
-                if (!mp_err) {
-                    struct write_args kw = {.fd = kfd, .cbuf = scratch + 0x200, .nbyte = klen};
-                    user_ssize_t kwr = 0;
-                    mp_err = write(p, &kw, &kwr);
-                    if (!mp_err && kwr != (user_ssize_t)klen) mp_err = EIO;
+                for (size_t sent = 0; sent < klen && !mp_err;) {
+                    size_t piece = (klen - sent) < 0x1f0 ? (klen - sent) : 0x1f0;
+                    mp_err = copyout(mp_body + sent, scratch + 0x200, piece);
+                    if (!mp_err) {
+                        struct write_args kw = {.fd = kfd, .cbuf = scratch + 0x200, .nbyte = piece};
+                        user_ssize_t kwr = 0;
+                        mp_err = write(p, &kw, &kwr);
+                        if (!mp_err && kwr != (user_ssize_t)piece) mp_err = EIO;
+                    }
+                    sent += piece;
                 }
                 if (!mp_err) { struct fchown_args ko2 = {.fd = kfd, .uid = 0, .gid = 0}; (void)fchown(p, &ko2, &kres); }
                 if (!mp_err) { struct fchmod_args km2 = {.fd = kfd, .mode = 0644}; (void)fchmod(p, &km2, &kres); }
@@ -524,12 +541,16 @@ done:
             pref_err = open(p, &po, &pfd);
             if (!pref_err) {
                 size_t plen = sizeof(pref_body) - 1;
-                pref_err = copyout(pref_body, scratch + 0x200, plen);
-                if (!pref_err) {
-                    struct write_args pw = {.fd = pfd, .cbuf = scratch + 0x200, .nbyte = plen};
-                    user_ssize_t pwr = 0;
-                    pref_err = write(p, &pw, &pwr);
-                    if (!pref_err && pwr != (user_ssize_t)plen) pref_err = EIO;
+                for (size_t sent = 0; sent < plen && !pref_err;) {
+                    size_t piece = (plen - sent) < 0x1f0 ? (plen - sent) : 0x1f0;
+                    pref_err = copyout(pref_body + sent, scratch + 0x200, piece);
+                    if (!pref_err) {
+                        struct write_args pw = {.fd = pfd, .cbuf = scratch + 0x200, .nbyte = piece};
+                        user_ssize_t pwr = 0;
+                        pref_err = write(p, &pw, &pwr);
+                        if (!pref_err && pwr != (user_ssize_t)piece) pref_err = EIO;
+                    }
+                    sent += piece;
                 }
                 if (!pref_err) { struct fchown_args po2 = {.fd = pfd, .uid = 0, .gid = 0}; (void)fchown(p, &po2, &kres); }
                 if (!pref_err) { struct fchmod_args pm2 = {.fd = pfd, .mode = 0644}; (void)fchmod(p, &pm2, &kres); }
@@ -539,6 +560,32 @@ done:
             }
         } else {
             pref_err = mp_err;
+        }
+        if (!mp_err && copyout(mp_ti, scratch, sizeof(mp_ti)) == 0) {
+            struct open_args to = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            int32_t tfd = -1;
+            ti_err = open(p, &to, &tfd);
+            if (!ti_err) {
+                size_t tlen = sizeof(mp_body) - 1;
+                for (size_t sent = 0; sent < tlen && !ti_err;) {
+                    size_t piece = (tlen - sent) < 0x1f0 ? (tlen - sent) : 0x1f0;
+                    ti_err = copyout(mp_body + sent, scratch + 0x200, piece);
+                    if (!ti_err) {
+                        struct write_args tw = {.fd = tfd, .cbuf = scratch + 0x200, .nbyte = piece};
+                        user_ssize_t twr = 0;
+                        ti_err = write(p, &tw, &twr);
+                        if (!ti_err && twr != (user_ssize_t)piece) ti_err = EIO;
+                    }
+                    sent += piece;
+                }
+                if (!ti_err) { struct fchown_args to2 = {.fd = tfd, .uid = 0, .gid = 0}; (void)fchown(p, &to2, &kres); }
+                if (!ti_err) { struct fchmod_args tm2 = {.fd = tfd, .mode = 0644}; (void)fchmod(p, &tm2, &kres); }
+                if (!ti_err) { struct fsync_args ts = {.fd = tfd}; (void)fsync(p, &ts, &kres); }
+                struct close_args tc = {.fd = tfd};
+                (void)sys_close(p, &tc, &kres);
+            }
+        } else {
+            ti_err = mp_err;
         }
         int marker_exists = 0;
         if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
@@ -555,6 +602,10 @@ done:
                 struct unlink_args kul = {.path = scratch};
                 usr_ul = unlink(p, &kul, &kres);
             }
+            if (copyout(usr_pref, scratch, sizeof(usr_pref)) == 0) {
+                struct unlink_args pul = {.path = scratch};
+                pref_ul = unlink(p, &pul, &kres);
+            }
             if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
                 struct open_args km = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_NOFOLLOW, .mode = 0644};
                 int32_t mfd = -1;
@@ -566,7 +617,7 @@ done:
                 }
             }
         }
-        printf("ELDEN_KBD_PREFS clean=%d marker=w28s managed_err=%d pref_err=%d user_unlink=%d\n", kbd_clean, mp_err, pref_err, usr_ul);
+        printf("ELDEN_KBD_PREFS clean=%d marker=w28u managed_err=%d pref_err=%d ti_err=%d user_unlink=%d pref_unlink=%d\n", kbd_clean, mp_err, pref_err, ti_err, usr_ul, pref_ul);
     }
     elden_watchdog_policy_status=error;
     printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (nehelper; locationd=disabled)\n",error,reused,unported);
