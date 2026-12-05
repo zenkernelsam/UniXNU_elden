@@ -27,14 +27,35 @@ def getvar_value(text,name):
     if len(values)!=1:raise RuntimeError('missing or ambiguous fastboot '+name)
     return values[0]
 
-def read_fastboot_power(command=fastboot):
-    raw=getvar_value(command('getvar','battery-voltage'),'battery-voltage')
+def _parse_battery_voltage(raw):
     if not re.fullmatch(r'[0-9]+',raw):raise RuntimeError('invalid fastboot battery-voltage')
     mv=int(raw)
     if not 1000<=mv<=20000:raise RuntimeError('implausible fastboot battery-voltage')
-    ok=getvar_value(command('getvar','battery-soc-ok'),'battery-soc-ok')
+    return mv
+
+def _parse_battery_soc_ok(ok):
     if ok not in ('yes','no'):raise RuntimeError('invalid fastboot battery-soc-ok')
+    return ok
+
+def read_fastboot_power(command=fastboot):
+    mv=_parse_battery_voltage(getvar_value(command('getvar','battery-voltage'),'battery-voltage'))
+    ok=_parse_battery_soc_ok(getvar_value(command('getvar','battery-soc-ok'),'battery-soc-ok'))
     return dict(battery_mv=mv,battery_soc_ok=ok)
+
+def read_fastboot_preflight(command=fastboot):
+    """Read current-slot and battery state in one `getvar all`, falling back per key if absent."""
+    all_text=None
+    try:all_text=command('getvar','all')
+    except RuntimeError:pass
+    def fetch(name):
+        if all_text is not None:
+            try:return getvar_value(all_text,name)
+            except RuntimeError:pass
+        return getvar_value(command('getvar',name),name)
+    slot=fetch('current-slot')
+    mv=_parse_battery_voltage(fetch('battery-voltage'))
+    ok=_parse_battery_soc_ok(fetch('battery-soc-ok'))
+    return slot,dict(battery_mv=mv,battery_soc_ok=ok)
 
 def require_fastboot_power(power):
     if power['battery_mv']<3500:
@@ -66,7 +87,7 @@ def open_verified_edl_port(timeout=20,enumerate_ports=None,open_fn=None,now=None
             else:
                 if matches():return port,attempts
                 port.close() # identity disappeared before any protocol bytes
-        pause(.25)
+        pause(.05)
     raise RuntimeError('expected Y700 COM7/05c6:9008/location1-5 not openable; attempts='+str(attempts))
 
 def check_gpt(b):
@@ -98,7 +119,9 @@ def main():
     a=p.parse_args();ROOT=a.workbench.resolve(strict=True);image=a.image.resolve();reference=a.reference.resolve()
     if a.write and (ROOT/'maintenance/IN_PROGRESS.json').exists():
         p.error('workbench maintenance is active; live device writes are disabled')
-    checked=check_image(image,'boot_a')
+    image_bytes=image.read_bytes()
+    ref_bytes=reference.read_bytes()
+    checked=check_image(image,'boot_a',data=image_bytes)
     for directory in image.parents:
         if not directory.is_relative_to(ROOT):break
         withdrawn=directory/'withdrawn.json'
@@ -108,10 +131,12 @@ def main():
                 raise RuntimeError('Candidate withdrawn: '+record.get('reason','see '+str(withdrawn)))
     if a.restore_stock_for_charge and (not a.write or checked.sha256!=STOCK_CHARGE_RESTORE_SHA):
         p.error('charge restoration is restricted to --write of the fixed verified stock boot image')
-    assert checked.bytes==100663296 and reference.stat().st_size==100663296
-    assert metadata(image)['props']==metadata(ROOT/'signing/phase5_resign/boot_signed.img')['props']
-    reference_sha=sha(reference)
-    plan=delta_plan(image.read_bytes(),reference.read_bytes())
+    assert checked.bytes==100663296 and len(ref_bytes)==100663296
+    stock_boot=(ROOT/'signing/phase5_resign/boot_signed.img').resolve()
+    stock_meta=metadata(stock_boot,data=ref_bytes if reference==stock_boot else None)
+    assert dict(checked.props)==stock_meta['props']
+    reference_sha=hashlib.sha256(ref_bytes).hexdigest()
+    plan=delta_plan(image_bytes,ref_bytes)
     summary=dict(image=str(image),image_sha256=checked.sha256,reference_sha256=reference_sha,
         index=checked.index,footer_location=checked.location,serial=SERIAL,
         changed_sectors=plan['changed_sectors'],planned_write_sectors=plan['write_sectors'],
@@ -128,9 +153,8 @@ def main():
                 edl_opened=False,programmer_uploaded=False,nand_write_started=False)
     port=None
     try:
-        assert sha(image)==checked.sha256 and sha(reference)==reference_sha
-        assert 'current-slot: a' in fastboot('getvar','current-slot')
-        report['power']=read_fastboot_power()
+        slot,report['power']=read_fastboot_preflight()
+        assert slot=='a'
         if a.restore_stock_for_charge:
             samples=[report['power']]
             for _ in range(2):
@@ -148,12 +172,13 @@ def main():
         report['edl_opened']=True
         if not fh.sahara_upload(port,fh.MELF):raise RuntimeError('programmer upload failed')
         report['programmer_uploaded']=True
-        time.sleep(1);fh.configure(port)
+        time.sleep(0.1);fh.configure(port,retry_budget=2.0)
         fh.read_part(port,4,0,6,out/'lun4-main-before.bin')
         check_gpt((out/'lun4-main-before.bin').read_bytes())
-        assert sha(image)==checked.sha256 and sha(reference)==reference_sha
         report['nand_write_started']=True # conservative from the first possible write
-        if not fh.program_delta(port,4,113318,24576,image,reference,'verified-boot_a'):
+        if not fh.program_delta(port,4,113318,24576,image,reference,'verified-boot_a',
+                                checked=checked,new_data=image_bytes,ref_data=ref_bytes,
+                                ref_sha256=reference_sha,plan=plan):
             raise RuntimeError('write did not complete')
         digest=fh.target_sha256(port,4,113318,24576)
         if digest is None:

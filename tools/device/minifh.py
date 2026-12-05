@@ -6,7 +6,7 @@ import hashlib
 import re
 from xml.sax.saxutils import quoteattr
 from firehose_transport import session, write_all, delta_plan, ProtocolError
-from avb_guard import check_image, AdmissionError
+from avb_guard import CheckedImage, check_image, AdmissionError
 
 PORT = 'COM7'
 BAUD = 115200
@@ -46,7 +46,7 @@ def sahara_upload(s, melf_path):
     s.write(_hello_rsp(0))
     t0 = time.time()
     while True:
-        hdr = _read_exact(s, 8, tmo=15)
+        hdr = _read_exact(s, 8, tmo=2.0)
         if len(hdr) < 8:
             if time.time() - t0 > 30:
                 print('sahara: no response, giving up'); return False
@@ -100,15 +100,44 @@ def send_xml(s, xml):
     session(s).ack(attrs)
     return document.decode('utf-8', 'replace')
 
-def configure(s, max_payload=1048576):
+def configure(s, max_payload=1048576, retry_budget=0.0):
     xml = ('<?xml version="1.0" ?><data>'
            '<configure MemoryName="ufs" Verbose="0" AlwaysValidate="0" '
            f'MaxDigestTableSizeInBytes="8192" MaxPayloadSizeToTargetInBytes="{max_payload}" '
            'AckRawDataEveryNumPackets="0" '
            'ZLPAwareHost="1" SkipStorageInit="0" SkipWrite="0"/></data>')
     transport = session(s)
-    for _ in range(3):
-        attrs, document = transport.command(xml)
+    first_attrs = first_doc = None
+    if retry_budget > 0:
+        deadline = time.monotonic() + retry_budget
+        delay = 0.1
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                if transport.dirty:
+                    raise ProtocolError('raw transfer incomplete: reset the device before sending further XML')
+                transport.drain()
+                if transport.responses:
+                    first_attrs, first_doc = transport.responses.popleft()
+                    break
+                write_all(transport.port, xml.encode('utf-8') + b'\0', timeout=min(5.0, remaining))
+                first_attrs, first_doc = transport.response(timeout=min(0.5, remaining))
+                break
+            except (ProtocolError, serial.SerialException, OSError) as exc:
+                if transport.dirty or 'malformed Firehose XML' in str(exc):
+                    raise
+                sleep_for = min(delay, max(0.0, deadline - time.monotonic()))
+                if sleep_for <= 0:
+                    break
+                time.sleep(sleep_for)
+                delay = min(delay * 2, 0.4)
+    for attempt in range(3):
+        if attempt == 0 and first_attrs is not None:
+            attrs, document = first_attrs, first_doc
+        else:
+            attrs, document = transport.command(xml)
         maximum = int(attrs.get('MaxPayloadSizeToTargetInBytes', max_payload))
         if maximum <= 0 or maximum > 16 * 1024 * 1024:
             raise ProtocolError('invalid target payload size')
@@ -133,16 +162,22 @@ PROTECTED = [(4, 113318, 24576, 'boot_a'), (4, 321824, 24576, 'boot_b'),
              (4, 137962, 8192, 'dtbo_a'), (4, 346468, 8192, 'dtbo_b')]
 
 
-def _admit(lun, start_sector, num_sectors, filepath, parent_vbmeta=None):
+def _admit(lun, start_sector, num_sectors, filepath, parent_vbmeta=None, data=None, checked=None):
     if not 0 <= lun <= 7 or start_sector < 0 or num_sectors <= 0:
         raise AdmissionError('invalid LUN/sector range')
-    if Path(filepath).stat().st_size != num_sectors * 4096:
+    size = len(data) if data is not None else Path(filepath).stat().st_size
+    if size != num_sectors * 4096:
         raise AdmissionError('file size must exactly equal the declared raw transfer')
     for plun, first, sectors, name in PROTECTED:
         if lun == plun and start_sector < first + sectors and start_sector + num_sectors > first:
             if (start_sector, num_sectors) != (first, sectors):
                 raise AdmissionError('partial signed-partition writes require an admitted full-image delta plan')
-            return check_image(filepath, name, parent_vbmeta)
+            if checked is not None:
+                if (not isinstance(checked, CheckedImage) or checked.partition != name
+                        or checked.path != Path(filepath).resolve() or checked.bytes != num_sectors * 4096):
+                    raise AdmissionError('cached AVB admission does not match target partition/image')
+                return checked
+            return check_image(filepath, name, parent_vbmeta, data=data)
     return None
 
 
@@ -189,23 +224,44 @@ def program(s, lun, start_sector, num_sectors, filepath, label='', parent_vbmeta
         raise AdmissionError('image changed after AVB admission')
     return _program_data(s, lun, start_sector, num_sectors, data, label)
 
-def program_delta(s, lun, start_sector, num_sectors, new_path, ref_path, label='', overhead_bytes=65536):
+def program_delta(s, lun, start_sector, num_sectors, new_path, ref_path, label='', overhead_bytes=65536,
+                  *, checked=None, new_data=None, ref_data=None, ref_sha256=None, plan=None):
     """incremental write: only sectors differing between ref(=on-disk) and new image"""
     S = 4096
-    checked = _admit(lun, start_sector, num_sectors, new_path)
-    new = Path(new_path).read_bytes()
-    if checked and hashlib.sha256(new).hexdigest() != checked.sha256:
+    trusted_immutable = checked is not None and isinstance(new_data, bytes)
+    if new_data is not None and not isinstance(new_data, bytes):
+        new_data = bytes(new_data)
+    checked = _admit(lun, start_sector, num_sectors, new_path, data=new_data, checked=checked)
+    new = new_data if new_data is not None else Path(new_path).read_bytes()
+    if checked and not trusted_immutable and hashlib.sha256(new).hexdigest() != checked.sha256:
         raise AdmissionError('delta image changed after AVB admission')
     expect = num_sectors * S
     if len(new) != expect:
         print(f'{label}: SIZE MISMATCH new={len(new)} expect={expect} — abort (delta keeps disk==new invariant)')
         return False
-    ref = Path(ref_path).read_bytes()
-    if len(ref) != len(new):
-        raise AdmissionError('delta reference must have the exact full image size; no zero-padding guesses')
-    plan = delta_plan(new, ref, S, overhead_bytes)
+    ref = ref_data
+    if plan is None:
+        if ref is None:
+            ref = Path(ref_path).read_bytes()
+        if len(ref) != len(new):
+            raise AdmissionError('delta reference must have the exact full image size; no zero-padding guesses')
+        plan = delta_plan(new, ref, S, overhead_bytes)
+    else:
+        if plan.get('sector_bytes') != S or plan.get('image_bytes') != expect:
+            raise AdmissionError('cached delta plan does not match target geometry')
+        for st, cnt in plan.get('runs', ()):
+            if st < 0 or cnt <= 0 or st + cnt > num_sectors:
+                raise AdmissionError('cached delta plan run out of bounds')
+    if ref_sha256 is None:
+        if ref is None:
+            ref = Path(ref_path).read_bytes()
+        if len(ref) != len(new):
+            raise AdmissionError('delta reference must have the exact full image size; no zero-padding guesses')
+        ref_sha256 = hashlib.sha256(ref).hexdigest()
+    elif not isinstance(ref_sha256, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', ref_sha256):
+        raise AdmissionError('invalid cached reference sha256')
     reported = target_sha256(s, lun, start_sector, num_sectors)
-    if reported != hashlib.sha256(ref).hexdigest():
+    if reported != ref_sha256.lower():
         print(f'{label}: target baseline unverified/mismatched; writing the admitted full image', flush=True)
         return _program_data(s, lun, start_sector, num_sectors, new, label)
     print(f'{label}: {plan["original_runs"]} changed runs -> {len(plan["runs"])} writes; '
