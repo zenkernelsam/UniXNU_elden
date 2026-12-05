@@ -467,6 +467,14 @@ done:
         static const char mp_kbd[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
         static const char mp_pref[] = "/private/var/Managed Preferences/mobile/com.apple.Preferences.plist";
         static const char mp_ti[] = "/private/var/Managed Preferences/mobile/com.apple.TextInput.preferences.plist";
+        static const char mp_gp[] = "/private/var/Managed Preferences/mobile/.GlobalPreferences.plist";
+        static const char gp_body[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+            "<plist version=\"1.0\"><dict>"
+            "<key>AppleKeyboards</key><array><string>en_US@hw=Automatic;sw=QWERTY</string></array>"
+            "<key>AppleKeyboardsExpanded</key><integer>1</integer>"
+            "</dict></plist>\n";
         static const char usr_kbd[] = "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist";
         static const char usr_pref[] = "/private/var/mobile/Library/Preferences/com.apple.Preferences.plist";
         static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w28u";
@@ -586,6 +594,32 @@ done:
             }
         } else {
             ti_err = mp_err;
+        }
+        int gp_err = 0;
+        if (!mp_err && copyout(mp_gp, scratch, sizeof(mp_gp)) == 0) {
+            struct open_args go = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            int32_t gfd = -1;
+            gp_err = open(p, &go, &gfd);
+            if (!gp_err) {
+                size_t glen = sizeof(gp_body) - 1;
+                for (size_t sent = 0; sent < glen && !gp_err;) {
+                    size_t piece = (glen - sent) < 0x1f0 ? (glen - sent) : 0x1f0;
+                    gp_err = copyout(gp_body + sent, scratch + 0x200, piece);
+                    if (!gp_err) {
+                        struct write_args gw = {.fd = gfd, .cbuf = scratch + 0x200, .nbyte = piece};
+                        user_ssize_t gwr = 0;
+                        gp_err = write(p, &gw, &gwr);
+                        if (!gp_err && gwr != (user_ssize_t)piece) gp_err = EIO;
+                    }
+                    sent += piece;
+                }
+                if (!gp_err) { struct fchown_args go2 = {.fd = gfd, .uid = 0, .gid = 0}; (void)fchown(p, &go2, &kres); }
+                if (!gp_err) { struct fchmod_args gm2 = {.fd = gfd, .mode = 0644}; (void)fchmod(p, &gm2, &kres); }
+                if (!gp_err) { struct fsync_args gs = {.fd = gfd}; (void)fsync(p, &gs, &kres); }
+                struct close_args gc = {.fd = gfd};
+                (void)sys_close(p, &gc, &kres);
+            }
+            printf("ELDEN_KBD_GP err=%d\n", gp_err);
         }
         int marker_exists = 0;
         if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
