@@ -474,11 +474,13 @@ extern "C" int elden_gpu_rotate_present(
     const uint64_t totalUs = tDone - tEnter;
     if (totalUs > 2000ULL && gRotatePresent.spikeLogCount < 32u) {
         ++gRotatePresent.spikeLogCount;
-        IOLog("ELDEN_GPU_PRESENT spike total_us=%llu lock_us=%llu map_us=%llu drain_us=%llu submit_us=%llu wait_us=%llu miss=%u evict=%u fence=%u\n",
+        const uint32_t slowTag = __atomic_load_n(&gEldenLockLastSlowTag, __ATOMIC_RELAXED);
+        const uint64_t slowUs = __atomic_load_n(&gEldenLockLastSlowUs, __ATOMIC_RELAXED);
+        IOLog("ELDEN_GPU_PRESENT spike total_us=%llu lock_us=%llu map_us=%llu drain_us=%llu submit_us=%llu wait_us=%llu miss=%u evict=%u fence=%u holder=%u/%llu\n",
             (unsigned long long)totalUs, (unsigned long long)(tLocked - tEnter),
             (unsigned long long)(tMapped - tLocked), (unsigned long long)(tDrained - tMapped),
             (unsigned long long)(tSubmitted - tDrained), (unsigned long long)(tDone - tSubmitted),
-            (unsigned)mapMiss, (unsigned)mapEvict, fence);
+            (unsigned)mapMiss, (unsigned)mapEvict, fence, slowTag, (unsigned long long)slowUs);
     }
 
     ++gRotatePresent.submittedCount;
