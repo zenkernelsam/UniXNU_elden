@@ -504,9 +504,9 @@ public:
         if (!out) return kIOReturnBadArgument;
         *out = nullptr;
         uint8_t desc[ELDEN_SENSOR_MAX_DESC_BYTES];
-        /* Wave 29x28: Pure SwitchHIDDevice descriptors (no fake Boot Keyboard prefix!)
-         * matched by our IOProbeScore=10000 IOHIDEventDriver personality. */
-        size_t len = elden_sensor_hid_build_descriptor(kind, 0, desc, sizeof(desc));
+        /* Wave 29x29: Restore with_kbd_prefix=1 (required on 21H461 for IOHIDEventDriver bind)
+         * combined with IOHIDResource parent + SwitchHID 2-bank 11B + 10B LastOrientation. */
+        size_t len = elden_sensor_hid_build_descriptor(kind, 1, desc, sizeof(desc));
         if (!len) return kIOReturnBadArgument;
         *out = IOBufferMemoryDescriptor::withBytes(desc, len, kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -599,10 +599,8 @@ public:
     bool start(IOService *provider) override {
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
-        /* Wave 29x28: Exact SwitchHIDDevice.cpp properties (VendorID/ProductID + Built-In,
-         * no fake Boot Keyboard prefix; matched by registerSensorEventDriverPersonality). */
-        if (!setProperty("VendorID", (unsigned long long)kEldenSensorVendorID, 32) ||
-            !setProperty("ProductID", (unsigned long long)sensorProductId(kind), 32) ||
+        /* Wave 29x29: Restore HIDDefaultBehavior=true + Built-In=true for IOHIDEventDriver bind. */
+        if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
             !setProperty("Built-In", kOSBooleanTrue)) {
             return false;
         }
@@ -869,7 +867,6 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
 
     unsigned pubCount = 0;
     for (unsigned k = 0; k < ELDEN_SENSOR_HID_COUNT; ++k) {
-        (void)registerSensorEventDriverPersonality(k);
         auto *dev = new EldenSensorPageHid;
         if (!dev) continue;
         dev->kind = k;
