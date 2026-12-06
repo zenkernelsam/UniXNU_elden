@@ -854,14 +854,14 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
     )
     text = replace_once(
         text,
-        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) dp.tx[cookie - 1u].busy = false;\n'
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && (addrOf(e) == dp.tx[cookie - 1u].bus || addrOf(e) == dp.tx[cookie - 1u].bus + 1536u)) dp.tx[cookie - 1u].busy = false;\n'
         '      else ++dp.st.txBadCookie;\n'
         '      r.ours = (r.ours + 1) % r.entries;\n'
         '      moved = true;\n'
         '      ++seen;\n'
         '    }\n'
         '    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);',
-        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && addrOf(e) == dp.tx[cookie - 1u].bus) dp.tx[cookie - 1u].busy = false;\n'
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && (addrOf(e) == dp.tx[cookie - 1u].bus || addrOf(e) == dp.tx[cookie - 1u].bus + 1536u)) dp.tx[cookie - 1u].busy = false;\n'
         '      else ++dp.st.txBadCookie;\n'
         '      r.ours = (r.ours + 1) % r.entries;\n'
         '      moved = true;\n'
