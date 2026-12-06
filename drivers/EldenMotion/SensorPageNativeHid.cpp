@@ -309,6 +309,7 @@ static uint32_t gAccelSamples = 0;
 static uint32_t gGyroSamples = 0;
 static uint32_t gOrientDelivered = 0;
 static uint64_t gOrientLastKeepaliveMs = 0;
+static uint64_t gLastOrientPack = 0; /* (state << 56) | (mach_ts & ((1ULL<<56)-1)) */
 static uint32_t gSpuClientLogs = 0;
 static uint32_t gOrientReplayLogs = 0;
 static uint64_t gSpuFirstActiveMs = 0;
@@ -392,39 +393,62 @@ public:
 
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
-        if (selector != kEldenSpuSelOpen && selector != kEldenSpuSelClose &&
-            selector != kEldenSpuSelCommand && selector != kEldenSpuSelConfig) {
+        if (selector == 0u || selector == kEldenSpuSelOpen || selector == kEldenSpuSelClose) {
+            if (arguments) {
+                arguments->scalarOutputCount = 0;
+                arguments->structureOutputSize = 0;
+            }
+            return kIOReturnSuccess;
+        }
+        if (selector != kEldenSpuSelCommand && selector != kEldenSpuSelConfig) {
             return kIOReturnUnsupported;
         }
         uint64_t cmd = (arguments && arguments->scalarInputCount) ? arguments->scalarInput[0] : 0;
-        if (arguments) {
-            arguments->scalarOutputCount = 0;
-            arguments->structureOutputSize = 0;
+        const uint8_t *inb = (arguments && arguments->structureInput && arguments->structureInputSize > 0u)
+                             ? static_cast<const uint8_t *>(arguments->structureInput)
+                             : nullptr;
+        uint8_t *outb = (arguments && arguments->structureOutput && arguments->structureOutputSize > 0u)
+                        ? static_cast<uint8_t *>(arguments->structureOutput)
+                        : nullptr;
+        uint32_t inSz = arguments ? (uint32_t)arguments->structureInputSize : 0u;
+        uint32_t outCap = arguments ? (uint32_t)arguments->structureOutputSize : 0u;
+        uint32_t outSz = 0u;
+        if (arguments) arguments->scalarOutputCount = 0;
+
+        if (selector == kEldenSpuSelCommand && cmd == kEldenSpuSelConfig && inb && inSz > 0u) {
+            if (inb[0] == 0x04u) {
+                uint32_t echo = inSz < 3u ? inSz : 3u;
+                if (outb && outCap >= echo) {
+                    for (uint32_t i = 0; i < echo; ++i) outb[i] = inb[i];
+                    outSz = echo;
+                }
+            } else if (inb[0] == 0x02u && outb && outCap >= 10u) {
+                /* Exact SwitchOrientationClient.cpp LastOrientation 10B reply: [0x02, orient, ts_le64] */
+                uint64_t packed = __atomic_load_n(&gLastOrientPack, __ATOMIC_ACQUIRE);
+                uint8_t orient = (uint8_t)(packed >> 56);
+                uint64_t stamp = packed & ((1ULL << 56) - 1ULL);
+                outb[0] = 0x02u;
+                outb[1] = orient;
+                for (unsigned i = 0; i < 8u; ++i) outb[2u + i] = (uint8_t)(stamp >> (8u * i));
+                outSz = 10u;
+            }
         }
+        if (arguments) arguments->structureOutputSize = outSz;
+
         uint32_t n = __atomic_fetch_add(&gSpuClientLogs, 1u, __ATOMIC_RELAXED);
-        if (n < 12u) {
+        if (n < 16u) {
             char hex[24] = "none";
-            if (arguments && arguments->structureInput && arguments->structureInputSize > 0u) {
+            if (inb && inSz > 0u) {
                 static const char kHex[] = "0123456789abcdef";
-                const uint8_t *inb = static_cast<const uint8_t *>(arguments->structureInput);
-                uint32_t cnt = arguments->structureInputSize;
-                if (cnt > 8u) cnt = 8u;
+                uint32_t cnt = inSz > 8u ? 8u : inSz;
                 for (uint32_t i = 0; i < cnt; ++i) {
                     hex[i * 2u] = kHex[inb[i] >> 4];
                     hex[i * 2u + 1u] = kHex[inb[i] & 0xfu];
                 }
                 hex[cnt * 2u] = '\0';
             }
-            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u in=[%s]\n",
-                 selector, (unsigned long long)cmd,
-                 arguments ? (unsigned)arguments->structureInputSize : 0u, hex);
-        }
-        if (selector != kEldenSpuSelClose) {
-            uint64_t expected = 0;
-            uint64_t nowMs = now_ms_monotonic();
-            if (nowMs == 0) nowMs = 1;
-            __atomic_compare_exchange_n(&gSpuFirstActiveMs, &expected, nowMs, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            requestOrientReplay();
+            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u in=[%s] out_bytes=%u\n",
+                 selector, (unsigned long long)cmd, inSz, hex, outSz);
         }
         return kIOReturnSuccess;
     }
@@ -552,9 +576,11 @@ public:
             }
             if (!__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
                 uint8_t report[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
-                if (elden_sensor_hid_encode_orient(gOrientState.state, mach_absolute_time(), report)) {
+                uint64_t ts = mach_absolute_time();
+                if (elden_sensor_hid_encode_orient(gOrientState.state, ts, report)) {
                     IOReturn rc = self->sendLocked(report, sizeof(report));
                     if (rc == kIOReturnSuccess) {
+                        __atomic_store_n(&gLastOrientPack, ((uint64_t)(uint8_t)gOrientState.state << 56) | (ts & ((1ULL << 56) - 1ULL)), __ATOMIC_RELEASE);
                         __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
                         gOrientLastKeepaliveMs = now_ms_monotonic();
                         hlog("\nELDEN_MOTION_HID orient-initial state=%d(%s)\n",
@@ -905,9 +931,11 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
                     }
                 }
                 uint8_t orep[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
-                if (elden_sensor_hid_encode_orient(gOrientState.state, mach_absolute_time(), orep)) {
+                uint64_t ots = mach_absolute_time();
+                if (elden_sensor_hid_encode_orient(gOrientState.state, ots, orep)) {
                     IOReturn orc = odev->submitReport(orep, sizeof(orep));
                     if (orc == kIOReturnSuccess) {
+                        __atomic_store_n(&gLastOrientPack, ((uint64_t)(uint8_t)gOrientState.state << 56) | (ots & ((1ULL << 56) - 1ULL)), __ATOMIC_RELEASE);
                         __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
                         gOrientLastKeepaliveMs = nowMs;
                         if (changed > 0) {
