@@ -127,7 +127,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         const HttPeerMap *pm=httPeerMapOf(htt,link.options.vdevId,sta.bssid);
         {const uint32_t pv[]={0u,pm?pm->type:0,pm?pm->peerId:0,pm?pm->hwPeerId:0,pm?pm->astHash:0,pm?(uint32_t)pm->hasSearch:0};diag_line("TX_LMAC_PM lmac/type/pid/hwpid/hash/has",pv,6);}
         if(!dp.programmed)dpProgram(dp,{owner_io.owner,owner_io.read,owner_io.write});
-        dpTxSetupPeer(dp,{owner_io.owner,owner_io.read,owner_io.write},link.options.vdevId,tx_target_pdev-1u,pm);
+        dpTxSetupPeer(dp,{owner_io.owner,owner_io.read,owner_io.write},link.options.vdevId,kDpPdevSingle,pm);
     }'''
         else:
             tx_replace = '''    if(current&&sta.vdevUp&&!dp.txReady&&tx_target_pdev){
@@ -181,17 +181,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         };
         diag_line("DP_RING_RO idlH/idlT/s2wH/s2wT/tcl0/wbm0",dp_ring_ro,6);}'''
         edits.append((diag_anchor, diag_extra))
-        wake_anchor = 'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);'
-        wake_extra = wake_anchor + '''
-    {static bool pre_stats_sent;
-     if(!dp.txReady)pre_stats_sent=false;
-     if(dp.txReady&&!pre_stats_sent){
-       uint8_t sb[64];WmiWriter ww;wmiBegin(ww,sb,sizeof(sb),kWmiCmdRequestStats);
-       uint8_t *sc=wmiStruct(ww,kWmiTagRequestStatsCmd,5);
-       if(sc){wmiPut(sc,0,kWmiStatsPdev);wmiPut(sc,1,0);wmiPut(sc,4,kWmiPdevIdSoc);}
-       const uint32_t sl=wmiEnd(ww);
-       if(sl&&linkSendWmi(link,sb,sl)==1)pre_stats_sent=true;}}'''
-        edits.append((wake_anchor, wake_extra))
     edits.append((
         'static uint64_t control_session,profile_revision,join_revision;',
         'static uint64_t control_session,profile_revision,join_revision;\n'
@@ -223,7 +212,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);}\n'
+        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
         '         const auto &hep=link.htc.ep[link.httEndpoint];\n'
