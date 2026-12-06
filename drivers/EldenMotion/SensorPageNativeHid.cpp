@@ -494,7 +494,13 @@ public:
     bool ensureDriverBound() {
         if (driverBound) {
             IORegistryEntry *drv = findEventDriver(this, 4);
-            if (drv) __atomic_store_n(&gStats[kind].clients, countDriverClients(drv), __ATOMIC_RELAXED);
+            if (drv) {
+                unsigned cl = countDriverClients(drv);
+                unsigned prev = __atomic_exchange_n(&gStats[kind].clients, cl, __ATOMIC_ACQ_REL);
+                if (kind == ELDEN_SENSOR_HID_ORIENT && prev == 0u && cl > 0u) {
+                    requestOrientReplay();
+                }
+            }
             return true;
         }
         IORegistryEntry *drv = findEventDriver(this, 4);
