@@ -59,7 +59,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        if(f->eapol&&owner_io.read(owner_io.owner,0x3004u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);}}
+        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
@@ -599,7 +599,9 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             '  ++dp.writes;\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
-            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '    uint64_t wt0, wt1;\n'
+            '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
@@ -932,7 +934,9 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             '  }\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
-            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '    uint64_t wt0, wt1;\n'
+            '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
@@ -951,7 +955,9 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             '  ++ce.writes;\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
-            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '    uint64_t wt0, wt1;\n'
+            '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
