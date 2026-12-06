@@ -640,7 +640,7 @@ int nw_wifi_control_attach(uint64_t *session) { if (session) *session = 0; retur
 void nw_wifi_control_detach(uint64_t) {}
 int nw_wifi_control_receive(uint64_t, size_t, int (*)(void *, void *, size_t), void *) { return -19; }
 void nw_wifi_control_stats_get(void *out) { if (out) memset(out, 0, 64); }
-void nw_wifi_control_transport_set(const void *) {}
+int nw_wifi_control_transport_set(const void *) { return 0; }
 void nw_wifi_control_writable(uint64_t) {}
 
 void nw_wifi_stop(void)
