@@ -74,6 +74,7 @@ from build_and_package_stage7_fullstack_12p998g_m2v_new_wave14b import (
     build_fat16_80m,
     check_zero_fp_simd_diff,
     run,
+    sections,
     sha_bytes,
     sha_file,
 )
@@ -96,7 +97,6 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28b_rtc import (
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28j_ux_mega_fix import (
     WORK as WAVE28J_WORK,
     assert_zero_fp_simd_obj,
-    sections,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28w_bt_adt_mac import (
     OUT_WIN as WAVE28W_OUT_WIN,
@@ -104,6 +104,8 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28w_bt_adt_mac impo
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28y_textfixup96_bt_kbd import (
     WORK as WAVE28Y_WORK,
+)
+from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29s_champion_wifi_bt_rot_kbd import (
     patch_bt_text_guard_h,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29t_hd_forensics4 import (
