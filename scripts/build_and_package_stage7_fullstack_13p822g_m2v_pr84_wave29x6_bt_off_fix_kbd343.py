@@ -148,8 +148,16 @@ def main() -> None:
 
     # Step 1: Rebuild ubc_subr.o (60 + 14 = 74 <= 96)
     orig_guard_h = (WAVE28J_WORK / "kernel/EldenBtTextGuard.h").read_text(encoding="utf-8")
+    guard_h_text = patch_bt_text_guard_h(orig_guard_h)
+    g_arr_start = guard_h_text.index("static const struct elden_bt_native_rule elden_bt_native_rules[]={")
+    g_arr_end = guard_h_text.index("\n};", g_arr_start)
+    guard_h_text = (
+        guard_h_text[:g_arr_end]
+        + "\n{UINT64_C(0x15f248),4,{0,49,64,249},{192,3,95,214}},"
+        + guard_h_text[g_arr_end:]
+    )
     guard_h_out = OUT / "EldenBtTextGuard.h"
-    guard_h_out.write_text(patch_bt_text_guard_h(orig_guard_h), encoding="utf-8")
+    guard_h_out.write_text(guard_h_text, encoding="utf-8")
 
     orig_ubc_c = (WAVE28J_WORK / "kernel/ubc_subr.c").read_text(encoding="utf-8")
     parsed_anchor = "\tcs_text_fixup_parsed = cs_text_fixup_count;"
