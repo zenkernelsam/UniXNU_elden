@@ -351,7 +351,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const uint64_t m1_guard=(dp.st.txEapol==m1_tx_seen)?900ull:4000ull;
+            const uint64_t m1_guard=4000ull;
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const bool skip=!session||!dp.txReady||!sta.vdevUp||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)(session!=0),(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:0)};diag_line("EAPOL_M1_SKIP sess/ready/up/dt",sv,4);return;}
@@ -588,57 +588,36 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     )
     text = replace_once(
         text,
-        '''  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];
-  b.length = length;
-  b.busy = true;
-  uint8_t *e = r.va + r.ours * r.words * 4;
-  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
-  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
-  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
-  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);''',
-        '''  const bool useExt = critical && length >= 14u && length <= 1500u;
-  uint64_t descBus = b.bus;
-  uint32_t descLen = length;
-  uint32_t descW2 = (dp.bank & 0x3fu) << kDpTclBankShift;
-  uint32_t descW3 = (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift;
-  uint32_t descW4 = length & 0xffffu;
-  if (useExt) {
-    // Wave 29x17: Linux v7.0.14 ath12k_wifi7_dp_tx EAPOL path (pskb_put appends 32B metadata AT TAIL +72!):
-    // 802.11 Data + LLC/SNAP at b.va[0..rawLen-1] + 104B (72B hal_tx_msdu_ext_desc @+0 + 32B hal_tx_msdu_metadata @+72) at b.va+1536
-    b.va[0] = 0x08u; b.va[1] = 0x01u; b.va[2] = 0x00u; b.va[3] = 0x00u;
-    for (uint32_t i = 0; i < 6u; ++i) { b.va[4u + i] = frame[i]; b.va[10u + i] = frame[6u + i]; b.va[16u + i] = frame[i]; }
-    b.va[22] = 0x00u; b.va[23] = 0x00u;
-    b.va[24] = 0xaau; b.va[25] = 0xaau; b.va[26] = 0x03u; b.va[27] = 0x00u;
-    b.va[28] = 0x00u; b.va[29] = 0x00u; b.va[30] = frame[12]; b.va[31] = frame[13];
-    for (uint32_t i = 14u; i < length; ++i) b.va[32u + (i - 14u)] = frame[i];
-    const uint32_t rawLen = length + 18u;
-    uint8_t *ext = b.va + 1536u;
-    for (uint32_t i = 0; i < 104u; ++i) ext[i] = 0u;
-    put32(ext + 24u, uint32_t(b.bus & 0xffffffffu)); // hal_tx_msdu_ext_desc.info0 = BUF_PTR_LO
-    put32(ext + 28u, uint32_t((b.bus >> 32) & 0xffu) | (1u << 8) | (0u << 9) | (7u << 11) | ((rawLen & 0xffffu) << 16));
-    put32(ext + 72u, 0x80000100u); // hal_tx_msdu_metadata.info0 @ tail +72: ENCRYPT_FLAG(BIT8) | HOST_TX_DESC_POOL(BIT31)
-    descBus = b.bus + 1536u;
-    descLen = 104u;
-    descW2 = 1u | ((dp.bank & 0x3fu) << kDpTclBankShift); // HAL_TCL_DESC_TYPE_EXT_DESC (1)
-    descW3 = ((dp.tclMetadata | (1u << 2)) & 0xffffu) << kDpTclCmdNumShift; // HTT_TCL_META_DATA_VALID_HTT
-    descW4 = (descLen & 0xffffu) | (1u << 21); // HAL_TCL_DATA_CMD_INFO2_TO_FW
-  } else {
-    for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];
-  }
-  b.length = length;
-  b.busy = true;
-  uint8_t *e = r.va + r.ours * r.words * 4;
-  put32(e + 0, uint32_t(descBus & 0xffffffffu));
-  put32(e + 4, uint32_t((descBus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);
-  put32(e + 8, descW2);
-  put32(e + 12, descW3);
-  put32(e + 16, descW4);
-  put32(e + 20, kDpTclTidOverwrite |
-                    (dp.tid & 0xfu) << kDpTclTidShift |
-                    (dp.vdevId & 0xffu) << kDpTclVdevShift);''',
-        'wave29x15: EXT_DESC + TO_FW for EAPOL TX (Linux v7.0.14 ath12k)',
+        '  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0',
+        '  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift); // r93: clear tx_notify_frame=3 to avoid FW WBM2SW1 bypass',
+        'TX notify field',
+    )
+    text = replace_once(
+        text,
+        '  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);',
+        '  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);',
+        'r89: nonzero 1-based sw_buffer_cookie',
+    )
+    text = replace_once(
+        text,
+        '  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);',
+        '  put32(e + 20, kDpTclTidOverwrite |\n'
+        '                    (dp.tid & 0xfu) << kDpTclTidShift |\n'
+        '                    (dp.vdevId & 0xffu) << kDpTclVdevShift);',
+        'wave29r: PMAC_ID=0 for single-PDEV chip (W5=0x00000001)',
+    )
+    text = replace_once(
+        text,
+        '  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];',
+        '  (void)critical;\n'
+        '  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];',
+        'r88: Ethernet frame at b.va[0] (pkt_offset=0)',
+    )
+    text = replace_once(
+        text,
+        '  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware',
+        '  put32(e + 16, length & 0xffffu); // wave29r/29s proven ETH BUFFER (W2=0 W3=08010000 W4=len)',
+        'wave29r: pktOff=0 pure ETH BUFFER in w4',
     )
     text = replace_once(
         text,
