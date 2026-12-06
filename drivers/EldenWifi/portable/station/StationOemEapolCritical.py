@@ -354,17 +354,16 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
             const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const uint64_t m1_guard=4000ull;
-            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
-            if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen_flag,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
-            m1_last_ms=rx_now;
-            m1_tx_seen=dp.st.txEapol;
+            const bool skip=!session||!dp.txReady||!sta.vdevUp||m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            if(skip){const uint32_t sv[]={(uint32_t)(session!=0),(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:0)};diag_line("EAPOL_M1_SKIP sess/ready/up/dt",sv,4);return;}
         }
         if(is_m3)m3_seen_flag=true;
         uint8_t message[PIANO_WIFI_8021X_MSG_MAX];
         const uint32_t n=netBuildEapolRx(message,sizeof(message),++message_sequence,generation,frame+6,frame+14,eapol_bytes);
         const auto kind=netEapolKind(frame+14,eapol_bytes);
         uint32_t facts[]={kind.message,eapol_bytes,(uint32_t)dp.txReady,(uint32_t)sta.vdevUp};diag_line("EAPOL_RX message/bytes/TXready/up",facts,4);
-        if(n)(void)send_message(session,message,n);"""
+        const int send_rc=n?send_message(session,message,n):-11;
+        if(is_m1&&send_rc==0){m1_last_ms=rx_now;m1_tx_seen=dp.st.txEapol;}"""
     edits.append((rx_old,rx_new))
     edits.append((
         '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp){',
