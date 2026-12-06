@@ -20,7 +20,7 @@ int elden_wifi_runtime_unbind(void *consumer);
 int elden_wifi_runtime_enable_master(void);
 }
 
-#include "../../RuntimeApi.h"
+#include "../../net/upstream17/nw_abi.h"
 #include "../PortableApi.h"
 #include "../station/StationApi.h"
 
@@ -95,6 +95,8 @@ uint32_t g_wlfw_instance;
 uint32_t g_m0_events, g_m1_answers, g_qrtr_unrouted;
 uint64_t g_last_report_ms;
 struct EldenPortableStatus g_port_status;
+struct nw_wifi_events g_saved_events;
+bool g_has_saved_events;
 
 static inline void dsb_sy() { __asm__ volatile("dsb sy" ::: "memory"); }
 
@@ -576,7 +578,14 @@ unsigned nw_wifi_wait_ms(unsigned max_ms)
 
 void nw_wifi_set_events(const struct nw_wifi_events *ev)
 {
-    elden_wifi_station_events(ev);
+    if (ev) {
+        g_saved_events = *ev;
+        g_has_saved_events = true;
+    } else {
+        memset(&g_saved_events, 0, sizeof(g_saved_events));
+        g_has_saved_events = false;
+    }
+    elden_wifi_station_events(g_has_saved_events ? &g_saved_events : nullptr);
 }
 
 void nw_wifi_platform_shutdown(void) {}
@@ -585,6 +594,54 @@ int nw_wifi_bss_count(void)
 {
     return (int)g_port_status.bss;
 }
+
+int nw_wifi_bss_get(int index, struct nw_bss_info *out)
+{
+    return elden_wifi_station_bss_get(index, out);
+}
+
+int nw_wifi_scan(const uint8_t *ssid, size_t len)
+{
+    return elden_wifi_station_scan(ssid, len);
+}
+
+int nw_wifi_connect(const uint8_t *ssid, size_t slen, const uint8_t *bssid, const char *pass, size_t plen)
+{
+    return elden_wifi_station_connect(ssid, slen, bssid, pass, plen);
+}
+
+void nw_wifi_disconnect(void)
+{
+    elden_wifi_station_disconnect();
+}
+
+void nw_wifi_power(int enabled)
+{
+    elden_wifi_station_power(enabled);
+}
+
+void nw_wifi_status_get(struct nw_wifi_status *st)
+{
+    elden_wifi_station_status(st);
+}
+
+int nw_wifi_tx(const uint8_t *eth, size_t len)
+{
+    return elden_wifi_station_tx(eth, len);
+}
+
+int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *))
+{
+    return elden_wifi_station_tx_packet(context, length, reader, release);
+}
+
+/* Unused legacy Linux control-socket stubs (Station uses elden_wifi_station_port_* instead). */
+int nw_wifi_control_attach(uint64_t *session) { if (session) *session = 0; return -19; }
+void nw_wifi_control_detach(uint64_t) {}
+int nw_wifi_control_receive(uint64_t, size_t, int (*)(void *, void *, size_t), void *) { return -19; }
+void nw_wifi_control_stats_get(void *out) { if (out) memset(out, 0, 64); }
+void nw_wifi_control_transport_set(const void *) {}
+void nw_wifi_control_writable(uint64_t) {}
 
 void nw_wifi_stop(void)
 {
@@ -688,6 +745,7 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     rc = elden_wifi_station_native_start();
     l45_log(4, "ELDEN_PIANO_L45 station_native_start rc=%d (pure PianoWifi L4-L8)", rc);
     g_station_native_started = (rc == 0);
+    if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     nw_wifi_stats.stage = 3;
     g_started = true;
     return 0;
@@ -696,6 +754,7 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
 int nw_wifi_step(void)
 {
     if (!g_started || !g_portable_ready) return 0;
+    if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     bool stop = false;
     const unsigned mhi_ev = pump_mhi(stop);
     const uint64_t t = now_ms();
