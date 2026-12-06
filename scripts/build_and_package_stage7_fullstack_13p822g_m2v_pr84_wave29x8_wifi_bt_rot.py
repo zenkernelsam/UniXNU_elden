@@ -236,6 +236,110 @@ W29X7_BT_PREF_CLEAN_BLOCK = r'''
 
 W29X30_DIAG_HELPER_BLOCK = r'''
 #include <sys/dirent.h>
+#include <sys/sysctl.h>
+
+/* Wave 29x32: Apple PMU monotonic clock sysctls (aligned with ios-on-switch-lmao SwitchMonotonicClock.cpp).
+ * Fixes 21H461 locationd SIGABRT crash-loop inside CoreTime TMSetSourceUnavailable! */
+struct w29x32_latched_time {
+    uint64_t monotonic_usec;
+    uint64_t mach_time;
+};
+static uint64_t w29x32_mono_base_usec;
+static int64_t w29x32_mono_offset_usec;
+static int w29x32_mono_offset_set;
+static int w29x32_mono_registered;
+static struct sysctl_oid w29x32_mono_oids[4];
+
+static struct w29x32_latched_time w29x32_mono_latch(void) {
+    struct w29x32_latched_time t;
+    uint64_t ns = 0;
+    t.mach_time = mach_absolute_time();
+    absolutetime_to_nanoseconds(t.mach_time, &ns);
+    t.monotonic_usec = w29x32_mono_base_usec + (ns / 1000ULL);
+    return t;
+}
+
+static int w29x32_mono_sec SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    uint32_t secs = (uint32_t)(w29x32_mono_latch().monotonic_usec / 1000000ULL);
+    return SYSCTL_OUT(req, &secs, sizeof(secs));
+}
+
+static int w29x32_mono_usecs SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    struct w29x32_latched_time t = w29x32_mono_latch();
+    size_t len = sizeof(t);
+    if (req->oldptr && req->oldlen < len) len = req->oldlen;
+    return SYSCTL_OUT(req, &t, len);
+}
+
+static int w29x32_mono_rate SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    uint64_t rate = 1000ULL;
+    return SYSCTL_OUT(req, &rate, sizeof(rate));
+}
+
+static int w29x32_mono_offset SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int64_t off = 0;
+    if (__atomic_load_n(&w29x32_mono_offset_set, __ATOMIC_ACQUIRE)) {
+        off = __atomic_load_n(&w29x32_mono_offset_usec, __ATOMIC_RELAXED);
+    } else {
+        clock_sec_t cs = 0;
+        clock_usec_t cu = 0;
+        clock_get_calendar_microtime(&cs, &cu);
+        struct w29x32_latched_time t = w29x32_mono_latch();
+        uint64_t utc_usec = (uint64_t)cs * 1000000ULL + (uint64_t)cu;
+        off = (int64_t)(utc_usec - t.monotonic_usec);
+    }
+    int err = SYSCTL_OUT(req, &off, sizeof(off));
+    if (err || !req->newptr) return err;
+    int64_t next = 0;
+    err = SYSCTL_IN(req, &next, sizeof(next));
+    if (err) return err;
+    __atomic_store_n(&w29x32_mono_offset_usec, next, __ATOMIC_RELAXED);
+    __atomic_store_n(&w29x32_mono_offset_set, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void w29x32_init_oid(struct sysctl_oid *oid, const char *name, int kind,
+    int (*handler) SYSCTL_HANDLER_ARGS, const char *fmt, const char *descr) {
+    memset(oid, 0, sizeof(*oid));
+    oid->oid_parent = &sysctl__kern_children;
+    oid->oid_number = OID_AUTO;
+    oid->oid_kind = kind | CTLFLAG_OID2;
+    oid->oid_name = name;
+    oid->oid_handler = handler;
+    oid->oid_fmt = fmt;
+    oid->oid_descr = descr;
+    oid->oid_version = SYSCTL_OID_VERSION;
+}
+
+static void w29x32_register_monotonic_clock(void) {
+    if (__atomic_exchange_n(&w29x32_mono_registered, 1, __ATOMIC_ACQ_REL)) return;
+    clock_sec_t cs = 0;
+    clock_usec_t cu = 0;
+    clock_get_calendar_microtime(&cs, &cu);
+    if ((int64_t)cs > 946684800LL) {
+        w29x32_mono_base_usec = (uint64_t)((int64_t)cs - 946684800LL) * 1000000ULL;
+    } else {
+        w29x32_mono_base_usec = 1000000ULL;
+    }
+    const int kRead = CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED;
+    const int kRW = CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED;
+    w29x32_init_oid(&w29x32_mono_oids[0], "monotonicclock", CTLTYPE_INT | kRead,
+        w29x32_mono_sec, "IU", "elapsed time");
+    w29x32_init_oid(&w29x32_mono_oids[1], "monotonicclock_usecs", CTLTYPE_QUAD | kRead,
+        w29x32_mono_usecs, "Q", "elapsed time");
+    w29x32_init_oid(&w29x32_mono_oids[2], "monotonicclock_rate_usecs", CTLTYPE_QUAD | kRead,
+        w29x32_mono_rate, "Q", "elapsed time rate");
+    w29x32_init_oid(&w29x32_mono_oids[3], "monotoniclock_offset_usecs", CTLTYPE_QUAD | kRW,
+        w29x32_mono_offset, "Q", "calendar time offset");
+    for (unsigned i = 0; i < 4u; ++i) sysctl_register_oid(&w29x32_mono_oids[i]);
+    printf("ELDEN_MONOTONIC_CLOCK registered=4 base_sec=%llu\n",
+        (unsigned long long)(w29x32_mono_base_usec / 1000000ULL));
+}
+
 static char w29x30_dir_buf[4096];
 static char w29x30_file_buf[4096];
 static char w29x30_pick[4][256];
@@ -527,6 +631,7 @@ def main() -> None:
     i0 = wd_text.index(start_anchor) + len(start_anchor)
     i1 = wd_text.index(end_anchor, i0)
     diag_spawn = (
+        "    w29x32_register_monotonic_clock();\n"
         "    {\n"
         "        thread_t dth = THREAD_NULL;\n"
         "        kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);\n"

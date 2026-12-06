@@ -930,6 +930,10 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             f'      if (address == kCeShadow[i]) {{ address = 0x{shadow_base:04x}u + 4u * i; break; }}\n'
             '    }\n'
             '  }\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '    io.write(io.ctx, 0x3004u, 1u);\n'
+            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
             'wave30: CE0..CE4 shadow_reg_v3 BAR0 doorbell redirect',
