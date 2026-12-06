@@ -561,22 +561,9 @@ public:
                              gOrientState.state, elden_orient_name(gOrientState.state));
                     }
                 }
-            } else {
-                static const uint64_t kPostSpuDelaysMs[6] = { 3000ULL, 6000ULL, 10000ULL, 15000ULL, 22000ULL, 30000ULL };
-                uint64_t spuMs = __atomic_load_n(&gSpuFirstActiveMs, __ATOMIC_ACQUIRE);
-                uint32_t idx = __atomic_load_n(&gPostSpuReplayIdx, __ATOMIC_ACQUIRE);
-                if (spuMs != 0 && idx < 6u) {
-                    uint64_t nowMs = now_ms_monotonic();
-                    if (nowMs >= spuMs && (nowMs - spuMs) >= kPostSpuDelaysMs[idx]) {
-                        __atomic_store_n(&gPostSpuReplayIdx, idx + 1u, __ATOMIC_RELEASE);
-                        requestOrientReplay();
-                    }
-                } else if (gOrientLastKeepaliveMs != 0 && tickNowMs >= gOrientLastKeepaliveMs + 12000ULL) {
-                    /* Wave 29x16: Periodic 12s orient replay so unlocked Home/Settings receives fresh 0->1 transition */
-                    gOrientLastKeepaliveMs = tickNowMs;
-                    requestOrientReplay();
-                }
             }
+            /* Wave 29x22: Removed kPostSpuDelaysMs + 12s orient-replay clr(flags=0) spam
+             * that interrupted iPadOS rotation animations mid-flight. */
         }
         src->setTimeoutMS(1000);
     }
@@ -800,7 +787,7 @@ IOReturn EldenSensorPageHid::demandAction(OSObject *owner, void *drvObj, void *p
         dev->last_hz = hz;
     } else if (val) {
         uint32_t prev_eff = dev->last_hz;
-        if (dev->kind == ELDEN_SENSOR_HID_ACCEL && prev_eff == 0u &&
+        if ((dev->kind == ELDEN_SENSOR_HID_ACCEL || dev->kind == ELDEN_SENSOR_HID_GYRO) && prev_eff == 0u &&
             __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE) != nullptr) {
             prev_eff = 25u;
         }

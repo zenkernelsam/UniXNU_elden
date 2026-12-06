@@ -42,7 +42,7 @@ enum {
     ELDEN_ORIENT_STATES = 7
 };
 
-#define ELDEN_ORIENT_HOLD_MS 250u
+#define ELDEN_ORIENT_HOLD_MS 400u
 
 typedef struct {
     int state;         /* last emitted state (ELDEN_ORIENT_UNKNOWN initially) */
