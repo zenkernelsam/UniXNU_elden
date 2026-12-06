@@ -351,8 +351,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
-            const uint64_t m1_guard=(dp.st.txCompletions==0u)?2500ull:4000ull;
-            const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<2500ull);
+            const uint64_t m1_guard=4000ull;
+            const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const bool skip=!session||!dp.txReady||!sta.vdevUp||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)(session!=0),(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:0)};diag_line("EAPOL_M1_SKIP sess/ready/up/dt",sv,4);return;}
         }
@@ -439,6 +439,18 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         '    if(staFinished(sta)&&!sta.authorized&&!sta.stopAsked&&!stopping&&!disabled&&rejoin_tries<3u){\n'
         '        if(!rejoin_at){rejoin_at=now+1500ull;}\n'
         '        else if(now>=rejoin_at){\n'
+        '            const int32_t cur_cr=(link.endpoint>0&&link.endpoint<int(kHtcEndpoints))?link.htc.ep[link.endpoint].credits:0;\n'
+        '            if(cur_cr<2){\n'
+        '                if(link.endpoint>0&&link.endpoint<int(kHtcEndpoints)){\n'
+        '                    const int wp=ceIndexOf(link.htc.ep[link.endpoint].ulPipe);\n'
+        '                    if(wp>=0&&ce.pipes[wp].hasSrc){\n'
+        '                        const CeRing &wsrc=ce.pipes[wp].src;\n'
+        '                        if(wsrc.taken!=wsrc.ours)\n'
+        '                            cedetail::chipWrite(ce,link.io,wsrc.r2,cedetail::pointerOf(wsrc,wsrc.ours));\n'
+        '                    }\n'
+        '                }\n'
+        '                rejoin_at=now+500ull;\n'
+        '            }else{\n'
         '            uint32_t new_gen=0;bool armed=false;\n'
         '            lock();\n'
         '            if(profile_set&&control_session&&!profile_pending&&!leave_pending){\n'
@@ -456,6 +468,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         '                const uint32_t rv[]={rejoin_tries,new_gen,(uint32_t)sta.disconnect,sta.disconnectReason};\n'
         '                diag_line("REJOIN_ARM tries/gen/disc/reason",rv,4);\n'
         '            }else{rejoin_at=now+500ull;}\n'
+        '            }\n'
         '        }\n'
         '    }else{rejoin_at=0;}\n'
         '    if(staFinished(sta)&&sta.error&&!network_notified){\n'

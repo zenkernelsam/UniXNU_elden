@@ -438,7 +438,7 @@ public:
         if (arguments) arguments->structureOutputSize = outSz;
 
         uint32_t n = __atomic_fetch_add(&gSpuClientLogs, 1u, __ATOMIC_RELAXED);
-        if (n < 16u) {
+        if (n < 64u) {
             char hex[24] = "none";
             if (inb && inSz > 0u) {
                 static const char kHex[] = "0123456789abcdef";
@@ -449,8 +449,9 @@ public:
                 }
                 hex[cnt * 2u] = '\0';
             }
-            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u in=[%s] out_bytes=%u\n",
-                 selector, (unsigned long long)cmd, inSz, hex, outSz);
+            unsigned outOrient = (outb && outSz >= 2u) ? (unsigned)outb[1] : 0xffu;
+            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u in=[%s] out_bytes=%u out1=%u\n",
+                 selector, (unsigned long long)cmd, inSz, hex, outSz, outOrient);
         }
         return kIOReturnSuccess;
     }
