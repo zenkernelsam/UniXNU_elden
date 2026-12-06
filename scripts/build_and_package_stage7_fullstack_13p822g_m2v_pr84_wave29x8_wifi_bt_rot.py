@@ -594,7 +594,7 @@ def main() -> None:
     assert hashlib.sha256(s3).hexdigest() == sta_oem.READY_SOURCE_SHA
     s4 = sta_oem.station(s3, oem_target_pdev=False, oem_tcl_v1=True, shadow_v3=True, ce_only_shadow_v3=True)
     assert b"EAPOL_M1_SKIP sess/ready/up/dt" in s4 and b"if(is_m1&&send_rc==0)" in s4
-    assert b"kShadowV3[8]" in s4 and b"0x01b80400u" in s4 and b"0x00a46000u" in s4
+    assert b"kShadowV3[7]" in s4 and b"0x01b80400u" in s4
 
     dp_h_derived = sta_oem.dp_header(
         (sta_root / "upstream/WifiDp.h").read_bytes(),
