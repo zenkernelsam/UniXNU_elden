@@ -728,8 +728,15 @@ def main() -> None:
     # ------------------------------------------------------------------
     w28r_gpu_src = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28r-grand-merge/kernel/gpu_src")
     research_dir = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/research")
+    pub_text = (w28r_gpu_src / "NativeAdrenoPublish.cpp").read_text(encoding="utf-8")
+    rot_inc_text = (WORKTREE / "drivers/EldenGpu/NativeAdrenoRotatePresent.inc").read_text(encoding="utf-8")
+    p01_marker = "/* Wave 29x54 (P0-1):"
+    assert p01_marker in rot_inc_text
+    p01_block = "\n" + rot_inc_text[rot_inc_text.index(p01_marker):] + "\n"
+    pub_anchor = '            dstWidth, dstHeight, (unsigned long long)dstStride, (unsigned long long)dstPhysical, fence);\n    }\n    return kIOReturnSuccess;\n}'
+    assert pub_text.count(pub_anchor) == 1
     pub_cpp_local = OUT / "NativeAdrenoPublish.cpp"
-    shutil.copy2(w28r_gpu_src / "NativeAdrenoPublish.cpp", pub_cpp_local)
+    pub_cpp_local.write_text(pub_text.replace(pub_anchor, pub_anchor + p01_block, 1), encoding="utf-8")
     gpu_inc = [
         WORKTREE / "drivers/EldenGpu",
         w28r_gpu_src,
