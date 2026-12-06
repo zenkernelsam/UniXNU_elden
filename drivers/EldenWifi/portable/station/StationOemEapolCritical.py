@@ -211,7 +211,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     edits.append((
         'prepared=1;owner_io=*io;arenaInit(arena,(uint8_t *)cpu,bus,bytes);',
         'prepared=1;owner_io=*io;raw_io_write=owner_io.write;owner_io.write=barrier_io_write;'
-        'elden_mhi_dev_wake(true);owner_io.write(owner_io.owner,0x3004u,1u);'
         'arenaInit(arena,(uint8_t *)cpu,bus,bytes);'
     ))
     edits.append((
@@ -220,7 +219,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    {const uint32_t ms=owner_io.read(owner_io.owner,0x48u),mst=(ms>>8)&0xffu;\n'
+        '    if(dp.txReady){const uint32_t ms=owner_io.read(owner_io.owner,0x48u),mst=(ms>>8)&0xffu;\n'
         '     if(mst==3u||mst==4u){\n'
         '         if(mst==3u){const uint32_t mc=owner_io.read(owner_io.owner,0x38u);owner_io.write(owner_io.owner,0x38u,(mc&~0xff02u)|(4u<<8));}\n'
         '         elden_mhi_dev_wake(false);elden_mhi_dev_wake(true);owner_io.write(owner_io.owner,0x3004u,1u);\n'
