@@ -54,11 +54,12 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
-    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else '0x3004u'
+    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else 'kDpWbm2Sw0R2'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
+        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
@@ -167,9 +168,9 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x30u):0xffffffffu,
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x34u):0xffffffffu,
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x38u):0xffffffffu,
-            owner_io.read(owner_io.owner,0x48u),link.events
+            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x3cu):0xffffffffu,link.events
         };
-        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/mhist/ev",cepwr_tx,9);
+        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cepwr_tx,9);
         const uint32_t dp_ring_ro[]={
             owner_io.read(owner_io.owner,kDpIdleLinkR2),
             owner_io.read(owner_io.owner,kDpIdleLinkR2+4u),
@@ -211,6 +212,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
+        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
         '         const auto &hep=link.htc.ep[link.httEndpoint];\n'
@@ -510,14 +512,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         edits.append((
             'extern "C" void elden_wifi_station_disconnect(void){',
             'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
-            '    static const uint32_t kShadowV3[7]={\n'
-            '        0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
-            '        0x01b86400u, 0x01b88400u,\n'
-            '    };\n'
             '    if(ab){\n'
             '        auto *base=static_cast<uint8_t *>(ab);\n'
-            '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
-            '        *reinterpret_cast<uint32_t *>(base+0x198)=7u;\n'
+            '        *reinterpret_cast<const uint32_t **>(base+0x190)=nullptr;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=0u;\n'
             '    }\n'
             '    return elden_wifi_station_native_start();\n'
             '}\n'
@@ -584,18 +582,15 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++dp.writes;\n'
-            '  if (address >= 0xfe0u && ((io.read(io.ctx, 0x3004u) & 1u) == 0u || io.read(io.ctx, 0x01e04040u) != 2u)) {\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
-            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
-            '      if (wt1 - wt0 >= 960000ULL) break;\n'
-            '    }\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
-            'wave29x45: DP >=0xfe0 UMAC scratch==2 wake guard (keep awake)',
+            'wave29x24: DP per-access PCIE_SOC_WAKE guard >= 0xFE0',
         )
     if oem_index_bank and not single_pdev_bank:
         raise ValueError('OEM index bank requires the single-PDEV station')
@@ -635,6 +630,12 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     )
     text = replace_once(
         text,
+        '  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);',
+        '  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + 1u) & 0xfffffu) << 12);',
+        'r89: nonzero 1-based sw_buffer_cookie',
+    )
+    text = replace_once(
+        text,
         '  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);',
         '  put32(e + 20, kDpTclTidOverwrite |\n'
         '                    (dp.tid & 0xfu) << kDpTclTidShift |\n'
@@ -651,16 +652,201 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     text = replace_once(
         text,
         '  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware',
-        '  put32(e + 16, length & 0xffffu); // wave29x45: pure PianoWifi ETH BUFFER (W2=0 W3=00010000 W4=len)',
+        '  put32(e + 16, length & 0xffffu); // wave29r/29s proven ETH BUFFER (W2=0 W3=08010000 W4=len)',
         'wave29r: pktOff=0 pure ETH BUFFER in w4',
     )
-    # Keep kDpSw2WbmR2 constant for diagnostic readback, but use pure PianoWifi 64/64 single TCL+WBM ring layout.
+    text = replace_once(
+        text,
+        'constexpr uint32_t kDpTclEntries = 64, kDpTxCompEntries = 64',
+        'constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = 1024',
+        'Peach upstream TX ring sizes',
+    )
+    text = replace_once(
+        text,
+        '  CeRing tcl, txComp, reo, reoExc, rel3, idle;',
+        '  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle;',
+        'Peach three TX ring pairs',
+    )
+    text = replace_once(
+        text,
+        '  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);',
+        '  uint8_t *pointers = arenaAlloc(arena, 4 * 24, &pointersBus);',
+        'Peach TX shadow pointers',
+    )
+    text = replace_once(
+        text,
+        '''  uint32_t index = 0;
+  if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+      !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+            index) ||
+      !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index))
+    return false;
+''',
+        '''  uint32_t index = 0;
+  if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+      !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.tcl1, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 0x78, kDpTcl1R2 + 8, 0, pointers, pointersBus, index) ||
+      !plan(dp.txComp1, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index) ||
+      !plan(dp.tcl2, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + 2 * 0x78, kDpTcl1R2 + 2 * 8, 0, pointers, pointersBus,
+            index) ||
+      !plan(dp.txComp2, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
+      !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+            index) ||
+      !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index))
+    return false;
+''',
+        'Peach three TCL completion pair layout',
+    )
+    text = replace_once(
+        text,
+        '    case kDpBlockTcl: program(dp, io, dp.tcl, true); break;',
+        '''    case kDpBlockTcl:
+      program(dp, io, dp.tcl, true);
+      program(dp, io, dp.tcl1, true);
+      program(dp, io, dp.tcl2, true);
+      {
+        // wave29r: initialize 32x24B DSCP_TID_MAP tables (linux-ath12k-7.0.14 wifi7/hal_tx.c:69-138)
+        const uint32_t cmn = io.read(io.ctx, kUnitTcl + 0x20u);
+        write(dp, io, kUnitTcl + 0x20u, cmn | (1u << 23));
+        uint8_t tbl[24];
+        for (uint32_t i = 0, d = 0; i < 24u; i += 3u) {
+          uint32_t v = 0;
+          for (uint32_t k = 0; k < 8u; ++k, ++d) v |= ((d >> 3) & 7u) << (3u * k);
+          tbl[i] = uint8_t(v);
+          tbl[i + 1u] = uint8_t(v >> 8);
+          tbl[i + 2u] = uint8_t(v >> 16);
+        }
+        for (uint32_t id = 0; id < 32u; ++id) {
+          uint32_t a = kUnitTcl + 0x240u + id * 24u;
+          for (uint32_t i = 0; i < 24u; i += 4u, a += 4u)
+            write(dp, io, a, uint32_t(tbl[i]) | (uint32_t(tbl[i + 1u]) << 8) |
+                             (uint32_t(tbl[i + 2u]) << 16) | (uint32_t(tbl[i + 3u]) << 24));
+        }
+        write(dp, io, kUnitTcl + 0x20u, io.read(io.ctx, kUnitTcl + 0x20u) & ~(1u << 23));
+      }
+      break;''',
+        'Peach three TCL rings programmed',
+    )
+    text = replace_once(
+        text,
+        '    case kDpBlockTxComp: program(dp, io, dp.txComp, false); break;',
+        '''    case kDpBlockTxComp:
+      program(dp, io, dp.txComp, false);
+      program(dp, io, dp.txComp1, false);
+      program(dp, io, dp.txComp2, false);
+      break;''',
+        'Peach three TX completion rings programmed',
+    )
+    text = replace_once(
+        text,
+        '        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);',
+        '        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | ((((i / 32u) + 0x400u) << 9) | (i & 31u)) << 12);',
+        'Peach nonzero 16K-page idle-link cookie base',
+    )
+    # r75: the missing Peach ring fabric. hw_srng_table_peach inside the real qca_cld3_peach_v2.ko initializes
+    # SW2WBM_RELEASE (ring id 121), REO_CMD (20), REO_STATUS (21) and REO_REINJECT (16) besides what r68 already
+    # had; TCL_CMD_CREDIT/TCL_STATUS carry max_rings 0 there, so this build never sets them up either.
+    text = replace_once(
+        text,
+        '  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle;',
+        '  CeRing tcl, txComp, tcl1, txComp1, tcl2, txComp2, reo, reoExc, rel3, idle, sw2wbm, reoCmd, reoStatus, reoReinject;',
+        'r75 fabric ring objects',
+    )
+    # The ring fabric constants live here rather than in portable/upstream/WifiHw.h because the donor provenance
+    # check hashes that header. Values from the hw_srng_table_peach dump inside qca_cld3_peach_v2.ko.
     text = replace_once(
         text,
         '// Every ring, the link descriptors and the transmit buffers out of the window.',
-        'constexpr uint32_t kDpSw2WbmR2 = kUnitWbm + 0x3010;\n\n'
-        '// Every ring, the link descriptors and the transmit buffers out of the window.',
-        'r75 fabric ring constants (diag only)',
+        '''constexpr uint32_t kDpSw2WbmR0 = kUnitWbm + 0x37c, kDpSw2WbmR2 = kUnitWbm + 0x3010;
+constexpr uint32_t kDpReoCmdR0 = kUnitReo + 0x2a8, kDpReoCmdR2 = kUnitReo + 0x3020;
+constexpr uint32_t kDpReoStatusR0 = kUnitReo + 0xaa0, kDpReoStatusR2 = kUnitReo + 0x30a8;
+constexpr uint32_t kDpReoReinjectR0 = kUnitReo + 0x320, kDpReoReinjectR2 = kUnitReo + 0x3028;
+constexpr uint32_t kDpRingIdSw2Wbm = 121, kDpRingIdReoCmd = 20, kDpRingIdReoStatus = 21, kDpRingIdReoReinject = 16;
+constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
+
+// Every ring, the link descriptors and the transmit buffers out of the window.''',
+        'r75 fabric ring constants',
+    )
+    text = replace_once(
+        text,
+        '''      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index))
+    return false;
+''',
+        '''      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
+      !plan(dp.sw2wbm, arena, 128, kDpWbmEntryWords, kDpSw2WbmR0, kDpSw2WbmR2, kDpRingIdSw2Wbm, pointers, pointersBus, index) ||
+      !plan(dp.reoCmd, arena, 128, kDpReoCmdEntryWords, kDpReoCmdR0, kDpReoCmdR2, kDpRingIdReoCmd, pointers, pointersBus, index) ||
+      !plan(dp.reoStatus, arena, 128, kDpReoStatusEntryWords, kDpReoStatusR0, kDpReoStatusR2, kDpRingIdReoStatus, pointers, pointersBus, index) ||
+      !plan(dp.reoReinject, arena, 32, kDpReoEntryWords, kDpReoReinjectR0, kDpReoReinjectR2, kDpRingIdReoReinject, pointers, pointersBus, index))
+    return false;
+''',
+        'r75 fabric ring planning',
+    )
+    text = replace_once(
+        text,
+        '''      program(dp, io, dp.txComp2, false);
+      break;''',
+        '''      program(dp, io, dp.txComp2, false);
+      program(dp, io, dp.sw2wbm, true);
+      break;''',
+        'r75 fabric rings programmed',
+    )
+    text = replace_once(
+        text,
+        '    case kDpBlockReo: program(dp, io, dp.reo, false); break;',
+        '''    case kDpBlockReo:
+      program(dp, io, dp.reo, false);
+      for (uint32_t i = 0; i < dp.reoCmd.entries; ++i) {
+        uint8_t *e = dp.reoCmd.va + i * dp.reoCmd.words * 4;
+        for (uint32_t j = 0; j < dp.reoCmd.words * 4; ++j) e[j] = 0;
+        put32(e + 8, (i + 1u) & 0xffffu);
+      }
+      program(dp, io, dp.reoCmd, true);
+      program(dp, io, dp.reoStatus, false);
+      program(dp, io, dp.reoReinject, true);
+      break;''',
+        'wave29s: REO_CMD (TLV64 cmd_num) + REO_STATUS + REO_REINJECT programmed',
+    )
+    text = replace_once(
+        text,
+        '      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;',
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && (addrOf(e) == dp.tx[cookie - 1u].bus || addrOf(e) == dp.tx[cookie - 1u].bus + 1536u)) dp.tx[cookie - 1u].busy = false;',
+        'Peach +0x28 TX completion buffer address (BUFFER or EXT_DESC)',
+    )
+    text = replace_once(
+        text,
+        """  for (uint32_t block = 0; block < kDpBlocks; ++block) {
+    if (block > lastBlock) return;
+    trace(block);
+    switch (block) {
+""",
+        """  const uint32_t order[kDpBlocks] = {kDpBlockProbe, kDpBlockIdle, kDpBlockTcl, kDpBlockTxComp, kDpBlockReo,
+                                     kDpBlockReoExc, kDpBlockRel, kDpBlockReoSetup};
+  for (uint32_t position = 0; position < kDpBlocks; ++position) {
+    const uint32_t block = order[position];
+    if (position > lastBlock) return;
+    trace(block);
+    switch (block) {
+""",
+        'Peach WBM idle-link ring before data rings',
+    )
+    text = replace_once(
+        text,
+        '    dp.blocksDone = block + 1;',
+        '    dp.blocksDone = position + 1;',
+        'Peek ring programming order position',
     )
     # Wave 29e: ARM64 Normal-NC Write-Combine & Outer-Shareable DMA barrier fixes
     text = replace_once(
@@ -683,14 +869,14 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     )
     text = replace_once(
         text,
-        '      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;\n'
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && (addrOf(e) == dp.tx[cookie - 1u].bus || addrOf(e) == dp.tx[cookie - 1u].bus + 1536u)) dp.tx[cookie - 1u].busy = false;\n'
         '      else ++dp.st.txBadCookie;\n'
         '      r.ours = (r.ours + 1) % r.entries;\n'
         '      moved = true;\n'
         '      ++seen;\n'
         '    }\n'
         '    if (moved) write(dp, io, r.r2 + 4, r.ours * r.words);',
-        '      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;\n'
+        '      if (cookie >= 1u && cookie <= kDpTxBuffers && dp.tx[cookie - 1u].busy && (addrOf(e) == dp.tx[cookie - 1u].bus || addrOf(e) == dp.tx[cookie - 1u].bus + 1536u)) dp.tx[cookie - 1u].busy = false;\n'
         '      else ++dp.st.txBadCookie;\n'
         '      r.ours = (r.ours + 1) % r.entries;\n'
         '      moved = true;\n'
@@ -731,14 +917,11 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             f'      if (address == kCeShadow[i]) {{ address = 0x{shadow_base:04x}u + 4u * i; break; }}\n'
             '    }\n'
             '  }\n'
-            '  if (address >= 0xfe0u && ((io.read(io.ctx, 0x3004u) & 1u) == 0u || io.read(io.ctx, 0x01e04040u) != 2u)) {\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
-            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
-            '      if (wt1 - wt0 >= 960000ULL) break;\n'
-            '    }\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
@@ -755,14 +938,11 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++ce.writes;\n'
-            '  if (address >= 0xfe0u && ((io.read(io.ctx, 0x3004u) & 1u) == 0u || io.read(io.ctx, 0x01e04040u) != 2u)) {\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
-            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
-            '      if (wt1 - wt0 >= 960000ULL) break;\n'
-            '    }\n'
+            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
             '}',
