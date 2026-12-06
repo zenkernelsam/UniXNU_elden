@@ -124,7 +124,7 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29x6_bt_off_fix_kbd
 
 WORK = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot")
 OUT_WIN = EDL_WORK / "stage7-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot-20261206"
-IMG_NAME = "boot-signed-fullstack-13p822g-m2v-pr84-wave29x7-triple-fix.img"
+IMG_NAME = "boot-signed-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot.img"
 AUDIT_NAME = "audit-stage7-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot.json"
 TITLE = "FullStack-13.822G-M2V-PR84-Wave29x8 (DirectBAR0+RadiosReset+Rot10B)"
 
@@ -386,7 +386,7 @@ def main() -> None:
             lcmd.append(str(new_fl_path))
         elif s == mot_arg:
             lcmd.append(f"-Wl,-force_load,{new_mot_ar}")
-        elif s == pcie_arg:
+        elif "libEldenPcie.a" in s:
             lcmd.append(f"-Wl,-force_load,{new_pcie_ar}")
         else:
             lcmd.append(s)
