@@ -304,7 +304,6 @@ def main() -> None:
         '                ++self->transientErrors;\n'
         '                self->context->chip.failed=false;\n'
         '                self->context->chip.ready=true;\n'
-        '                self->context->chip.wake_grace=24u;\n'
         '                report("\\nELDEN_BACKLIGHT wake-retry n=%u rc=%d level=%u last=%u\\n",\n'
         '                    self->transientErrors,rc,level,self->context->chip.level);\n'
         '                self->arm(32);\n'

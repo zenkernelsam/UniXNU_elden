@@ -4,6 +4,7 @@
  * Byte-pair ordering follows the original driver. Other bits are retained.
  */
 #include "Aw99706.h"
+static uint8_t gAwWakeGrace;
 static int fail(EldenAw99706 *s,int error){s->ready=false;s->failed=true;s->error=error;return error;}
 static int read(EldenAw99706 *s,uint8_t reg,uint8_t *value){
     if(reg!=0&&reg!=4&&reg!=5&&reg!=7&&reg!=0x0d&&reg!=0x10&&reg!=0x11&&reg!=0x12&&reg!=0x13)return fail(s,EldenBlArgument);
@@ -33,10 +34,10 @@ int elden_aw99706_inspect(EldenAw99706 *s,const EldenBacklightIo *io){
     if((mode&3)!=1||(config&0x7f)!=0x78||(cfg7&3)!=1)return fail(s,EldenBlConfiguration);
     if(shorted)return fail(s,EldenBlFault);
     if(open||flags){
-        if(s->wake_grace){--s->wake_grace;}
+        if(gAwWakeGrace){--gAwWakeGrace;}
         else return fail(s,EldenBlFault);
-    }else if(s->wake_grace){
-        --s->wake_grace;
+    }else if(gAwWakeGrace){
+        --gAwWakeGrace;
     }
     s->cfg4_reserved=hi&0xf0;s->led_config=config&0x7f;s->enabled=(config&0x80)!=0;
     s->level=s->enabled?(uint16_t)(((hi&15)<<8)|lo):0;s->ready=true;return 0;
@@ -48,10 +49,10 @@ int elden_aw99706_check_health(EldenAw99706 *s){
     s->observed_open=open;s->observed_short=shorted;s->observed_flags=flags;
     if(shorted)return fail(s,EldenBlFault);
     if(open||flags){
-        if(s->wake_grace){--s->wake_grace;}
+        if(gAwWakeGrace){--gAwWakeGrace;}
         else return fail(s,EldenBlFault);
-    }else if(s->wake_grace){
-        --s->wake_grace;
+    }else if(gAwWakeGrace){
+        --gAwWakeGrace;
     }
     if(read(s,7,&cfg7)||read(s,4,&hi)||read(s,5,&lo)||read(s,0x0d,&config))return s->error;
     if(cfg7!=s->observed_cfg7||hi!=(s->cfg4_reserved|(s->level>>8))||lo!=(s->level&255)||
@@ -74,6 +75,6 @@ int elden_aw99706_set_level(EldenAw99706 *s,unsigned level){
     if(hi!=(uint8_t)(s->cfg4_reserved|(level>>8))||lo!=(uint8_t)level||config!=wanted)return fail(s,EldenBlVerify);
     bool was_enabled=s->enabled;
     s->level=(uint16_t)level;s->enabled=level!=0;
-    if(!was_enabled&&s->enabled)s->wake_grace=24u;
+    if(!was_enabled&&s->enabled)gAwWakeGrace=24u;
     return 0;
 }

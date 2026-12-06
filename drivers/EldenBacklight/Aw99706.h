@@ -17,7 +17,6 @@ typedef struct {
     uint8_t cfg4_reserved,led_config;
     uint8_t observed_id,observed_mode,observed_hi,observed_lo,observed_config;
     uint8_t observed_open,observed_short,observed_flags,observed_cfg7;
-    uint8_t wake_grace;
     uint32_t writes;
     int error;
 } EldenAw99706;
