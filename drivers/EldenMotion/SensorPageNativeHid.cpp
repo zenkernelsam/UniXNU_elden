@@ -440,6 +440,9 @@ public:
 
     IOReturn newUserClient(task_t owner, void *security, UInt32 type,
                            OSDictionary *properties, IOUserClient **handler) override {
+        if (kind == ELDEN_SENSOR_HID_ORIENT) {
+            hlog("\nELDEN_MOTION_UC kind=%u type=0x%08x\n", kind, (unsigned)type);
+        }
         if (kind != ELDEN_SENSOR_HID_ORIENT || type != kEldenSpuClientType) {
             return IOHIDDevice::newUserClient(owner, security, type, properties, handler);
         }

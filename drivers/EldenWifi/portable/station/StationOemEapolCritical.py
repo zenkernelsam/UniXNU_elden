@@ -194,9 +194,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     edits.append((
         'static uint64_t control_session,profile_revision,join_revision;',
         'static uint64_t control_session,profile_revision,join_revision;\n'
-        'static uint64_t rx_now,tx_ready_ms,m1_last_ms,m1_cache_ms;\n'
-        'static uint32_t m1_tx_seen,m1_cache_len;\n'
-        'static uint8_t m1_cache_src[6],m1_cache_pdu[256];\n'
+        'static uint64_t rx_now,tx_ready_ms,m1_last_ms;\n'
+        'static uint32_t m1_tx_seen;\n'
         'static bool m3_seen_flag;'
     ))
     edits.append((
@@ -318,17 +317,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         '    dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);',
-        '    rx_now=now;static bool aged_snap_logged;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;'
-        'if(m1_cache_len>0&&!m1_last_ms&&!m3_seen_flag){'
-        'lock();const uint64_t rsess=control_session;const uint32_t rgen=generation;unlock();'
-        'if(rx_now-m1_cache_ms<2000ull&&rsess){'
-        'uint8_t rmsg[PIANO_WIFI_8021X_MSG_MAX];'
-        'const uint32_t rn=netBuildEapolRx(rmsg,sizeof(rmsg),++message_sequence,rgen,m1_cache_src,m1_cache_pdu,m1_cache_len);'
-        'const uint32_t rv[]={m1_cache_len,(uint32_t)(rx_now-m1_cache_ms),rn,rgen};diag_line("EAPOL_M1_REPLAY len/dt/msgN/gen",rv,4);'
-        'm1_last_ms=rx_now;m1_tx_seen=dp.st.txEapol;'
-        'if(rn)(void)send_message(rsess,rmsg,rn);'
-        '}m1_cache_len=0;}'
-        '}else{tx_ready_ms=0;aged_snap_logged=false;}'
+        '    rx_now=now;static bool aged_snap_logged;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else{tx_ready_ms=0;aged_snap_logged=false;}'
         '{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){'
         'const uint32_t av[]={bi,txAge[bi],dp.st.txFrames,dp.st.txCompletions};diag_line("TX_SLOT_AGED bi/age/txF/txC",av,4);'
         'if(bi==0u&&!aged_snap_logged){aged_snap_logged=true;'
@@ -364,22 +353,12 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
             const bool waiting_m2=m1_last_ms&&dp.st.txEapol==m1_tx_seen&&(rx_now-m1_last_ms<4000ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
             const uint64_t m1_guard=4000ull;
-            if(!dp.txReady||!sta.vdevUp){
-                if(!m3_seen_flag&&eapol_bytes<=sizeof(m1_cache_pdu)){
-                    for(unsigned ci=0;ci<6u;++ci)m1_cache_src[ci]=frame[6u+ci];
-                    for(uint32_t ci=0;ci<eapol_bytes;++ci)m1_cache_pdu[ci]=frame[14u+ci];
-                    m1_cache_len=eapol_bytes;m1_cache_ms=rx_now;
-                    const uint32_t cv[]={eapol_bytes,(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,generation};diag_line("EAPOL_M1_CACHE len/ready/up/gen",cv,4);
-                }
-                return;
-            }
-            const bool skip=m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            const bool skip=!dp.txReady||!sta.vdevUp||m3_seen_flag||waiting_m2||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)m3_seen_flag,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:(tx_ready_ms?rx_now-tx_ready_ms:0))};diag_line("EAPOL_M1_SKIP ready/up/m3/dt",sv,4);return;}
-            m1_cache_len=0;
             m1_last_ms=rx_now;
             m1_tx_seen=dp.st.txEapol;
         }
-        if(is_m3){m3_seen_flag=true;m1_cache_len=0;}
+        if(is_m3)m3_seen_flag=true;
         uint8_t message[PIANO_WIFI_8021X_MSG_MAX];
         const uint32_t n=netBuildEapolRx(message,sizeof(message),++message_sequence,generation,frame+6,frame+14,eapol_bytes);
         const auto kind=netEapolKind(frame+14,eapol_bytes);
@@ -463,7 +442,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '                profile_pending=true;profile_sent=false;profile_offered=false;profile_ready=false;\n'
         '                link_sent=false;authorize_pending=false;netKeysReset(keys);group_completed=false;\n'
         '                dpTxStop(dp);for(uint32_t ti=0;ti<kDpTxBuffers;++ti)dp.tx[ti].busy=false;\n'
-        '                tx_target_pdev=0;tx_ready_ms=0;m1_last_ms=0;m1_tx_seen=0;m1_cache_len=0;m1_cache_ms=0;m3_seen_flag=false;\n'
+        '                tx_target_pdev=0;tx_ready_ms=0;m1_last_ms=0;m1_tx_seen=0;m3_seen_flag=false;\n'
         '                armed=true;\n'
         '            }\n'
         '            unlock();\n'
