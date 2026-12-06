@@ -324,6 +324,9 @@ static uint32_t gGyroSamples = 0;
 static uint32_t gOrientDelivered = 0;
 static uint64_t gOrientLastKeepaliveMs = 0;
 static uint32_t gSpuClientLogs = 0;
+static uint32_t gOrientReplayLogs = 0;
+static uint64_t gSpuFirstActiveMs = 0;
+static uint32_t gPostSpuReplayIdx = 0;
 static void requestOrientReplay(void);
 static constexpr uint32_t kEldenSpuClientType = 0x61736864u; /* 'ashd' */
 static constexpr uint32_t kEldenSpuSelOpen = 4u;
@@ -414,11 +417,27 @@ public:
         }
         uint32_t n = __atomic_fetch_add(&gSpuClientLogs, 1u, __ATOMIC_RELAXED);
         if (n < 12u) {
-            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u\n",
+            char hex[24] = "none";
+            if (arguments && arguments->structureInput && arguments->structureInputSize > 0u) {
+                static const char kHex[] = "0123456789abcdef";
+                const uint8_t *inb = static_cast<const uint8_t *>(arguments->structureInput);
+                uint32_t cnt = arguments->structureInputSize;
+                if (cnt > 8u) cnt = 8u;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    hex[i * 2u] = kHex[inb[i] >> 4];
+                    hex[i * 2u + 1u] = kHex[inb[i] & 0xfu];
+                }
+                hex[cnt * 2u] = '\0';
+            }
+            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u in=[%s]\n",
                  selector, (unsigned long long)cmd,
-                 arguments ? (unsigned)arguments->structureInputSize : 0u);
+                 arguments ? (unsigned)arguments->structureInputSize : 0u, hex);
         }
         if (selector != kEldenSpuSelClose) {
+            uint64_t expected = 0;
+            uint64_t nowMs = now_ms_monotonic();
+            if (nowMs == 0) nowMs = 1;
+            __atomic_compare_exchange_n(&gSpuFirstActiveMs, &expected, nowMs, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             requestOrientReplay();
         }
         return kIOReturnSuccess;
@@ -544,16 +563,28 @@ public:
             return;
         }
         if (self->kind == ELDEN_SENSOR_HID_ORIENT &&
-            gOrientState.state > ELDEN_ORIENT_UNKNOWN &&
-            !__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
-            uint8_t report[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
-            if (elden_sensor_hid_encode_orient(gOrientState.state, mach_absolute_time(), report)) {
-                IOReturn rc = self->sendLocked(report, sizeof(report));
-                if (rc == kIOReturnSuccess) {
-                    __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
-                    gOrientLastKeepaliveMs = now_ms_monotonic();
-                    hlog("\nELDEN_MOTION_HID orient-initial state=%d(%s)\n",
-                         gOrientState.state, elden_orient_name(gOrientState.state));
+            gOrientState.state > ELDEN_ORIENT_UNKNOWN) {
+            if (!__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
+                uint8_t report[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
+                if (elden_sensor_hid_encode_orient(gOrientState.state, mach_absolute_time(), report)) {
+                    IOReturn rc = self->sendLocked(report, sizeof(report));
+                    if (rc == kIOReturnSuccess) {
+                        __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
+                        gOrientLastKeepaliveMs = now_ms_monotonic();
+                        hlog("\nELDEN_MOTION_HID orient-initial state=%d(%s)\n",
+                             gOrientState.state, elden_orient_name(gOrientState.state));
+                    }
+                }
+            } else {
+                static const uint64_t kPostSpuDelaysMs[6] = { 3000ULL, 6000ULL, 10000ULL, 15000ULL, 22000ULL, 30000ULL };
+                uint64_t spuMs = __atomic_load_n(&gSpuFirstActiveMs, __ATOMIC_ACQUIRE);
+                uint32_t idx = __atomic_load_n(&gPostSpuReplayIdx, __ATOMIC_ACQUIRE);
+                if (spuMs != 0 && idx < 6u) {
+                    uint64_t nowMs = now_ms_monotonic();
+                    if (nowMs >= spuMs && (nowMs - spuMs) >= kPostSpuDelaysMs[idx]) {
+                        __atomic_store_n(&gPostSpuReplayIdx, idx + 1u, __ATOMIC_RELEASE);
+                        requestOrientReplay();
+                    }
                 }
             }
         }
@@ -780,6 +811,9 @@ IOReturn EldenSensorPageHid::demandAction(OSObject *owner, void *drvObj, void *p
     }
     IOReturn rc = ((MotionSetPropertiesFn)ELDEN_MOTION_DRIVER_SET_PROPERTIES)(drv, obj);
     if (rc == kIOReturnSuccess) {
+        if (val && dev->last_hz == 0u && hz > 0u) {
+            requestOrientReplay();
+        }
         dev->last_hz = hz;
     } else if (val) {
         uint32_t prev_eff = dev->last_hz;
@@ -909,6 +943,13 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
                         if (changed > 0) {
                             hlog("\nELDEN_MOTION_HID orient-change state=%d(%s) ts=%llu\n",
                                  changed, elden_orient_name(changed), (unsigned long long)mach_absolute_time());
+                        } else if (replayReq) {
+                            uint32_t rn = __atomic_fetch_add(&gOrientReplayLogs, 1u, __ATOMIC_RELAXED);
+                            if (rn < 16u) {
+                                hlog("\nELDEN_MOTION_HID orient-replay state=%d(%s) sent=%u rc=%x\n",
+                                     gOrientState.state, elden_orient_name(gOrientState.state),
+                                     gStats[ELDEN_SENSOR_HID_ORIENT].sent, (unsigned)orc);
+                            }
                         }
                     }
                 }
