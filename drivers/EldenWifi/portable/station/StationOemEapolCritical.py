@@ -506,14 +506,16 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         edits.append((
             'extern "C" void elden_wifi_station_disconnect(void){',
             'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
-            '    static const uint32_t kShadowV3[9]={\n'
+            '    static const uint32_t kShadowV3[16]={\n'
             '        0x00a46000u, 0x00a370ccu, 0x00a3b04cu, 0x00a3b08cu, 0x00a370e4u,\n'
             '        0x00a370b8u, 0x00a37010u, 0x00a3b020u, 0x00a3b0acu,\n'
+            '        0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
+            '        0x01b86400u, 0x01b88400u,\n'
             '    };\n'
             '    if(ab){\n'
             '        auto *base=static_cast<uint8_t *>(ab);\n'
             '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
-            '        *reinterpret_cast<uint32_t *>(base+0x198)=9u;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=16u;\n'
             '    }\n'
             '    return elden_wifi_station_native_start();\n'
             '}\n'
@@ -853,10 +855,34 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
     return text.encode()
 
 
-def ce_header(data):
+def ce_header(data, *, shadow_v3=False):
     if sha(data) != CE_SOURCE_SHA:
         raise ValueError('Wave 29e CE barrier patch requires the fixed donor Ce header')
     text = data.decode()
+    if shadow_v3:
+        text = replace_once(
+            text,
+            'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++ce.writes;\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++ce.writes;\n'
+            '  if (value != 0u || ce.posted > 0u || ce.sent > 0u) {\n'
+            '    static const uint32_t kCeShadow[7] = {\n'
+            '      0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
+            '      0x01b86400u, 0x01b88400u,\n'
+            '    };\n'
+            '    for (unsigned i = 0; i < 7u; ++i) {\n'
+            '      if (address == kCeShadow[i]) { address = 0x0920u + 4u * i; break; }\n'
+            '    }\n'
+            '  }\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'wave30: CE0..CE4 shadow_reg_v3 BAR0 doorbell redirect',
+        )
     text = replace_once(
         text,
         'inline uint32_t load(const volatile uint32_t *at)\n{\n  if (!at) return 0;\n  const uint32_t value = *at;\n  __atomic_thread_fence(__ATOMIC_ACQUIRE);\n  return value;\n}',

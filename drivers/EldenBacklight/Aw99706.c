@@ -4,7 +4,6 @@
  * Byte-pair ordering follows the original driver. Other bits are retained.
  */
 #include "Aw99706.h"
-#include <string.h>
 static int fail(EldenAw99706 *s,int error){s->ready=false;s->failed=true;s->error=error;return error;}
 static int read(EldenAw99706 *s,uint8_t reg,uint8_t *value){
     if(reg!=0&&reg!=4&&reg!=5&&reg!=7&&reg!=0x0d&&reg!=0x10&&reg!=0x11&&reg!=0x12&&reg!=0x13)return fail(s,EldenBlArgument);
@@ -17,7 +16,8 @@ static int write(EldenAw99706 *s,uint8_t reg,uint8_t value){
 }
 int elden_aw99706_inspect(EldenAw99706 *s,const EldenBacklightIo *io){
     if(!s||!io||!io->read||!io->write)return EldenBlArgument;
-    memset(s,0,sizeof(*s));s->io=*io;
+    for(unsigned i=0;i<sizeof(*s);++i)((uint8_t *)s)[i]=0;
+    s->io=*io;
     uint8_t id,mode,hi,lo,config,open,shorted,flags,cfg7;
     if(read(s,0x11,&id))return s->error;
     s->observed_id=id;
@@ -31,7 +31,13 @@ int elden_aw99706_inspect(EldenAw99706 *s,const EldenBacklightIo *io){
     /* This SKU enables LED1..4 (AW99706 V1.2 p34); preserve that exact setup.
      * A reset/off chip with zero configuration requires the board init path. */
     if((mode&3)!=1||(config&0x7f)!=0x78||(cfg7&3)!=1)return fail(s,EldenBlConfiguration);
-    if(open||shorted||flags)return fail(s,EldenBlFault);
+    if(shorted)return fail(s,EldenBlFault);
+    if(open||flags){
+        if(s->wake_grace){--s->wake_grace;}
+        else return fail(s,EldenBlFault);
+    }else if(s->wake_grace){
+        --s->wake_grace;
+    }
     s->cfg4_reserved=hi&0xf0;s->led_config=config&0x7f;s->enabled=(config&0x80)!=0;
     s->level=s->enabled?(uint16_t)(((hi&15)<<8)|lo):0;s->ready=true;return 0;
 }
@@ -40,7 +46,13 @@ int elden_aw99706_check_health(EldenAw99706 *s){
     uint8_t open,shorted,flags,cfg7,hi,lo,config;
     if(read(s,0x12,&open)||read(s,0x13,&shorted)||read(s,0x10,&flags))return s->error;
     s->observed_open=open;s->observed_short=shorted;s->observed_flags=flags;
-    if(open||shorted||flags)return fail(s,EldenBlFault);
+    if(shorted)return fail(s,EldenBlFault);
+    if(open||flags){
+        if(s->wake_grace){--s->wake_grace;}
+        else return fail(s,EldenBlFault);
+    }else if(s->wake_grace){
+        --s->wake_grace;
+    }
     if(read(s,7,&cfg7)||read(s,4,&hi)||read(s,5,&lo)||read(s,0x0d,&config))return s->error;
     if(cfg7!=s->observed_cfg7||hi!=(s->cfg4_reserved|(s->level>>8))||lo!=(s->level&255)||
        config!=(s->led_config|(s->enabled?0x80:0)))return fail(s,EldenBlVerify);
@@ -60,5 +72,8 @@ int elden_aw99706_set_level(EldenAw99706 *s,unsigned level){
     uint8_t hi,lo,config;
     if(read(s,4,&hi)||read(s,5,&lo)||read(s,0x0d,&config))return s->error;
     if(hi!=(uint8_t)(s->cfg4_reserved|(level>>8))||lo!=(uint8_t)level||config!=wanted)return fail(s,EldenBlVerify);
-    s->level=(uint16_t)level;s->enabled=level!=0;return 0;
+    bool was_enabled=s->enabled;
+    s->level=(uint16_t)level;s->enabled=level!=0;
+    if(!was_enabled&&s->enabled)s->wake_grace=24u;
+    return 0;
 }

@@ -840,8 +840,8 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
     hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ashd+2b)\n",
          pubCount);
     if (pubCount == ELDEN_SENSOR_HID_COUNT) {
-        int aNode = publishProductDtNode("accelerometer");
-        int gNode = publishProductDtNode("gyroscope");
+        int aNode = publishProductDtNode("accel");
+        int gNode = publishProductDtNode("gyro");
         hlog("\nELDEN_MOTION_HID dt-nodes accel=%d gyro=%d\n", aNode, gNode);
     }
     return pubCount == ELDEN_SENSOR_HID_COUNT ? 0 : -19;
