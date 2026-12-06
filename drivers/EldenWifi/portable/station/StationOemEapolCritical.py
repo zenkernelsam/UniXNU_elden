@@ -59,6 +59,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
+        elden_mhi_keep_m0();
         if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
@@ -210,6 +211,38 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    __atomic_thread_fence(__ATOMIC_RELEASE);\n'
         '#endif\n'
         '    raw_io_write(ctx,address,value);\n'
+        '}\n'
+        'static bool mhi_wake_init;\n'
+        'static void elden_mhi_keep_m0(void){\n'
+        '    const uint32_t reglen=owner_io.read(owner_io.owner,0x00u);\n'
+        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
+        '    if(chdb<0x100u||(chdb&3u)||uint64_t(chdb)+8u*127u+8u>reglen)return;\n'
+        '    const uint32_t db=chdb+8u*127u;\n'
+        '    const uint32_t st_before=(owner_io.read(owner_io.owner,0x48u)>>8)&0xffu;\n'
+        '    if(!mhi_wake_init||st_before==1u||st_before==2u){\n'
+        '        if(st_before==1u){\n'
+        '            const uint32_t ctrl=owner_io.read(owner_io.owner,0x38u);\n'
+        '            owner_io.write(owner_io.owner,0x38u,(ctrl&~(0xffu<<8)&~(1u<<1))|(2u<<8));\n'
+        '        }\n'
+        '        if(st_before==1u||st_before==2u){\n'
+        '            owner_io.write(owner_io.owner,db+4u,0u);\n'
+        '            owner_io.write(owner_io.owner,db,0u);\n'
+        '        }\n'
+        '        owner_io.write(owner_io.owner,db+4u,0u);\n'
+        '        owner_io.write(owner_io.owner,db,1u);\n'
+        '        mhi_wake_init=true;\n'
+        '        if(st_before==1u||st_before==2u){\n'
+        '#if defined(__aarch64__)\n'
+        '            uint64_t t0=0,t1=0;\n'
+        '            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));\n'
+        '            for(;;){\n'
+        '                if(((owner_io.read(owner_io.owner,0x48u)>>8)&0xffu)==0u)break;\n'
+        '                __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t1));\n'
+        '                if(t1-t0>=96000ULL)break;\n'
+        '            }\n'
+        '#endif\n'
+        '        }\n'
+        '    }\n'
         '}'
     ))
     edits.append((
@@ -223,6 +256,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
+        '    elden_mhi_keep_m0();\n'
         '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
