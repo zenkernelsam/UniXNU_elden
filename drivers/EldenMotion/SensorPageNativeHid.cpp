@@ -633,26 +633,36 @@ IOReturn EldenSensorPageHid::demandAction(OSObject *owner, void *drvObj, void *p
         if (!num) return kIOReturnBadArgument;
         intervalUs = num->unsigned64BitValue();
         if (elden_motion_hid_interval(intervalUs, &hz) != 0) return kIOReturnBadArgument;
-        int drc = gProducer.demand(gProducer.context, gProducer.owner, gProducer.epoch, dev->kind + 1u, hz);
-        if (drc == EldenMotionPeer && hz > 100u) {
+        uint32_t eff_hz = hz;
+        if (dev->kind == ELDEN_SENSOR_HID_ACCEL && eff_hz == 0u &&
+            __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE) != nullptr) {
+            eff_hz = 25u;
+        }
+        int drc = gProducer.demand(gProducer.context, gProducer.owner, gProducer.epoch, dev->kind + 1u, eff_hz);
+        if (drc == EldenMotionPeer && eff_hz > 100u) {
             /* Gracefully clamp if iOS asks > sensor max rate (e.g. 400Hz on 200Hz ICM-4x6xa). */
             static const uint32_t kFallbacks[] = { 200u, 100u, 50u, 10u };
             for (unsigned f = 0; f < 4u && drc != 0; ++f) {
-                if (kFallbacks[f] < hz) {
+                if (kFallbacks[f] < eff_hz) {
                     drc = gProducer.demand(gProducer.context, gProducer.owner, gProducer.epoch, dev->kind + 1u, kFallbacks[f]);
-                    if (drc == 0) hz = kFallbacks[f];
+                    if (drc == 0) { hz = kFallbacks[f]; eff_hz = kFallbacks[f]; }
                 }
             }
         }
         if (drc != 0) return kIOReturnNotReady;
-        hlog("\nELDEN_MOTION_HID interval kind=%u(%s) us=%llu hz=%u->%u\n",
-             dev->kind, kindName(dev->kind), (unsigned long long)intervalUs, dev->last_hz, hz);
+        hlog("\nELDEN_MOTION_HID interval kind=%u(%s) us=%llu hz=%u->%u eff=%u\n",
+             dev->kind, kindName(dev->kind), (unsigned long long)intervalUs, dev->last_hz, hz, eff_hz);
     }
     IOReturn rc = ((MotionSetPropertiesFn)ELDEN_MOTION_DRIVER_SET_PROPERTIES)(drv, obj);
     if (rc == kIOReturnSuccess) {
         dev->last_hz = hz;
     } else if (val) {
-        (void)gProducer.demand(gProducer.context, gProducer.owner, gProducer.epoch, dev->kind + 1u, dev->last_hz);
+        uint32_t prev_eff = dev->last_hz;
+        if (dev->kind == ELDEN_SENSOR_HID_ACCEL && prev_eff == 0u &&
+            __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE) != nullptr) {
+            prev_eff = 25u;
+        }
+        (void)gProducer.demand(gProducer.context, gProducer.owner, gProducer.epoch, dev->kind + 1u, prev_eff);
     }
     return rc;
 }
@@ -739,7 +749,7 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         (void)elden_motion_rotation(&gLegacyRotation, s, 300000u, &axis);
 
         auto *dev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ACCEL], __ATOMIC_ACQUIRE);
-        if (dev) (void)dev->submitSample(s);
+        if (dev && __atomic_load_n(&dev->last_hz, __ATOMIC_ACQUIRE) > 0u) (void)dev->submitSample(s);
 
         int32_t oq16[3] = { s->q16[0], s->q16[1], s->q16[2] };
         uint8_t neg = gProducer.negate_axes[ELDEN_SENSOR_HID_ACCEL];

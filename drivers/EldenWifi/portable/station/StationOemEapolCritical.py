@@ -287,6 +287,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '            diag_line("RESCAN_ARM tries/step/err/bss",rv,4);\n'
         '        }\n'
         '    }else{rescan_at=0;}\n'
+        '    if(link.step!=kLinkHandOff&&link.scan.count>0){\n'
+        '        lock();const bool pending_scan=scan_pending;scan_pending=false;unlock();\n'
+        '        if(pending_scan&&callbacks.scan_done)callbacks.scan_done();\n'
+        '    }\n'
         '    if(link.step==kLinkHandOff&&!need_rescan){'
     ))
     edits.append((

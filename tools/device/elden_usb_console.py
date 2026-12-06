@@ -49,6 +49,20 @@ def control_request(value,session):
         if any(type(v) is not int or not 0<=v<=32767 for v in coords):
             raise ValueError('swipe coordinates must be integers in 0..32767')
         return value['id'],cmd,f'swipe {session} {coords[0]} {coords[1]} {coords[2]} {coords[3]}\n'.encode('ascii')
+    if cmd=='frame-hd':
+        if set(value)!={'id','session','command','scale'}:
+            raise ValueError('frame-hd requires id, session, command, scale')
+        sc=value['scale']
+        if type(sc) is not int or sc not in (2,4):
+            raise ValueError('frame-hd scale must be 2 or 4')
+        return value['id'],cmd,f'frame-hd {session} {sc}\n'.encode('ascii')
+    if cmd=='frame-roi':
+        if set(value)!={'id','session','command','x','y','w','h'}:
+            raise ValueError('frame-roi requires id, session, command, x, y, w, h')
+        x,y,w,h=value['x'],value['y'],value['w'],value['h']
+        if any(type(v) is not int for v in (x,y,w,h)) or w<16 or h<16 or x<0 or y<0 or x+w>1904 or y+h>3040 or w*h>2400000:
+            raise ValueError('frame-roi out of bounds')
+        return value['id'],cmd,f'frame-roi {session} {x} {y} {w} {h}\n'.encode('ascii')
     raise ValueError('wrong session or unsupported control command')
 
 class ConsoleLines:
@@ -311,7 +325,7 @@ def main():
                                        'ELDEN_DISPLAY frame=','ELDEN_TOUCH chip='):
                             if line.startswith(prefix) and prefix not in milestones_seen:
                                 milestones_seen.add(prefix);report['milestones'].append(dict(prefix=prefix,line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
-                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame')):
+                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi')):
                             report['control_events'].append(dict(line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
                             meta.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
                         if line=='ELDEN_UI_REPLAY swipe-up sent=25 error=0 release=0 source=software':

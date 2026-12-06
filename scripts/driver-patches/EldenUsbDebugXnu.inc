@@ -112,6 +112,7 @@ static struct {
   bool active,failed,readyReported,userReported;
   uint32_t traceEvent,traceA,traceB;
   char command[64];unsigned commandBytes;bool commandOverflow;
+  uint8_t txScratch[4096];
 } gEldenUsb;
 static struct dwc3 *eldenDwc(){return reinterpret_cast<struct dwc3*>(gEldenUsb.context);}
 static volatile uint32_t gEldenUsbBudgetUa;
@@ -161,6 +162,8 @@ extern "C" int elden_hid_request_swipe_up(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_tap(unsigned x,unsigned y) __attribute__((weak_import));
 extern "C" int elden_hid_request_swipe(unsigned x1,unsigned y1,unsigned x2,unsigned y2) __attribute__((weak_import));
 extern "C" int elden_preview_request_now(void) __attribute__((weak_import));
+extern "C" int elden_preview_request_hd(unsigned scale) __attribute__((weak_import));
+extern "C" int elden_preview_request_roi(unsigned x,unsigned y,unsigned w,unsigned h) __attribute__((weak_import));
 extern "C" uint64_t early_random(void);
 static bool eldenParseU32(const char *&p,unsigned &out,unsigned maxVal) {
   if(!p||*p<'0'||*p>'9')return false;
@@ -290,6 +293,38 @@ static void eldenUsbCommand() {
       if(rc<=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR frame rejected rc=%d\r\n",rc);eldenUsbReply(err);}
       else {char ack[128];snprintf(ack,sizeof(ack),"ELDEN ACK FRAME session=%s id=%d; queued\r\n",gEldenUsb.session,rc);eldenUsbReply(ack);}
     }
+  } else if(!strncmp(gEldenUsb.command,"frame-hd ",9)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<27||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+9,gEldenUsb.session,16)||gEldenUsb.command[25]!=' ')
+      eldenUsbReply("ELDEN ERR frame-hd session mismatch\r\n");
+    else {
+      const char *p=gEldenUsb.command+26;unsigned scale=0;
+      if(!eldenParseU32(p,scale,8u)||*p!=0||(scale!=2u&&scale!=4u))
+        eldenUsbReply("ELDEN ERR frame-hd args; expected scale 2 or 4\r\n");
+      else if(!elden_preview_request_hd)eldenUsbReply("ELDEN ERR frame-hd unavailable\r\n");
+      else {
+        int rc=elden_preview_request_hd(scale);
+        if(rc<=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR frame-hd rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+        else {char ack[144];snprintf(ack,sizeof(ack),"ELDEN ACK FRAME_HD session=%s id=%d scale=%u w=%u h=%u; queued\r\n",gEldenUsb.session,rc,scale,1904u/scale,3040u/scale);eldenUsbReply(ack);}
+      }
+    }
+  } else if(!strncmp(gEldenUsb.command,"frame-roi ",10)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<34||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+10,gEldenUsb.session,16)||gEldenUsb.command[26]!=' ')
+      eldenUsbReply("ELDEN ERR frame-roi session mismatch\r\n");
+    else {
+      const char *p=gEldenUsb.command+27;unsigned x=0,y=0,w=0,h=0;
+      if(!eldenParseU32(p,x,1904u)||*p!=' '||!eldenParseU32(++p,y,3040u)||*p!=' '||
+         !eldenParseU32(++p,w,1904u)||*p!=' '||!eldenParseU32(++p,h,3040u)||*p!=0||
+         w<16u||h<16u||x+w>1904u||y+h>3040u||(uint64_t)w*h>2400000ULL)
+        eldenUsbReply("ELDEN ERR frame-roi args; bounds 1904x3040 max 2.4M px\r\n");
+      else if(!elden_preview_request_roi)eldenUsbReply("ELDEN ERR frame-roi unavailable\r\n");
+      else {
+        int rc=elden_preview_request_roi(x,y,w,h);
+        if(rc<=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR frame-roi rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+        else {char ack[160];snprintf(ack,sizeof(ack),"ELDEN ACK FRAME_ROI session=%s id=%d x=%u y=%u w=%u h=%u; queued\r\n",gEldenUsb.session,rc,x,y,w,h);eldenUsbReply(ack);}
+      }
+    }
   } else if(!strcmp(gEldenUsb.command,"reboot-fastboot")||!strcmp(gEldenUsb.command,"reboot")) {
     eldenUsbReply("ELDEN ERR reboot-unqualified; use the validated recovery path\r\n");
   } else if(gEldenUsb.commandBytes)eldenUsbReply("ELDEN COMMANDS ping status; no shell or memory writes\r\n");
@@ -328,11 +363,11 @@ static void eldenUsbPump(bool commands) {
   }
 #endif
   if(dwc3_ready(eldenDwc())) {
-    uint8_t bytes[512];size_t queued=dwc3_queued(eldenDwc());
+    size_t queued=dwc3_queued(eldenDwc());
     if(queued>DWC3_TX_BYTES){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);return;}
-    size_t available=DWC3_TX_BYTES-queued;if(available>sizeof(bytes))available=sizeof(bytes);
-    size_t n=eldenUsbTakeLog(bytes,available);
-    if(n){size_t sent=dwc3_queue(eldenDwc(),bytes,n);gEldenUsb.txBytes+=sent;if(sent!=n){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);}}
+    size_t available=DWC3_TX_BYTES-queued;if(available>sizeof(gEldenUsb.txScratch))available=sizeof(gEldenUsb.txScratch);
+    size_t n=eldenUsbTakeLog(gEldenUsb.txScratch,available);
+    if(n){size_t sent=dwc3_queue(eldenDwc(),gEldenUsb.txScratch,n);gEldenUsb.txBytes+=sent;if(sent!=n){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);}}
   }
 }
 extern "C" void elden_usb_panic_drain(void) {
