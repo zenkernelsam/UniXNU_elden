@@ -482,15 +482,8 @@ public:
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
         *out = nullptr;
-        if (kind == ELDEN_SENSOR_HID_ACCEL || kind == ELDEN_SENSOR_HID_GYRO) {
-            uint32_t size = 0;
-            const uint8_t *p = elden_motion_hid_descriptor(kind + 1u, &size);
-            if (!p || !size) return kIOReturnBadArgument;
-            *out = IOBufferMemoryDescriptor::withBytes(p, size, kIODirectionNone);
-            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
-        }
         uint8_t desc[ELDEN_SENSOR_MAX_DESC_BYTES];
-        /* Wave 29x13: Exact UniXNU-gts7xlwifi keyboard-first descriptor for orient (with_kbd_prefix=1) */
+        /* Wave 29x15: Exact UniXNU-gts7xlwifi keyboard-first descriptor for ALL 3 (accel/gyro/orient) */
         size_t len = elden_sensor_hid_build_descriptor(kind, 1, desc, sizeof(desc));
         if (!len) return kIOReturnBadArgument;
         *out = IOBufferMemoryDescriptor::withBytes(desc, len, kIODirectionNone);
@@ -587,28 +580,12 @@ public:
     bool start(IOService *provider) override {
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
-        if (kind == ELDEN_SENSOR_HID_ORIENT) {
-            /* Wave 29x13: Exact UniXNU-gts7xlwifi orientOnly start():
-             * only HIDDefaultBehavior=true + Built-In=true; let stock Apple keyboard
-             * personality bind IOHIDEventDriver, then stampBuiltIn sets PrimaryUsage 0x20/0x8a. */
-            if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
-                !setProperty("Built-In", kOSBooleanTrue)) {
-                return false;
-            }
-        } else {
-            if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
-                !setProperty("Built-In", kOSBooleanTrue) ||
-                !setProperty("VendorID", (unsigned long long)kEldenSensorVendorID, 32) ||
-                !setProperty("ProductID", (unsigned long long)sensorProductId(kind), 32) ||
-                !setProperty("PrimaryUsagePage", (unsigned long long)sensorPrimaryUsagePage(kind), 32) ||
-                !setProperty("PrimaryUsage", (unsigned long long)sensorPrimaryUsage(kind), 32)) {
-                return false;
-            }
-            OSArray *pairs = buildDeviceUsagePairs(kind);
-            bool pairsOk = pairs && setProperty("DeviceUsagePairs", pairs);
-            OSSafeReleaseNULL(pairs);
-            if (!pairsOk) return false;
-            registerSensorEventDriverPersonality(kind);
+        /* Wave 29x15: Exact UniXNU-gts7xlwifi start() for ALL 3 (accel/gyro/orient):
+         * only HIDDefaultBehavior=true + Built-In=true; let stock Apple keyboard
+         * personality bind IOHIDEventDriver, then stampEventDriver stamps PrimaryUsage. */
+        if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
+            !setProperty("Built-In", kOSBooleanTrue)) {
+            return false;
         }
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, &EldenSensorPageHid::onTick);
@@ -677,20 +654,19 @@ public:
             __atomic_add_fetch(&gStats[kind].errors, 1u, __ATOMIC_RELAXED);
             return kIOReturnBadArgument;
         }
-        MotionEventFn make = (MotionEventFn)(kind == ELDEN_SENSOR_HID_ACCEL
-                                             ? ELDEN_MOTION_ACCEL_EVENT
-                                             : ELDEN_MOTION_GYRO_EVENT);
-        OSObject *event = make(ev.timestamp_ticks, ev.q16[0], ev.q16[1], ev.q16[2], 0, 0, ev.sequence, 0);
-        if (!event) {
+        /* Wave 29x15: Send 7B Report 4 (accel) / Report 6 (gyro) via handleReport() like UniXNU-gts7xlwifi */
+        uint8_t report[ELDEN_SENSOR_ACCEL_REPORT_BYTES];
+        size_t rlen = (kind == ELDEN_SENSOR_HID_ACCEL)
+                      ? elden_sensor_hid_encode_accel(ev.q16, report)
+                      : elden_sensor_hid_encode_gyro(ev.q16, report);
+        if (!rlen) {
             __atomic_add_fetch(&gStats[kind].errors, 1u, __ATOMIC_RELAXED);
-            return kIOReturnNoMemory;
+            return kIOReturnBadArgument;
         }
-        ((DispatchEventFn)ELDEN_MOTION_DRIVER_DISPATCH)(drv, event, 0);
-        event->release();
+        IOReturn rc = sendLocked(report, (uint32_t)rlen);
+        if (rc != kIOReturnSuccess) return rc;
         sequence = nextSeq;
         last_ticks = s->timestamp_ticks;
-        __atomic_store_n(&gStats[kind].last_rc, (uint32_t)kIOReturnSuccess, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&gStats[kind].sent, 1u, __ATOMIC_RELAXED);
         return kIOReturnSuccess;
     }
 
@@ -783,7 +759,7 @@ IOReturn EldenSensorPageHid::demandAction(OSObject *owner, void *drvObj, void *p
         intervalUs = num->unsigned64BitValue();
         if (elden_motion_hid_interval(intervalUs, &hz) != 0) return kIOReturnBadArgument;
         uint32_t eff_hz = hz;
-        if (dev->kind == ELDEN_SENSOR_HID_ACCEL && eff_hz == 0u &&
+        if ((dev->kind == ELDEN_SENSOR_HID_ACCEL || dev->kind == ELDEN_SENSOR_HID_GYRO) && eff_hz == 0u &&
             __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE) != nullptr) {
             eff_hz = 25u;
         }
@@ -870,13 +846,8 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
         __atomic_store_n(&gStats[k].published, 1u, __ATOMIC_RELEASE);
         ++pubCount;
     }
-    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ashd+2b)\n",
+    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(gts7-10b)\n",
          pubCount);
-    if (pubCount == ELDEN_SENSOR_HID_COUNT) {
-        int aNode = publishProductDtNode("accel");
-        int gNode = publishProductDtNode("gyro");
-        hlog("\nELDEN_MOTION_HID dt-nodes accel=%d gyro=%d\n", aNode, gNode);
-    }
     return pubCount == ELDEN_SENSOR_HID_COUNT ? 0 : -19;
 }
 
