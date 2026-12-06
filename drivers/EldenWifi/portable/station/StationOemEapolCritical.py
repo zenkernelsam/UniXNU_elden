@@ -54,12 +54,11 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
-    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else 'kDpWbm2Sw0R2'
+    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else '0x3004u'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
@@ -199,13 +198,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    __atomic_thread_fence(__ATOMIC_RELEASE);\n'
         '#endif\n'
         '    raw_io_write(ctx,address,value);\n'
-        '}\n'
-        'static void elden_mhi_dev_wake(bool on){\n'
-        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
-        '    if(chdb>=0x100u&&chdb<0x10000u&&(chdb&3u)==0u){\n'
-        '        owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
-        '        owner_io.write(owner_io.owner,chdb+8u*127u,on?1u:0u);\n'
-        '    }\n'
         '}'
     ))
     edits.append((
@@ -219,15 +211,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    if(dp.txReady){const uint32_t ms=owner_io.read(owner_io.owner,0x48u),mst=(ms>>8)&0xffu;\n'
-        '     if(mst==3u||mst==4u){\n'
-        '         if(mst==3u){const uint32_t mc=owner_io.read(owner_io.owner,0x38u);owner_io.write(owner_io.owner,0x38u,(mc&~0xff02u)|(4u<<8));}\n'
-        '         elden_mhi_dev_wake(false);elden_mhi_dev_wake(true);owner_io.write(owner_io.owner,0x3004u,1u);\n'
-        '         uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));\n'
-        '         do{if(owner_io.read(owner_io.owner,0x1e04040u)==2u)break;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);\n'
-        '         static uint32_t rewake_logs;if(rewake_logs<16u){++rewake_logs;const uint32_t rv[]={rewake_logs,mst,ms,owner_io.read(owner_io.owner,0x1e04040u),owner_io.read(owner_io.owner,0x3004u)};diag_line("MHI_REWAKE n/st/mhist/scr/wake",rv,5);}\n'
-        '     }}\n'
-        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
         '         const auto &hep=link.htc.ep[link.httEndpoint];\n'
@@ -601,15 +584,22 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++dp.writes;\n'
-            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '  if (address >= 0xfe0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
+            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
+            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
+            '      if (wt1 - wt0 >= 960000ULL) break;\n'
+            '    }\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
+            '  if (address >= 0xfe0u) {\n'
+            '    (void)io.read(io.ctx, 0x3004u);\n'
+            '    io.write(io.ctx, 0x3004u, 0u);\n'
+            '  }\n'
             '}',
-            'wave29x24: DP per-access PCIE_SOC_WAKE guard >= 0xFE0',
+            'wave29x44: OEM balanced 0x3004=1 -> poll 0x01e04040==2 -> write -> 0x3004=0',
         )
     if oem_index_bank and not single_pdev_bank:
         raise ValueError('OEM index bank requires the single-PDEV station')
@@ -936,13 +926,20 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             f'      if (address == kCeShadow[i]) {{ address = 0x{shadow_base:04x}u + 4u * i; break; }}\n'
             '    }\n'
             '  }\n'
-            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '  if (address >= 0xfe0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
+            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
+            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
+            '      if (wt1 - wt0 >= 960000ULL) break;\n'
+            '    }\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
+            '  if (address >= 0xfe0u) {\n'
+            '    (void)io.read(io.ctx, 0x3004u);\n'
+            '    io.write(io.ctx, 0x3004u, 0u);\n'
+            '  }\n'
             '}',
             'wave30: CE0..CE4 shadow_reg_v3 BAR0 doorbell redirect',
         )
@@ -957,13 +954,20 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++ce.writes;\n'
-            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '  if (address >= 0xfe0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
             '    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt0));\n'
-            '    do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1)); } while (wt1 - wt0 < 96000ULL);\n'
+            '    while (io.read(io.ctx, 0x01e04040u) != 2u) {\n'
+            '      __asm__ volatile("mrs %0, cntpct_el0" : "=r"(wt1));\n'
+            '      if (wt1 - wt0 >= 960000ULL) break;\n'
+            '    }\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'
+            '  if (address >= 0xfe0u) {\n'
+            '    (void)io.read(io.ctx, 0x3004u);\n'
+            '    io.write(io.ctx, 0x3004u, 0u);\n'
+            '  }\n'
             '}',
             'wave29x24: CE per-access PCIE_SOC_WAKE guard >= 0xFE0',
         )
