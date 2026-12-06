@@ -255,19 +255,13 @@ static bool registerSensorEventDriverPersonality(unsigned kind) {
     bool ok = dict && pair && pairs && personalities && pageNum && usageNum &&
               vendorNum && productNum && scoreNum && ioClass && provider && bundle && defaultBehavior;
     if (ok) {
-        ok = pair->setObject("DeviceUsagePage", pageNum) &&
-             pair->setObject("DeviceUsage", usageNum) &&
-             pairs->setObject(pair) &&
-             dict->setObject("IOClass", ioClass) &&
+        ok = dict->setObject("IOClass", ioClass) &&
              dict->setObject("IOProviderClass", provider) &&
              dict->setObject("CFBundleIdentifier", bundle) &&
              dict->setObject("HIDDefaultBehavior", defaultBehavior) &&
              dict->setObject("IOProbeScore", scoreNum) &&
              dict->setObject("VendorID", vendorNum) &&
              dict->setObject("ProductID", productNum) &&
-             dict->setObject("DeviceUsagePairs", pairs) &&
-             dict->setObject("PrimaryUsagePage", pageNum) &&
-             dict->setObject("PrimaryUsage", usageNum) &&
              dict->setObject("Built-In", kOSBooleanTrue) &&
              personalities->setObject(dict) &&
              elden_sensor_catalogue_add(gIOCatalogue, personalities, false);
@@ -510,8 +504,9 @@ public:
         if (!out) return kIOReturnBadArgument;
         *out = nullptr;
         uint8_t desc[ELDEN_SENSOR_MAX_DESC_BYTES];
-        /* Wave 29x15: Exact UniXNU-gts7xlwifi keyboard-first descriptor for ALL 3 (accel/gyro/orient) */
-        size_t len = elden_sensor_hid_build_descriptor(kind, 1, desc, sizeof(desc));
+        /* Wave 29x28: Pure SwitchHIDDevice descriptors (no fake Boot Keyboard prefix!)
+         * matched by our IOProbeScore=10000 IOHIDEventDriver personality. */
+        size_t len = elden_sensor_hid_build_descriptor(kind, 0, desc, sizeof(desc));
         if (!len) return kIOReturnBadArgument;
         *out = IOBufferMemoryDescriptor::withBytes(desc, len, kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -604,10 +599,10 @@ public:
     bool start(IOService *provider) override {
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
-        /* Wave 29x15: Exact UniXNU-gts7xlwifi start() for ALL 3 (accel/gyro/orient):
-         * only HIDDefaultBehavior=true + Built-In=true; let stock Apple keyboard
-         * personality bind IOHIDEventDriver, then stampEventDriver stamps PrimaryUsage. */
-        if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
+        /* Wave 29x28: Exact SwitchHIDDevice.cpp properties (VendorID/ProductID + Built-In,
+         * no fake Boot Keyboard prefix; matched by registerSensorEventDriverPersonality). */
+        if (!setProperty("VendorID", (unsigned long long)kEldenSensorVendorID, 32) ||
+            !setProperty("ProductID", (unsigned long long)sensorProductId(kind), 32) ||
             !setProperty("Built-In", kOSBooleanTrue)) {
             return false;
         }
@@ -874,6 +869,7 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
 
     unsigned pubCount = 0;
     for (unsigned k = 0; k < ELDEN_SENSOR_HID_COUNT; ++k) {
+        (void)registerSensorEventDriverPersonality(k);
         auto *dev = new EldenSensorPageHid;
         if (!dev) continue;
         dev->kind = k;

@@ -595,8 +595,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
         # Keep the existing station search mode and the descriptor's VDEV ID.
         bank = 'kDpBankStation & ~kDpBankVdevCheck'
         if oem_index_bank:
-            # wave29x27: restore VDEV_ID_CHECK_EN (BIT(14)=0x4000) per Linux ath12k dp.c:958 (0x4a04)
-            bank = '0x00004a04u'
+            # wave29r/29v/29x18 proven working bank config (ENCAP=ETH(2) | INDEX_LOOKUP_EN | ADDRY_EN)
+            bank = '0x00000a04u'
         text = replace_once(
             text,
             '  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);',
