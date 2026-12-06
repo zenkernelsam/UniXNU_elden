@@ -238,12 +238,28 @@ W29X30_DIAG_HELPER_BLOCK = r'''
 #include <sys/dirent.h>
 static char w29x30_dir_buf[4096];
 static char w29x30_file_buf[4096];
-static char w29x30_pick[3][256];
+static char w29x30_pick[4][256];
+
+static int w29x30_has_sub(const char *s, unsigned len, const char *sub) {
+    unsigned slen = (unsigned)strlen(sub);
+    if (slen == 0u || len < slen) return 0;
+    for (unsigned i = 0; i + slen <= len; ++i) {
+        unsigned j = 0;
+        while (j < slen && s[i + j] == sub[j]) ++j;
+        if (j == slen) return 1;
+    }
+    return 0;
+}
 
 static int w29x30_is_target_ips(const char *nm, unsigned len) {
-    if (len < 4u) return 0;
+    if (len < 15u) return 0;
     if (nm[len - 4u] != '.' || nm[len - 3u] != 'i' || nm[len - 2u] != 'p' || nm[len - 1u] != 's') return 0;
-    return 1;
+    if (!w29x30_has_sub(nm, len, "2026-12-06")) return 0;
+    return w29x30_has_sub(nm, len, "locationd") ||
+           w29x30_has_sub(nm, len, "SpringBoard") ||
+           w29x30_has_sub(nm, len, "backboardd") ||
+           w29x30_has_sub(nm, len, "AegirPoster") ||
+           w29x30_has_sub(nm, len, "wifid");
 }
 
 static void w29x30_dump_file(const char *path) {
@@ -259,7 +275,7 @@ static void w29x30_dump_file(const char *path) {
     VATTR_WANTED(&va, va_data_size);
     err = vnode_getattr(vp, &va, ctx);
     if (!err) {
-        int len = va.va_data_size > 2048u ? 2048 : (int)va.va_data_size;
+        int len = va.va_data_size > 3840u ? 3840 : (int)va.va_data_size;
         int resid = len;
         err = vn_rdwr(UIO_READ, vp, w29x30_file_buf, len, 0, UIO_SYSSPACE,
             IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
@@ -285,7 +301,7 @@ static void w29x30_scan_crashes(unsigned round) {
         "/Library/Logs/DiagnosticReports",
     };
     vfs_context_t ctx = vfs_context_kernel();
-    unsigned picked = 0, total = 0;
+    unsigned picked = 0, total = 0, today = 0;
     printf("\nELDEN_DIAG_SCAN_BEGIN round=%u\n", round);
     for (unsigned r = 0; r < 3u; ++r) {
         vnode_t dir = NULLVP;
@@ -309,10 +325,13 @@ static void w29x30_scan_crashes(unsigned round) {
                     at += d->d_reclen;
                     if (!d->d_ino || d->d_type != DT_REG) continue;
                     ++total;
-                    if (total <= 32u) {
-                        printf("ELDEN_CRASH_FILE %s/%.*s\n", roots[r], (int)d->d_namlen, d->d_name);
+                    if (w29x30_has_sub(d->d_name, d->d_namlen, "2026-12-06")) {
+                        ++today;
+                        if (today <= 48u) {
+                            printf("ELDEN_CRASH_TODAY %s/%.*s\n", roots[r], (int)d->d_namlen, d->d_name);
+                        }
                     }
-                    if (picked < 3u && w29x30_is_target_ips(d->d_name, d->d_namlen)) {
+                    if (picked < 4u && w29x30_is_target_ips(d->d_name, d->d_namlen)) {
                         snprintf(w29x30_pick[picked], sizeof(w29x30_pick[0]), "%s/%.*s",
                             roots[r], (int)d->d_namlen, d->d_name);
                         ++picked;
@@ -322,7 +341,7 @@ static void w29x30_scan_crashes(unsigned round) {
         }
         vnode_put(dir);
     }
-    printf("ELDEN_DIAG_SCAN_END round=%u total=%u picked=%u\n", round, total, picked);
+    printf("ELDEN_DIAG_SCAN_END round=%u total=%u today=%u picked=%u\n", round, total, today, picked);
     for (unsigned i = 0; i < picked; ++i) {
         w29x30_dump_file(w29x30_pick[i]);
     }
@@ -333,8 +352,6 @@ static void w29x30_diag_thread(void *arg, wait_result_t wr) {
     static int w29x30_chan;
     (void)tsleep(&w29x30_chan, PWAIT, "edig1", 55 * hz);
     w29x30_scan_crashes(1u);
-    (void)tsleep(&w29x30_chan, PWAIT, "edig2", 40 * hz);
-    w29x30_scan_crashes(2u);
     thread_terminate(current_thread());
 }
 '''
