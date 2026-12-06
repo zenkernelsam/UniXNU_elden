@@ -177,6 +177,17 @@ W29X7_BT_PREF_CLEAN_BLOCK = r'''
         }
         printf("ELDEN_BT_PREFS_RESET clean=%d marker=w29x7 unlinked=%d\n", bt_clean, bt_ul);
     }
+    /* Wave 29x16: Clear any stale SpringBoard orientation lock on ephemeral boot */
+    {
+        static const char sb_plist[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+        int sb_ul = 0;
+        if (copyout(sb_plist, scratch, sizeof(sb_plist)) == 0) {
+            struct unlink_args ua = {.path = scratch};
+            int32_t ur = 0;
+            if (unlink(p, &ua, &ur) == 0) sb_ul = 1;
+        }
+        printf("ELDEN_ROT_PREFS_RESET sb_unlinked=%d\n", sb_ul);
+    }
 '''
 
 

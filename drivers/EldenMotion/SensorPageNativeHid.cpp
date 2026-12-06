@@ -571,6 +571,10 @@ public:
                         __atomic_store_n(&gPostSpuReplayIdx, idx + 1u, __ATOMIC_RELEASE);
                         requestOrientReplay();
                     }
+                } else if (gOrientLastKeepaliveMs != 0 && tickNowMs >= gOrientLastKeepaliveMs + 12000ULL) {
+                    /* Wave 29x16: Periodic 12s orient replay so unlocked Home/Settings receives fresh 0->1 transition */
+                    gOrientLastKeepaliveMs = tickNowMs;
+                    requestOrientReplay();
                 }
             }
         }
