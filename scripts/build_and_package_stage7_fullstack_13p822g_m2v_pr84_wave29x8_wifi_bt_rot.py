@@ -728,9 +728,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     w28r_gpu_src = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28r-grand-merge/kernel/gpu_src")
     research_dir = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/research")
+    pub_cpp_local = OUT / "NativeAdrenoPublish.cpp"
+    shutil.copy2(w28r_gpu_src / "NativeAdrenoPublish.cpp", pub_cpp_local)
     gpu_inc = [
-        w28r_gpu_src,
         WORKTREE / "drivers/EldenGpu",
+        w28r_gpu_src,
         WORKTREE / "drivers/EldenGpu/upstream",
         research_dir / "Adreno740-a830",
         research_dir / "ArmSmmu4K-night",
@@ -744,7 +746,7 @@ def main() -> None:
     new_pub_obj = OUT / "NativeAdrenoPublish.o"
     compile_cxx_cc1(
         BASE_NATIVE, "/NativeLegacyDisplay.cpp",
-        w28r_gpu_src / "NativeAdrenoPublish.cpp", new_pub_obj,
+        pub_cpp_local, new_pub_obj,
         gpu_inc, OUT, "gpu-publish-w29x54", after_includes=gpu_after,
     )
     assert sections(new_pub_obj).get("__DATA/__mod_init_func") == sections(old_pub_obj).get("__DATA/__mod_init_func")
