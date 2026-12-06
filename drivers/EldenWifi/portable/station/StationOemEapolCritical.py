@@ -59,10 +59,20 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        if(f->eapol&&((owner_io.read(owner_io.owner,0x3004u)&1u)==0u||owner_io.read(owner_io.owner,0x01e04040u)!=2u)){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{if(owner_io.read(owner_io.owner,0x01e04040u)==2u)break;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<384000ULL);}}
+        if(f->eapol){{
+            static unsigned pre_eapol_log;
+            const uint32_t w0=owner_io.read(owner_io.owner,0x3004u);
+            const uint32_t s0=owner_io.read(owner_io.owner,0x01e04040u);
+            if((w0&1u)==0u||s0!=2u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{if(owner_io.read(owner_io.owner,0x01e04040u)==2u)break;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<384000ULL);}}
+            if(pre_eapol_log<4u){{++pre_eapol_log;const uint32_t pv[]={{pre_eapol_log,w0,s0,owner_io.read(owner_io.owner,0x3004u),owner_io.read(owner_io.owner,0x01e04040u),owner_io.read(owner_io.owner,0x48u),owner_io.read(owner_io.owner,dp.tcl.r2),owner_io.read(owner_io.owner,dp.tcl.r2+4u)}};diag_line("PRE_EAPOL_TX n/w0/s0/w1/s1/mhi/tclH/tclP",pv,8);}}
+        }}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
-        if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
+        if(sent&&f->eapol){{
+            (void)owner_io.read(owner_io.owner,{flush_reg});
+            static unsigned post_eapol_log;
+            if(post_eapol_log<4u){{++post_eapol_log;uint64_t pt0,pt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(pt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(pt1));}}while(pt1-pt0<19200ULL);const uint32_t qv[]={{post_eapol_log,owner_io.read(owner_io.owner,0x3004u),owner_io.read(owner_io.owner,0x01e04040u),owner_io.read(owner_io.owner,0x48u),owner_io.read(owner_io.owner,dp.tcl.r2),owner_io.read(owner_io.owner,dp.tcl.r2+4u),dpdetail::load(dp.tcl.theirs),dpdetail::load(dp.txComp.theirs)}};diag_line("POST_EAPOL_TX n/w/s/mhi/tclH/tclP/dT/dW",qv,8);}}
+        }}
         if(sent&&!f->eapol&&f->length>=14){{
             static unsigned en0_tx_log,en0_tx_arp,en0_tx_v6;
             const uint32_t et=(((uint32_t)f->bytes[12])<<8)|f->bytes[13];
