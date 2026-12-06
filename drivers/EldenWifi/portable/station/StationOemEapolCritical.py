@@ -49,11 +49,12 @@ def replace_once(text, old, new, label):
     return text.replace(old, new, 1)
 
 
-def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
+def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
     if sha(data) != READY_SOURCE_SHA:
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
+    flush_reg = '0x08fcu' if shadow_v3 else 'kDpWbm2Sw0R2'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
@@ -61,7 +62,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         if(f->eapol&&owner_io.read(owner_io.owner,0x3004u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
-        if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
+        if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
         if(sent&&!f->eapol&&f->length>=14){{
             static unsigned en0_tx_log,en0_tx_arp,en0_tx_v6;
             const uint32_t et=(((uint32_t)f->bytes[12])<<8)|f->bytes[13];
@@ -107,7 +108,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '        if(sent)netQueuePop(tx_queue,true);unlock();if(!sent)return;\n    }\n}',
         '        if(sent){const bool was_eapol=f->eapol;if(!was_eapol)any_sent=true;netQueuePop(tx_queue,true);unlock();if(was_eapol)return;}else{unlock();break;}\n'
         '    }\n'
-        '    if(any_sent){dpFlushTx(dp,{owner_io.owner,owner_io.read,owner_io.write});(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);}\n'
+        f'    if(any_sent){{dpFlushTx(dp,{{owner_io.owner,owner_io.read,owner_io.write}});(void)owner_io.read(owner_io.owner,{flush_reg});}}\n'
         '}',
     ))
     edits.append((
@@ -501,13 +502,54 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         '        }\n'
         '        callbacks.rx(frame,bytes);}'
     ))
+    if shadow_v3:
+        edits.append((
+            'extern "C" void elden_wifi_station_disconnect(void){',
+            'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
+            '    static const uint32_t kShadowV3[9]={\n'
+            '        0x00a46000u, 0x00a370ccu, 0x00a3b04cu, 0x00a3b08cu, 0x00a370e4u,\n'
+            '        0x00a370b8u, 0x00a37010u, 0x00a3b020u, 0x00a3b0acu,\n'
+            '    };\n'
+            '    if(ab){\n'
+            '        auto *base=static_cast<uint8_t *>(ab);\n'
+            '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=9u;\n'
+            '    }\n'
+            '    return elden_wifi_station_native_start();\n'
+            '}\n'
+            'extern "C" void elden_wifi_station_disconnect(void){',
+        ))
     return derive(data, READY_SOURCE_SHA, edits)
 
 
-def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
+def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=False):
     if sha(data) != DP_SOURCE_SHA:
         raise ValueError('OEM EAPOL critical patch requires the fixed donor Dp header')
     text = data.decode()
+    if shadow_v3:
+        text = replace_once(
+            text,
+            'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++dp.writes;\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++dp.writes;\n'
+            '  if (dp.programmed) {\n'
+            '    static const uint32_t kShadow[9] = {\n'
+            '      0x00a46000u, 0x00a370ccu, 0x00a3b04cu, 0x00a3b08cu, 0x00a370e4u,\n'
+            '      0x00a370b8u, 0x00a37010u, 0x00a3b020u, 0x00a3b0acu,\n'
+            '    };\n'
+            '    for (unsigned i = 0; i < 9u; ++i) {\n'
+            '      if (address == kShadow[i]) { address = 0x08fcu + 4u * i; break; }\n'
+            '    }\n'
+            '  }\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'wave29z: shadow_reg_v3 BAR0 doorbell redirect',
+        )
     if oem_index_bank and not single_pdev_bank:
         raise ValueError('OEM index bank requires the single-PDEV station')
     if single_pdev_bank:

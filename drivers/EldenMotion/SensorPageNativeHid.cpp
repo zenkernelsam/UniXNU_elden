@@ -266,8 +266,9 @@ static bool registerSensorEventDriverPersonality(unsigned kind) {
     const OSString *ioClass = OSString::withCString("IOHIDEventDriver");
     const OSString *provider = OSString::withCString("IOHIDInterface");
     const OSString *bundle = OSString::withCString("com.apple.iokit.IOHIDFamily");
+    const OSString *defaultBehavior = OSString::withCString("");
     bool ok = dict && pair && pairs && personalities && pageNum && usageNum &&
-              vendorNum && productNum && scoreNum && ioClass && provider && bundle;
+              vendorNum && productNum && scoreNum && ioClass && provider && bundle && defaultBehavior;
     if (ok) {
         ok = pair->setObject("DeviceUsagePage", pageNum) &&
              pair->setObject("DeviceUsage", usageNum) &&
@@ -275,6 +276,7 @@ static bool registerSensorEventDriverPersonality(unsigned kind) {
              dict->setObject("IOClass", ioClass) &&
              dict->setObject("IOProviderClass", provider) &&
              dict->setObject("CFBundleIdentifier", bundle) &&
+             dict->setObject("HIDDefaultBehavior", defaultBehavior) &&
              dict->setObject("IOProbeScore", scoreNum) &&
              dict->setObject("VendorID", vendorNum) &&
              dict->setObject("ProductID", productNum) &&
@@ -288,6 +290,7 @@ static bool registerSensorEventDriverPersonality(unsigned kind) {
     OSSafeReleaseNULL(personalities); OSSafeReleaseNULL(dict); OSSafeReleaseNULL(pair); OSSafeReleaseNULL(pairs);
     OSSafeReleaseNULL(pageNum); OSSafeReleaseNULL(usageNum); OSSafeReleaseNULL(vendorNum); OSSafeReleaseNULL(productNum);
     OSSafeReleaseNULL(scoreNum); OSSafeReleaseNULL(ioClass); OSSafeReleaseNULL(provider); OSSafeReleaseNULL(bundle);
+    OSSafeReleaseNULL(defaultBehavior);
     if (ok) registered[kind] = true;
     hlog("\nELDEN_MOTION_PERSONALITY kind=%u(%s) add=%u score=%u vid=0x%04x pid=0x%04x usage=0x%04x,0x%02x\n",
          kind, kindName(kind), (unsigned)ok, (unsigned)kEldenSensorProbeScore,
@@ -834,7 +837,7 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
         __atomic_store_n(&gStats[k].published, 1u, __ATOMIC_RELEASE);
         ++pubCount;
     }
-    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ashd+ts)\n",
+    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ashd+2b)\n",
          pubCount);
     if (pubCount == ELDEN_SENSOR_HID_COUNT) {
         int aNode = publishProductDtNode("accelerometer");
@@ -884,10 +887,8 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN) {
             bool delivered = __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE) != 0;
             bool replayReq = __atomic_exchange_n(&gOrientReplayPending, 0u, __ATOMIC_ACQ_REL) != 0;
-            bool keepalive = delivered && (nowMs >= gOrientLastKeepaliveMs) &&
-                             (nowMs - gOrientLastKeepaliveMs >= 5000ULL);
-            if (changed > 0 || !delivered || keepalive || replayReq) {
-                if ((keepalive || replayReq) && changed <= 0) {
+            if (changed > 0 || !delivered || replayReq) {
+                if (replayReq && changed <= 0) {
                     uint8_t clr[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
                     if (elden_sensor_hid_encode_orient(-1, mach_absolute_time(), clr)) {
                         (void)odev->submitReport(clr, sizeof(clr));
