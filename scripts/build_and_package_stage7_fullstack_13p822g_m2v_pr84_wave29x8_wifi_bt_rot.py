@@ -112,11 +112,11 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28y_textfixup96_bt_
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29v_ipad71_adt_rot_wifi import (
     W29V_KBD_CLEAN_BLOCK,
-    align_adt_keep_ephemeral,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29x3_rot_product_id import (
     J120AP_PRODUCT_ID,
     align_adt_j120ap_product_id,
+    align_adt_keep_ephemeral,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29x6_bt_off_fix_kbd343 import (
     WORK as WAVE29X6_WORK,
