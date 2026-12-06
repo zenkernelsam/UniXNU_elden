@@ -59,7 +59,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        elden_mhi_keep_m0();
         if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
@@ -211,38 +210,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    __atomic_thread_fence(__ATOMIC_RELEASE);\n'
         '#endif\n'
         '    raw_io_write(ctx,address,value);\n'
-        '}\n'
-        'static bool mhi_wake_init;\n'
-        'static void elden_mhi_keep_m0(void){\n'
-        '    const uint32_t reglen=owner_io.read(owner_io.owner,0x00u);\n'
-        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
-        '    if(chdb<0x100u||(chdb&3u)||uint64_t(chdb)+8u*127u+8u>reglen)return;\n'
-        '    const uint32_t db=chdb+8u*127u;\n'
-        '    const uint32_t st_before=(owner_io.read(owner_io.owner,0x48u)>>8)&0xffu;\n'
-        '    if(!mhi_wake_init||st_before==1u||st_before==2u){\n'
-        '        if(st_before==1u){\n'
-        '            const uint32_t ctrl=owner_io.read(owner_io.owner,0x38u);\n'
-        '            owner_io.write(owner_io.owner,0x38u,(ctrl&~(0xffu<<8)&~(1u<<1))|(2u<<8));\n'
-        '        }\n'
-        '        if(st_before==1u||st_before==2u){\n'
-        '            owner_io.write(owner_io.owner,db+4u,0u);\n'
-        '            owner_io.write(owner_io.owner,db,0u);\n'
-        '        }\n'
-        '        owner_io.write(owner_io.owner,db+4u,0u);\n'
-        '        owner_io.write(owner_io.owner,db,1u);\n'
-        '        mhi_wake_init=true;\n'
-        '        if(st_before==1u||st_before==2u){\n'
-        '#if defined(__aarch64__)\n'
-        '            uint64_t t0=0,t1=0;\n'
-        '            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));\n'
-        '            for(;;){\n'
-        '                if(((owner_io.read(owner_io.owner,0x48u)>>8)&0xffu)==0u)break;\n'
-        '                __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t1));\n'
-        '                if(t1-t0>=96000ULL)break;\n'
-        '            }\n'
-        '#endif\n'
-        '        }\n'
-        '    }\n'
         '}'
     ))
     edits.append((
@@ -256,7 +223,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    elden_mhi_keep_m0();\n'
         '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
@@ -557,14 +523,14 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         edits.append((
             'extern "C" void elden_wifi_station_disconnect(void){',
             'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
-            '    static const uint32_t kShadowV3[7]={\n'
+            '    static const uint32_t kShadowV3[8]={\n'
             '        0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
-            '        0x01b86400u, 0x01b88400u,\n'
+            '        0x01b86400u, 0x01b88400u, 0x00a46000u,\n'
             '    };\n'
             '    if(ab){\n'
             '        auto *base=static_cast<uint8_t *>(ab);\n'
             '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
-            '        *reinterpret_cast<uint32_t *>(base+0x198)=7u;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=8u;\n'
             '    }\n'
             '    return elden_wifi_station_native_start();\n'
             '}\n'
@@ -631,6 +597,9 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++dp.writes;\n'
+            '  if (dp.programmed && address == 0x00a46000u) {\n'
+            '    address = 0x0918u;\n'
+            '  }\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
@@ -966,6 +935,9 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             f'      if (address == kCeShadow[i]) {{ address = 0x{shadow_base:04x}u + 4u * i; break; }}\n'
             '    }\n'
             '  }\n'
+            '  if (dp.programmed && address == 0x00a46000u) {\n'
+            '    address = 0x0918u;\n'
+            '  }\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'
@@ -987,6 +959,9 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
             '{\n'
             '  ++ce.writes;\n'
+            '  if (dp.programmed && address == 0x00a46000u) {\n'
+            '    address = 0x0918u;\n'
+            '  }\n'
             '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
             '    io.write(io.ctx, 0x3004u, 1u);\n'
             '    uint64_t wt0, wt1;\n'

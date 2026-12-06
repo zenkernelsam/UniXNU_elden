@@ -178,7 +178,7 @@ static int classify_gravity(const EldenOrientState *s, int64_t x, int64_t y, int
     /* Screen-plane projection must be >= ~0.4 g (0.4^2 = 0.16). */
     if ((ax * ax + ay * ay) * 100LL < 16LL * length) return s->state;
     const int portrait = (y < 0) ? ELDEN_ORIENT_PORTRAIT : ELDEN_ORIENT_UPSIDE_DOWN;
-    const int landscape = (x < 0) ? ELDEN_ORIENT_LANDSCAPE_LEFT : ELDEN_ORIENT_LANDSCAPE_RIGHT;
+    const int landscape = (x < 0) ? ELDEN_ORIENT_LANDSCAPE_RIGHT : ELDEN_ORIENT_LANDSCAPE_LEFT;
     const int leading = (ay >= ax) ? portrait : landscape;
     /* 1.3x diagonal hysteresis margin (~52 deg) prevents chatter near 45 deg. */
     if (leading == s->state ||
@@ -196,6 +196,12 @@ int elden_orient_update(EldenOrientState *s, int32_t x_q16, int32_t y_q16,
     if (shown == s->state) {
         s->candidate = shown;
         return -1;
+    }
+    if (s->state == ELDEN_ORIENT_UNKNOWN) {
+        s->candidate = shown;
+        s->since_ms = now_ms;
+        s->state = shown;
+        return shown;
     }
     if (shown != s->candidate) {
         s->candidate = shown;
