@@ -352,9 +352,8 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
             const uint64_t m1_guard=(dp.st.txEapol==m1_tx_seen)?900ull:4000ull;
-            const bool tx_settle=!tx_ready_ms||(rx_now<tx_ready_ms+500ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
-            const bool skip=!session||!dp.txReady||!sta.vdevUp||tx_settle||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            const bool skip=!session||!dp.txReady||!sta.vdevUp||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)(session!=0),(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:0)};diag_line("EAPOL_M1_SKIP sess/ready/up/dt",sv,4);return;}
         }
         if(is_m3)m3_seen_flag=true;
@@ -365,12 +364,6 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         const int send_rc=n?send_message(session,message,n):-11;
         if(is_m1&&send_rc==0){m1_last_ms=rx_now;m1_tx_seen=dp.st.txEapol;}"""
     edits.append((rx_old,rx_new))
-    edits.append((
-        '    if(pending&&connected&&sent&&ready&&(!station_began||staFinished(sta))){',
-        '    static uint64_t first_join_ready_ms=0;\n'
-        '    if(pending&&connected&&sent&&ready&&!station_began&&!first_join_ready_ms){first_join_ready_ms=now+5000ull;}\n'
-        '    if(pending&&connected&&sent&&ready&&(!station_began||staFinished(sta))&&(station_began||now>=first_join_ready_ms)){',
-    ))
     edits.append((
         '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp){',
         '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp||what==kStaRepDisconnect){',

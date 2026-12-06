@@ -485,7 +485,7 @@ public:
     }
 
     OSString *newTransportString() const override {
-        return OSString::withCString("ADSP");
+        return OSString::withCString("SPU");
     }
 
     OSString *newProductString() const override {
@@ -613,16 +613,9 @@ public:
         bool pairsOk = pairs && setProperty("DeviceUsagePairs", pairs);
         OSSafeReleaseNULL(pairs);
         if (!pairsOk) return false;
-        if (kind == ELDEN_SENSOR_HID_ORIENT) {
-            OSDictionary *types = OSDictionary::withCapacity(1);
-            OSString *path = OSString::withCString(kEldenSpuPluginPath);
-            bool spuOk = types && path && types->setObject(kEldenSpuPluginType, path) &&
-                         setProperty("IOCFPlugInTypes", types) &&
-                         setProperty("NativeSandboxGrantProcess", kEldenSpuSandboxGrant);
-            OSSafeReleaseNULL(types);
-            OSSafeReleaseNULL(path);
-            if (!spuOk) return false;
-        }
+        /* Wave 29x12: Match UniXNU-gts7xlwifi (real-hardware 21H461 auto-rotation):
+         * Transport="SPU" without IOCFPlugInTypes/ashd so CLOrientationNotifier uses
+         * the 0x20/0x8a IOHIDEventDriver + 0xff15/0x02 8B timestamp child directly. */
         registerSensorEventDriverPersonality(kind);
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, &EldenSensorPageHid::onTick);
