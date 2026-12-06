@@ -29,10 +29,13 @@
 #define ELDEN_MOTION_DRIVER_SET_PROPERTIES 0xfffffff004af5988ULL
 #endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
@@ -317,6 +320,46 @@ static uint32_t gAccelSamples = 0;
 static uint32_t gGyroSamples = 0;
 static uint32_t gOrientDelivered = 0;
 static uint64_t gOrientLastKeepaliveMs = 0;
+static uint32_t gSpuClientLogs = 0;
+static void requestOrientReplay(void);
+static constexpr uint32_t kEldenSpuClientType = 0x61736864u; /* 'ashd' */
+static constexpr uint32_t kEldenSpuSelOpen = 4u;
+static constexpr uint32_t kEldenSpuSelClose = 5u;
+static constexpr uint32_t kEldenSpuSelCommand = 6u;
+static constexpr uint32_t kEldenSpuSelConfig = 0x20u;
+static constexpr const char *kEldenSpuPluginType = "7ACF5332-1A35-4893-87CB-BA64E1887FAE";
+static constexpr const char *kEldenSpuPluginPath = "AppleSPU.kext/PlugIns/AppleSPULib.plugin";
+static constexpr const char *kEldenSpuSandboxGrant = "backboardd,locationd,SpringBoard,sensorkitd";
+
+static int publishProductDtNode(const char *name) {
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    if (!product) return -2;
+    IORegistryEntry *existing = product->childFromPath(name, gIODTPlane);
+    if (existing) {
+        existing->release();
+        product->release();
+        return 1;
+    }
+    IOService *node = new IOService;
+    if (node && !node->init()) {
+        node->release();
+        node = nullptr;
+    }
+    if (!node) {
+        product->release();
+        return -12;
+    }
+    uint32_t n = 0;
+    while (name[n]) ++n;
+    OSData *bytes = OSData::withBytes(name, n + 1u);
+    bool ok = bytes && node->setProperty("name", bytes);
+    OSSafeReleaseNULL(bytes);
+    node->setName(name);
+    ok = ok && node->attachToParent(product, gIODTPlane);
+    node->release();
+    product->release();
+    return ok ? 0 : -5;
+}
 static uintptr_t gHookTable[222] = {};
 static uintptr_t *gOrigVptr = nullptr;
 static uint32_t gHookState = 0; /* 0=uninit, 1=init, 2=ready */
@@ -345,6 +388,41 @@ static bool installDriverIntervalHook(IOService *drv) {
 
 } // namespace
 
+/* Wave 29u: 'ashd' IOUserClient required by CoreMotion CLOrientationNotifier
+ * (AppleSPU.kext/PlugIns/AppleSPULib.plugin) on the 0x20/0x8a orientation device. */
+class EldenSensorSpuClient final : public IOUserClient {
+    OSDeclareDefaultStructors(EldenSensorSpuClient)
+public:
+    IOReturn clientClose() override {
+        terminate();
+        return kIOReturnSuccess;
+    }
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+                            IOExternalMethodDispatch *, OSObject *, void *) override {
+        if (selector != kEldenSpuSelOpen && selector != kEldenSpuSelClose &&
+            selector != kEldenSpuSelCommand && selector != kEldenSpuSelConfig) {
+            return kIOReturnUnsupported;
+        }
+        uint64_t cmd = (arguments && arguments->scalarInputCount) ? arguments->scalarInput[0] : 0;
+        if (arguments) {
+            arguments->scalarOutputCount = 0;
+            arguments->structureOutputSize = 0;
+        }
+        uint32_t n = __atomic_fetch_add(&gSpuClientLogs, 1u, __ATOMIC_RELAXED);
+        if (n < 12u) {
+            hlog("\nELDEN_MOTION_SPU selector=%u cmd=0x%llx in_bytes=%u\n",
+                 selector, (unsigned long long)cmd,
+                 arguments ? (unsigned)arguments->structureInputSize : 0u);
+        }
+        if (selector != kEldenSpuSelClose) {
+            requestOrientReplay();
+        }
+        return kIOReturnSuccess;
+    }
+};
+OSDefineMetaClassAndStructors(EldenSensorSpuClient, IOUserClient)
+
 class EldenSensorPageHid final : public IOHIDDevice {
     OSDeclareDefaultStructors(EldenSensorPageHid)
     IOTimerEventSource *timer = nullptr;
@@ -360,8 +438,28 @@ public:
 
     IOWorkLoop *getWorkLoop() const override { return loop; }
 
+    IOReturn newUserClient(task_t owner, void *security, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override {
+        if (kind != ELDEN_SENSOR_HID_ORIENT || type != kEldenSpuClientType) {
+            return IOHIDDevice::newUserClient(owner, security, type, properties, handler);
+        }
+        auto *client = new EldenSensorSpuClient;
+        if (!client) return kIOReturnNoMemory;
+        if (!client->initWithTask(owner, security, type, properties) || !client->attach(this)) {
+            client->release();
+            return kIOReturnError;
+        }
+        if (!client->start(this)) {
+            client->detach(this);
+            client->release();
+            return kIOReturnError;
+        }
+        *handler = client;
+        return kIOReturnSuccess;
+    }
+
     OSString *newTransportString() const override {
-        return OSString::withCString("SPU");
+        return OSString::withCString("ADSP");
     }
 
     OSString *newProductString() const override {
@@ -465,6 +563,16 @@ public:
         bool pairsOk = pairs && setProperty("DeviceUsagePairs", pairs);
         OSSafeReleaseNULL(pairs);
         if (!pairsOk) return false;
+        if (kind == ELDEN_SENSOR_HID_ORIENT) {
+            OSDictionary *types = OSDictionary::withCapacity(1);
+            OSString *path = OSString::withCString(kEldenSpuPluginPath);
+            bool spuOk = types && path && types->setObject(kEldenSpuPluginType, path) &&
+                         setProperty("IOCFPlugInTypes", types) &&
+                         setProperty("NativeSandboxGrantProcess", kEldenSpuSandboxGrant);
+            OSSafeReleaseNULL(types);
+            OSSafeReleaseNULL(path);
+            if (!spuOk) return false;
+        }
         registerSensorEventDriverPersonality(kind);
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, &EldenSensorPageHid::onTick);
@@ -597,6 +705,11 @@ OSDefineMetaClassAndStructors(EldenSensorPageHid, IOHIDDevice)
 
 namespace {
 static EldenSensorPageHid *gDevices[ELDEN_SENSOR_HID_COUNT] = {};
+static uint32_t gOrientReplayPending = 0;
+
+static void requestOrientReplay(void) {
+    __atomic_store_n(&gOrientReplayPending, 1u, __ATOMIC_RELEASE);
+}
 }
 
 namespace {
@@ -718,8 +831,13 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
         __atomic_store_n(&gStats[k].published, 1u, __ATOMIC_RELEASE);
         ++pubCount;
     }
-    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ts=0xff15/0x02)\n",
+    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(ashd+ts)\n",
          pubCount);
+    if (pubCount == ELDEN_SENSOR_HID_COUNT) {
+        int aNode = publishProductDtNode("accelerometer");
+        int gNode = publishProductDtNode("gyroscope");
+        hlog("\nELDEN_MOTION_HID dt-nodes accel=%d gyro=%d\n", aNode, gNode);
+    }
     return pubCount == ELDEN_SENSOR_HID_COUNT ? 0 : -19;
 }
 
@@ -749,7 +867,7 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         (void)elden_motion_rotation(&gLegacyRotation, s, 300000u, &axis);
 
         auto *dev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ACCEL], __ATOMIC_ACQUIRE);
-        if (dev && __atomic_load_n(&dev->last_hz, __ATOMIC_ACQUIRE) > 0u) (void)dev->submitSample(s);
+        if (dev) (void)dev->submitSample(s);
 
         int32_t oq16[3] = { s->q16[0], s->q16[1], s->q16[2] };
         uint8_t neg = gProducer.negate_axes[ELDEN_SENSOR_HID_ACCEL];
@@ -762,10 +880,11 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         auto *odev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE);
         if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN) {
             bool delivered = __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE) != 0;
+            bool replayReq = __atomic_exchange_n(&gOrientReplayPending, 0u, __ATOMIC_ACQ_REL) != 0;
             bool keepalive = delivered && (nowMs >= gOrientLastKeepaliveMs) &&
                              (nowMs - gOrientLastKeepaliveMs >= 5000ULL);
-            if (changed > 0 || !delivered || keepalive) {
-                if (keepalive && changed <= 0) {
+            if (changed > 0 || !delivered || keepalive || replayReq) {
+                if ((keepalive || replayReq) && changed <= 0) {
                     uint8_t clr[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
                     if (elden_sensor_hid_encode_orient(-1, mach_absolute_time(), clr)) {
                         (void)odev->submitReport(clr, sizeof(clr));
