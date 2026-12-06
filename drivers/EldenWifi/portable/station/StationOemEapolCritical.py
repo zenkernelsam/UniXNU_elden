@@ -605,8 +605,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
   uint32_t descW3 = (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift;
   uint32_t descW4 = length & 0xffffu;
   if (useExt) {
-    // Wave 29x15: Linux v7.0.14 ath12k_wifi7_dp_tx EAPOL path:
-    // 802.11 Data + LLC/SNAP at b.va[0..rawLen-1] + 104B (32B hal_tx_msdu_metadata + 72B hal_tx_msdu_ext_desc) at b.va+1536
+    // Wave 29x17: Linux v7.0.14 ath12k_wifi7_dp_tx EAPOL path (pskb_put appends 32B metadata AT TAIL +72!):
+    // 802.11 Data + LLC/SNAP at b.va[0..rawLen-1] + 104B (72B hal_tx_msdu_ext_desc @+0 + 32B hal_tx_msdu_metadata @+72) at b.va+1536
     b.va[0] = 0x08u; b.va[1] = 0x01u; b.va[2] = 0x00u; b.va[3] = 0x00u;
     for (uint32_t i = 0; i < 6u; ++i) { b.va[4u + i] = frame[i]; b.va[10u + i] = frame[6u + i]; b.va[16u + i] = frame[i]; }
     b.va[22] = 0x00u; b.va[23] = 0x00u;
@@ -616,9 +616,9 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     const uint32_t rawLen = length + 18u;
     uint8_t *ext = b.va + 1536u;
     for (uint32_t i = 0; i < 104u; ++i) ext[i] = 0u;
-    put32(ext + 0u, 0x80000100u); // ENCRYPT_FLAG(BIT8) | ENCRYPT_TYPE(0) | HOST_TX_DESC_POOL(BIT31)
-    put32(ext + 56u, uint32_t(b.bus & 0xffffffffu));
-    put32(ext + 60u, uint32_t((b.bus >> 32) & 0xffu) | (1u << 8) | (0u << 9) | (7u << 11) | ((rawLen & 0xffffu) << 16));
+    put32(ext + 24u, uint32_t(b.bus & 0xffffffffu)); // hal_tx_msdu_ext_desc.info0 = BUF_PTR_LO
+    put32(ext + 28u, uint32_t((b.bus >> 32) & 0xffu) | (1u << 8) | (0u << 9) | (7u << 11) | ((rawLen & 0xffffu) << 16));
+    put32(ext + 72u, 0x80000100u); // hal_tx_msdu_metadata.info0 @ tail +72: ENCRYPT_FLAG(BIT8) | HOST_TX_DESC_POOL(BIT31)
     descBus = b.bus + 1536u;
     descLen = 104u;
     descW2 = 1u | ((dp.bank & 0x3fu) << kDpTclBankShift); // HAL_TCL_DESC_TYPE_EXT_DESC (1)
