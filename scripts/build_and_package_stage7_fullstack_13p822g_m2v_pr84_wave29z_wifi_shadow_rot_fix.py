@@ -154,6 +154,12 @@ def patch_wrmb_shadow_v3(src_obj: Path, dst_obj: Path, out_dir: Path) -> None:
         (0xaaa9c, bytes.fromhex("7fca00f9"), bytes.fromhex("e00313aa"), "mov x0, x19"),
         (0xaaaa0, bytes.fromhex("7f9a01b9"), bytes.fromhex("1f2003d5"), "nop"),
         (0xdc118, bytes.fromhex("e1000054"), bytes.fromhex("07000014"), "b 0xdc134"),
+        # Wave 29x59: match PianoWifi Level 4-5 on SM8750+WCN7861:
+        # 1) Never re-enable Endpoint PCIe ASPM in _nwk_ath12k_pci_start (0xd8b20 -> b 0xd8b50)
+        # 2) Never advertise unserviced wake_msi=13 in QMI host_cap (0xdd304/0xdd308 -> nop)
+        (0xd8b20, bytes.fromhex("88013836"), bytes.fromhex("0c000014"), "b 0xd8b50 (disable endpoint ASPM restore)"),
+        (0xdd304, bytes.fromhex("e88f00b9"), bytes.fromhex("1f2003d5"), "nop (omit wake_msi)"),
+        (0xdd308, bytes.fromhex("f4230239"), bytes.fromhex("1f2003d5"), "nop (omit wake_msi_valid)"),
     ]
     for vaddr, old_b, new_b, desc in patches:
         foff = text_off + vaddr
