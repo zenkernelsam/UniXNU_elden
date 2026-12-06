@@ -94,7 +94,9 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28b_rtc import (
     RTC_OFFSET_SEC,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28j_ux_mega_fix import (
+    WORK as WAVE28J_WORK,
     assert_zero_fp_simd_obj,
+    sections,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28w_bt_adt_mac import (
     OUT_WIN as WAVE28W_OUT_WIN,
@@ -102,8 +104,7 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28w_bt_adt_mac impo
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28y_textfixup96_bt_kbd import (
     WORK as WAVE28Y_WORK,
-    patch_cs_text_fixup_c,
-    compile_xnu_c_object,
+    patch_bt_text_guard_h,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29t_hd_forensics4 import (
     WORK as WAVE29T_WORK,
@@ -132,6 +133,23 @@ W29X5_RULES = list(W29X2_RULES) + [
 ]
 
 
+def render_w29x5_rules_c() -> str:
+    lines = ["\tstatic const char *const w29x5_rules[] = {"]
+    for r in W29X5_RULES:
+        lines.append(f'\t\t"{r}",')
+    lines += [
+        "\t};",
+        "\tfor (unsigned wi = 0; wi < sizeof(w29x5_rules) / sizeof(w29x5_rules[0]); wi++) {",
+        "\t\tif (cs_text_fixup_count < CS_TEXT_FIXUP_MAX &&",
+        "\t\t    cs_text_fixup_parse(w29x5_rules[wi], &cs_text_fixups[cs_text_fixup_count])) {",
+        "\t\t\tcs_text_fixup_count++;",
+        "\t\t}",
+        "\t}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> None:
     print("===================================================================")
     print(" Wave 29x5: SoftKbd 343pt Height (+33%) + BT 0x2007 Local Reply")
@@ -150,16 +168,45 @@ def main() -> None:
     old_bt_ar = Path(bt_arg.split(",", 2)[2])
 
     # ------------------------------------------------------------------
-    # Step 1: Rebuild cs_text_fixup.o (60 + 13 = 73 <= 96, adds .03+3503b5c -> 343.0pt)
+    # Step 1: Rebuild ubc_subr.o (60 + 13 = 73 <= 96, adds .03+3503b5c -> 343.0pt)
     # ------------------------------------------------------------------
-    orig_cs_c = CLEAN_BT_BASE / "source/xnu/bsd/kern/cs_text_fixup.c"
-    new_cs_c = OUT / "cs_text_fixup.c"
-    new_cs_c.write_text(patch_cs_text_fixup_c(orig_cs_c.read_text(encoding="utf-8"), W29X5_RULES), encoding="utf-8")
-    new_cs_o = OUT / "cs_text_fixup.o"
-    compile_xnu_c_object("cs_text_fixup.c", new_cs_c, new_cs_o, OUT, "cs-text-fixup-w29x5")
-    assert_zero_fp_simd_obj(new_cs_o, "cs_text_fixup.o")
-    new_cs_sha = sha_file(new_cs_o)
-    print(f"[OK] Step 1 cs_text_fixup.o rebuilt (60+{len(W29X5_RULES)}={60+len(W29X5_RULES)}<=96, +3503b5c=343pt): {new_cs_sha[:12]}")
+    orig_guard_h = (WAVE28J_WORK / "kernel/EldenBtTextGuard.h").read_text(encoding="utf-8")
+    guard_h_out = OUT / "EldenBtTextGuard.h"
+    guard_h_out.write_text(patch_bt_text_guard_h(orig_guard_h), encoding="utf-8")
+
+    orig_ubc_c = (WAVE28J_WORK / "kernel/ubc_subr.c").read_text(encoding="utf-8")
+    parsed_anchor = "\tcs_text_fixup_parsed = cs_text_fixup_count;"
+    log_anchor = "if (os_atomic_inc(&cs_text_fixup_applied, relaxed) <= 16) {"
+    ubc_c_out = OUT / "ubc_subr.c"
+    ubc_c_out.write_text(
+        orig_ubc_c
+        .replace("#define CS_TEXT_FIXUP_MAX 40", "#define CS_TEXT_FIXUP_MAX 96", 1)
+        .replace(parsed_anchor, render_w29x5_rules_c() + parsed_anchor, 1)
+        .replace(log_anchor, "if (os_atomic_inc(&cs_text_fixup_applied, relaxed) <= 96) {", 1),
+        encoding="utf-8",
+    )
+    ubc_ov = json.loads((WAVE28J_WORK / "kernel/ubc_subr.overlay.json").read_text())
+    for item in ubc_ov["roots"]:
+        if item["name"].endswith("/ubc_subr.c"):
+            item["external-contents"] = str(ubc_c_out)
+        elif item["name"].endswith("/EldenBtTextGuard.h"):
+            item["external-contents"] = str(guard_h_out)
+    ubc_ov_path = OUT / "ubc_subr.overlay.json"
+    ubc_ov_path.write_text(json.dumps(ubc_ov, indent=2) + "\n")
+
+    ubc_row = json.loads((CLEAN_BT_BASE / "units/result.json").read_text())["units"]["ubc_subr"]
+    ucmd = list(ubc_row["command"])
+    new_ubc_obj = OUT / "ubc_subr.o"
+    ucmd[ucmd.index("-ivfsoverlay") + 1] = str(ubc_ov_path)
+    ucmd[ucmd.index("-o") + 1] = str(new_ubc_obj)
+    ins_u = ucmd.index("-cc1") + 1
+    ucmd = ucmd[:ins_u] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8"] + ucmd[ins_u:]
+    run(ucmd, "compile-ubc-subr-w29x5", OUT, cwd=CLEAN_BT_BASE / "units/working/ubc_subr", env=env)
+    assert sections(new_ubc_obj).get("__DATA/__mod_init_func") == sections(WAVE28J_WORK / "kernel/ubc_subr.o").get("__DATA/__mod_init_func")
+    assert_zero_fp_simd_obj(new_ubc_obj, "ubc_subr.o")
+    check_zero_fp_simd_diff(WAVE28J_WORK / "kernel/ubc_subr.o", new_ubc_obj, "ubc_subr.o")
+    new_cs_sha = sha_file(new_ubc_obj)
+    print(f"[OK] Step 1 ubc_subr.o rebuilt (60+{len(W29X5_RULES)}={60+len(W29X5_RULES)}<=96, +3503b5c=343pt): {new_cs_sha[:12]}")
 
     # ------------------------------------------------------------------
     # Step 2: Rebuild BtBridge.o -> libEldenBluetooth.a (local 0x2007 reply + 0x2001 BIT(40) clear)
@@ -209,17 +256,20 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Step 3: Relink native.macho -> Prelink 30/30 -> Entry -> J120AP ADT -> AVB
     # ------------------------------------------------------------------
+    fl_idx = w29x4_lcmd.index("-filelist")
+    w29x4_fl_lines = Path(w29x4_lcmd[fl_idx + 1]).read_text().splitlines()
+    new_fl_lines = [str(new_ubc_obj) if l.endswith("/ubc_subr.o") else l for l in w29x4_fl_lines]
+    new_fl_path = OUT / "link.filelist"
+    new_fl_path.write_text("\n".join(new_fl_lines) + "\n")
+
     lcmd = []
-    swapped_cs = 0
-    for s in w29x4_lcmd:
-        if s.endswith("/cs_text_fixup.o"):
-            lcmd.append(str(new_cs_o))
-            swapped_cs += 1
+    for i, s in enumerate(w29x4_lcmd):
+        if i == fl_idx + 1:
+            lcmd.append(str(new_fl_path))
         elif s == bt_arg:
             lcmd.append(f"-Wl,-force_load,{new_bt_ar}")
         else:
             lcmd.append(s)
-    assert swapped_cs == 1
     lcmd[lcmd.index("-o") + 1] = str(OUT / "native.macho")
     (OUT / "link-command.json").write_text(json.dumps(lcmd, indent=2) + "\n")
     run(lcmd, "native-link-w29x5", OUT, OUT)
