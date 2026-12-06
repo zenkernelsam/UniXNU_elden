@@ -49,12 +49,12 @@ def replace_once(text, old, new, label):
     return text.replace(old, new, 1)
 
 
-def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
+def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, ce_only_shadow_v3=False):
     if sha(data) != READY_SOURCE_SHA:
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
-    flush_reg = '0x08fcu' if shadow_v3 else 'kDpWbm2Sw0R2'
+    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else 'kDpWbm2Sw0R2'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
@@ -519,7 +519,24 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         '        }\n'
         '        callbacks.rx(frame,bytes);}'
     ))
-    if shadow_v3:
+    if shadow_v3 and ce_only_shadow_v3:
+        edits.append((
+            'extern "C" void elden_wifi_station_disconnect(void){',
+            'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
+            '    static const uint32_t kShadowV3[7]={\n'
+            '        0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
+            '        0x01b86400u, 0x01b88400u,\n'
+            '    };\n'
+            '    if(ab){\n'
+            '        auto *base=static_cast<uint8_t *>(ab);\n'
+            '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=7u;\n'
+            '    }\n'
+            '    return elden_wifi_station_native_start();\n'
+            '}\n'
+            'extern "C" void elden_wifi_station_disconnect(void){',
+        ))
+    elif shadow_v3:
         edits.append((
             'extern "C" void elden_wifi_station_disconnect(void){',
             'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
@@ -889,7 +906,7 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
     return text.encode()
 
 
-def ce_header(data, *, shadow_v3=False):
+def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
     if sha(data) != CE_SOURCE_SHA:
         raise ValueError('Wave 29e CE barrier patch requires the fixed donor Ce header')
     text = data.decode()
@@ -910,7 +927,7 @@ def ce_header(data, *, shadow_v3=False):
             '      0x01b86400u, 0x01b88400u,\n'
             '    };\n'
             '    for (unsigned i = 0; i < 7u; ++i) {\n'
-            '      if (address == kCeShadow[i]) { address = 0x0920u + 4u * i; break; }\n'
+            f'      if (address == kCeShadow[i]) {{ address = 0x{shadow_base:04x}u + 4u * i; break; }}\n'
             '    }\n'
             '  }\n'
             '  io.write(io.ctx, address, value);\n'

@@ -193,6 +193,150 @@ W29X7_BT_PREF_CLEAN_BLOCK = r'''
         }
         printf("ELDEN_ROT_PREFS_RESET sb_unlinked=%d\n", sb_ul);
     }
+    /* Wave 29x30: Enable com.apple.locationd.Motion Debug/Persist logging (from gts7xlwifi) */
+    {
+        static const char *const mdirs[] = {
+            "/private/var/preferences",
+            "/private/var/preferences/Logging",
+            "/private/var/preferences/Logging/Subsystems",
+        };
+        static const char mpath[] = "/private/var/preferences/Logging/Subsystems/com.apple.locationd.Motion.plist";
+        static const char mbody[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>DEFAULT-OPTIONS</key><dict><key>Level</key><dict>"
+            "<key>Enable</key><string>Debug</string><key>Persist</key><string>Debug</string></dict></dict></dict></plist>\n";
+        int merr = 0;
+        for (unsigned mi = 0; mi < 3u && !merr; ++mi) {
+            int32_t mr = 0;
+            merr = copyout(mdirs[mi], scratch, strlen(mdirs[mi]) + 1);
+            if (!merr) {
+                struct mkdir_args md = {.path = scratch, .mode = 0755};
+                merr = mkdir(p, &md, &mr);
+                if (merr == EEXIST) merr = 0;
+            }
+        }
+        if (!merr) merr = copyout(mpath, scratch, sizeof(mpath));
+        if (!merr) {
+            int32_t mfd = -1, mcr = 0;
+            struct open_args mop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            merr = open(p, &mop, &mfd);
+            if (!merr) {
+                merr = copyout(mbody, scratch + 0x200, sizeof(mbody) - 1);
+                if (!merr) {
+                    user_ssize_t mw = 0;
+                    struct write_args mwr = {.fd = mfd, .cbuf = scratch + 0x200, .nbyte = sizeof(mbody) - 1};
+                    merr = write(p, &mwr, &mw);
+                }
+                struct close_args mcl = {.fd = mfd};
+                (void)sys_close(p, &mcl, &mcr);
+            }
+        }
+        printf("ELDEN_MOTION_LOG_PLIST err=%d\n", merr);
+    }
+'''
+
+W29X30_DIAG_HELPER_BLOCK = r'''
+#include <sys/dirent.h>
+static char w29x30_dir_buf[4096];
+static char w29x30_file_buf[4096];
+static char w29x30_pick[3][256];
+
+static int w29x30_is_target_ips(const char *nm, unsigned len) {
+    if (len < 4u) return 0;
+    if (nm[len - 4u] != '.' || nm[len - 3u] != 'i' || nm[len - 2u] != 'p' || nm[len - 1u] != 's') return 0;
+    return 1;
+}
+
+static void w29x30_dump_file(const char *path) {
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = NULLVP;
+    int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+    if (err || !vp) {
+        printf("\nELDEN_DIAG_OPEN_ERR path=%s err=%d\n", path, err);
+        return;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    err = vnode_getattr(vp, &va, ctx);
+    if (!err) {
+        int len = va.va_data_size > 2048u ? 2048 : (int)va.va_data_size;
+        int resid = len;
+        err = vn_rdwr(UIO_READ, vp, w29x30_file_buf, len, 0, UIO_SYSSPACE,
+            IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        if (!err && resid >= 0 && resid <= len) {
+            len -= resid;
+            printf("\nELDEN_DIAG_FILE path=%s size=%llu head=%d\n", path, (unsigned long long)va.va_data_size, len);
+            for (int at = 0; at < len;) {
+                int n = 0;
+                while (at + n < len && n < 120 && w29x30_file_buf[at + n] != '\n') ++n;
+                if (n > 0) printf("DIAG: %.*s\n", n, w29x30_file_buf + at);
+                at += n;
+                if (at < len && w29x30_file_buf[at] == '\n') ++at;
+            }
+        }
+    }
+    vnode_close(vp, FREAD, ctx);
+}
+
+static void w29x30_scan_crashes(unsigned round) {
+    static const char *const roots[] = {
+        "/private/var/mobile/Library/Logs/CrashReporter",
+        "/private/var/root/Library/Logs/CrashReporter",
+        "/Library/Logs/DiagnosticReports",
+    };
+    vfs_context_t ctx = vfs_context_kernel();
+    unsigned picked = 0, total = 0;
+    printf("\nELDEN_DIAG_SCAN_BEGIN round=%u\n", round);
+    for (unsigned r = 0; r < 3u; ++r) {
+        vnode_t dir = NULLVP;
+        if (vnode_lookup(roots[r], 0, &dir, ctx) != 0 || !dir) continue;
+        if (vnode_vtype(dir) == VDIR) {
+            off_t off = 0;
+            int eof = 0;
+            while (!eof) {
+                uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+                if (!uio) break;
+                uio_addiov(uio, CAST_USER_ADDR_T(w29x30_dir_buf), sizeof(w29x30_dir_buf));
+                int count = 0;
+                int err = VNOP_READDIR(dir, uio, 0, &eof, &count, ctx);
+                size_t got = sizeof(w29x30_dir_buf) - (size_t)uio_resid(uio);
+                off = uio_offset(uio);
+                uio_free(uio);
+                if (err || !got) break;
+                for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
+                    const struct dirent *d = (const struct dirent *)(w29x30_dir_buf + at);
+                    if (!d->d_reclen) { eof = 1; break; }
+                    at += d->d_reclen;
+                    if (!d->d_ino || d->d_type != DT_REG) continue;
+                    ++total;
+                    if (total <= 32u) {
+                        printf("ELDEN_CRASH_FILE %s/%.*s\n", roots[r], (int)d->d_namlen, d->d_name);
+                    }
+                    if (picked < 3u && w29x30_is_target_ips(d->d_name, d->d_namlen)) {
+                        snprintf(w29x30_pick[picked], sizeof(w29x30_pick[0]), "%s/%.*s",
+                            roots[r], (int)d->d_namlen, d->d_name);
+                        ++picked;
+                    }
+                }
+            }
+        }
+        vnode_put(dir);
+    }
+    printf("ELDEN_DIAG_SCAN_END round=%u total=%u picked=%u\n", round, total, picked);
+    for (unsigned i = 0; i < picked; ++i) {
+        w29x30_dump_file(w29x30_pick[i]);
+    }
+}
+
+static void w29x30_diag_thread(void *arg, wait_result_t wr) {
+    (void)arg; (void)wr;
+    static int w29x30_chan;
+    (void)tsleep(&w29x30_chan, PWAIT, "edig1", 55 * hz);
+    w29x30_scan_crashes(1u);
+    (void)tsleep(&w29x30_chan, PWAIT, "edig2", 40 * hz);
+    w29x30_scan_crashes(2u);
+    thread_terminate(current_thread());
+}
 '''
 
 
@@ -287,16 +431,19 @@ def main() -> None:
     s2 = sta_wire.station(s1)
     s3 = sta_ready.station(s2)
     assert hashlib.sha256(s3).hexdigest() == sta_oem.READY_SOURCE_SHA
-    s4 = sta_oem.station(s3, oem_target_pdev=False, oem_tcl_v1=True, shadow_v3=True)
+    s4 = sta_oem.station(s3, oem_target_pdev=False, oem_tcl_v1=True, shadow_v3=True, ce_only_shadow_v3=True)
     assert b"EAPOL_M1_SKIP sess/ready/up/dt" in s4 and b"if(is_m1&&send_rc==0)" in s4
-    assert b"kShadowV3[16]" in s4 and b"0x01b80400u" in s4
+    assert b"kShadowV3[7]" in s4 and b"0x01b80400u" in s4
 
     dp_h_derived = sta_oem.dp_header(
         (sta_root / "upstream/WifiDp.h").read_bytes(),
-        single_pdev_bank=True, oem_index_bank=True, shadow_v3=True,
+        single_pdev_bank=True, oem_index_bank=True, shadow_v3=False,
     )
-    ce_h_derived = sta_oem.ce_header((sta_root.parent / "upstream/WifiCe.h").read_bytes(), shadow_v3=True)
-    assert b"0x0920u + 4u * i" in ce_h_derived
+    ce_h_derived = sta_oem.ce_header(
+        (sta_root.parent / "upstream/WifiCe.h").read_bytes(),
+        shadow_v3=True, shadow_base=0x08fc,
+    )
+    assert b"0x08fcu + 4u * i" in ce_h_derived
 
     sta_build_dir = OUT / "wifi_station"
     (sta_build_dir / "portable/station/upstream").mkdir(parents=True)
@@ -362,8 +509,20 @@ def main() -> None:
     end_anchor = "    elden_watchdog_policy_status=error;\n"
     i0 = wd_text.index(start_anchor) + len(start_anchor)
     i1 = wd_text.index(end_anchor, i0)
+    diag_spawn = (
+        "    {\n"
+        "        thread_t dth = THREAD_NULL;\n"
+        "        kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);\n"
+        "        if (dkr == KERN_SUCCESS && dth != THREAD_NULL) thread_deallocate(dth);\n"
+        "        printf(\"ELDEN_DIAG_THREAD_START kr=%d\\n\", (int)dkr);\n"
+        "    }\n"
+    )
     wd_out = OUT / "EldenWatchdogPolicy.inc"
-    wd_out.write_text(wd_text[:i0] + W29V_KBD_CLEAN_BLOCK + W29X7_BT_PREF_CLEAN_BLOCK + wd_text[i1:], encoding="utf-8")
+    wd_out.write_text(
+        W29X30_DIAG_HELPER_BLOCK + "\n"
+        + wd_text[:i0] + W29V_KBD_CLEAN_BLOCK + W29X7_BT_PREF_CLEAN_BLOCK + diag_spawn + wd_text[i1:],
+        encoding="utf-8",
+    )
     if (WAVE28Y_WORK / "kernel/EldenWave30eUiPayload.h").is_file():
         shutil.copy2(WAVE28Y_WORK / "kernel/EldenWave30eUiPayload.h", OUT / "EldenWave30eUiPayload.h")
 
