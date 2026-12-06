@@ -33,18 +33,19 @@ static const uint8_t kGyroDesc[] = {
     0x75,0x10,0x95,0x03,0x81,0x02,0xc0
 };
 
-/* 0x20/0x8a Device Orientation, Report 5 (10 bytes):
- *   - 7x 1-bit flags on Apple vendor page 0xff0c, usages 0x64..0x6a + 1-bit pad
+/* 0x20/0x8a Device Orientation, Report 5 (11 bytes, 2-bank per SwitchHID.h):
+ *   - Two 7x 1-bit flag banks on Apple vendor page 0xff0c, usages 0x64..0x6a (+1-bit pad each)
+ *     so alternating banks always produces a 0->1 edge without ever sending a bare zero report
  *   - AppleVendor Message physical collection (0xff00/0x23) containing one 64-bit
- *     timestamp element on page 0xff15, usage 0x02 (mach_absolute_time()).
- *   CoreMotion CLOrientationNotifier::onIohidEvent (0x194241298) requires this
- *   exact 8-byte 0xff15/0x02 child event or notifyAOO drops timestamp 0 <= 0! */
+ *     timestamp element on page 0xff15, usage 0x02 (mach_absolute_time()). */
 static const uint8_t kOrientDesc[] = {
     0x05,0x20,0x09,0x8a,0xa1,0x01,0x85,0x05,
     0x06,0x0c,0xff,0x19,0x64,0x29,0x6a,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x07,0x81,0x02,
-    0x75,0x01,0x95,0x01,0x81,0x03,
+    0x95,0x01,0x81,0x03,
+    0x19,0x64,0x29,0x6a,0x95,0x07,0x81,0x02,
+    0x95,0x01,0x81,0x03,
     0x06,0x00,0xff,0x09,0x23,0xa1,0x00,
-    0x06,0x15,0xff,0x09,0x02,0x15,0x00,0x26,0xff,0x00,0x75,0x40,0x95,0x01,0x81,0x02,
+    0x06,0x15,0xff,0x09,0x02,0x27,0xff,0xff,0xff,0x7f,0x75,0x40,0x95,0x01,0x81,0x02,
     0xc0,0xc0
 };
 
@@ -118,15 +119,17 @@ size_t elden_sensor_hid_encode_gyro(const int32_t q16[3], uint8_t out[ELDEN_SENS
     return encode_axes(ELDEN_SENSOR_REPORT_ID_GYRO, q16, out);
 }
 
-size_t elden_sensor_hid_encode_orient(int state, uint64_t mach_time,
+size_t elden_sensor_hid_encode_orient(int state, unsigned bank, uint64_t mach_time,
                                       uint8_t out[ELDEN_SENSOR_ORIENT_REPORT_BYTES])
 {
     if (!out) return 0;
-    if (state < -1 || state >= ELDEN_ORIENT_STATES) return 0;
+    if (state < 0 || state >= ELDEN_ORIENT_STATES) return 0;
     out[0] = ELDEN_SENSOR_REPORT_ID_ORIENT;
-    out[1] = (state >= 0) ? (uint8_t)(1u << (unsigned)state) : 0u;
+    out[1] = 0u;
+    out[2] = 0u;
+    out[1u + (bank & 1u)] = (uint8_t)(1u << (unsigned)state);
     for (unsigned i = 0; i < 8u; ++i) {
-        out[2u + i] = (uint8_t)((mach_time >> (8u * i)) & 0xffu);
+        out[3u + i] = (uint8_t)((mach_time >> (8u * i)) & 0xffu);
     }
     return ELDEN_SENSOR_ORIENT_REPORT_BYTES;
 }

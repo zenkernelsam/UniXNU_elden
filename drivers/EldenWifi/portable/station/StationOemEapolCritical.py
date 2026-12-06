@@ -556,6 +556,25 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             '}',
             'wave29z: shadow_reg_v3 BAR0 doorbell redirect',
         )
+    else:
+        text = replace_once(
+            text,
+            'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++dp.writes;\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++dp.writes;\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '    io.write(io.ctx, 0x3004u, 1u);\n'
+            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '  }\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'wave29x24: DP per-access PCIE_SOC_WAKE guard >= 0xFE0',
+        )
     if oem_index_bank and not single_pdev_bank:
         raise ValueError('OEM index bank requires the single-PDEV station')
     if single_pdev_bank:
@@ -884,6 +903,25 @@ def ce_header(data, *, shadow_v3=False):
             '  io.write(io.ctx, address, value);\n'
             '}',
             'wave30: CE0..CE4 shadow_reg_v3 BAR0 doorbell redirect',
+        )
+    else:
+        text = replace_once(
+            text,
+            'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++ce.writes;\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
+            '{\n'
+            '  ++ce.writes;\n'
+            '  if (address >= 0xfe0u && (io.read(io.ctx, 0x3004u) & 1u) == 0u) {\n'
+            '    io.write(io.ctx, 0x3004u, 1u);\n'
+            '    for (unsigned w = 0; w < 64u && (io.read(io.ctx, 0x3004u) & 1u) == 0u; ++w) {}\n'
+            '  }\n'
+            '  io.write(io.ctx, address, value);\n'
+            '}',
+            'wave29x24: CE per-access PCIE_SOC_WAKE guard >= 0xFE0',
         )
     text = replace_once(
         text,

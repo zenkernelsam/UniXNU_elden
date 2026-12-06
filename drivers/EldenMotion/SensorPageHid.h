@@ -26,7 +26,7 @@ enum {
 enum {
     ELDEN_SENSOR_ACCEL_REPORT_BYTES = 7,
     ELDEN_SENSOR_GYRO_REPORT_BYTES = 7,
-    ELDEN_SENSOR_ORIENT_REPORT_BYTES = 10,
+    ELDEN_SENSOR_ORIENT_REPORT_BYTES = 11,
     ELDEN_SENSOR_MAX_DESC_BYTES = 160
 };
 
@@ -64,12 +64,13 @@ int16_t elden_sensor_q16_to_milli(int32_t q16);
 size_t elden_sensor_hid_encode_accel(const int32_t q16[3], uint8_t out[ELDEN_SENSOR_ACCEL_REPORT_BYTES]);
 size_t elden_sensor_hid_encode_gyro(const int32_t q16[3], uint8_t out[ELDEN_SENSOR_GYRO_REPORT_BYTES]);
 
-/* Encode Report 5 (Device Orientation, 10B):
+/* Encode Report 5 (Device Orientation, 11B 2-bank alternating per SwitchHID.h):
  *   out[0] = 0x05
- *   out[1] = flags (0 for clear, or (1u << state) for state in 0..6)
- *   out[2..9] = little-endian 64-bit mach_absolute_time() timestamp (0xff15/0x02)
- * Pass state = -1 to encode flags = 0x00 (clear pulse before keepalive). */
-size_t elden_sensor_hid_encode_orient(int state, uint64_t mach_time,
+ *   out[1..2] = 1u << state in out[1 + (bank & 1)], 0 in the other bank
+ *   out[3..10] = little-endian 64-bit mach_absolute_time() timestamp (0xff15/0x02)
+ * Every report sets a 0->1 bit in one bank and clears the other, so IOHIDEventDriver
+ * always emits exactly one kIOHIDEventTypeOrientation + 0xff15/0x02 child (never bare). */
+size_t elden_sensor_hid_encode_orient(int state, unsigned bank, uint64_t mach_time,
                                       uint8_t out[ELDEN_SENSOR_ORIENT_REPORT_BYTES]);
 
 void elden_orient_init(EldenOrientState *s);

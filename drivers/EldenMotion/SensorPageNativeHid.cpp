@@ -308,6 +308,8 @@ static uint32_t gStopping = 0;
 static uint32_t gAccelSamples = 0;
 static uint32_t gGyroSamples = 0;
 static uint32_t gOrientDelivered = 0;
+static uint32_t gOrientBank = 0;
+static uint64_t gOrientLastTs = 0;
 static uint64_t gOrientLastKeepaliveMs = 0;
 static uint64_t gLastOrientPack = 0; /* (state << 56) | (mach_ts & ((1ULL<<56)-1)) */
 static uint32_t gSpuClientLogs = 0;
@@ -577,14 +579,18 @@ public:
             if (!__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
                 uint8_t report[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
                 uint64_t ts = mach_absolute_time();
-                if (elden_sensor_hid_encode_orient(gOrientState.state, ts, report)) {
+                if (ts <= gOrientLastTs) ts = gOrientLastTs + 1ULL;
+                uint32_t bank = __atomic_load_n(&gOrientBank, __ATOMIC_ACQUIRE) & 1u;
+                if (elden_sensor_hid_encode_orient(gOrientState.state, bank, ts, report)) {
                     IOReturn rc = self->sendLocked(report, sizeof(report));
                     if (rc == kIOReturnSuccess) {
+                        gOrientLastTs = ts;
+                        __atomic_store_n(&gOrientBank, bank ^ 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&gLastOrientPack, ((uint64_t)(uint8_t)gOrientState.state << 56) | (ts & ((1ULL << 56) - 1ULL)), __ATOMIC_RELEASE);
                         __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
                         gOrientLastKeepaliveMs = now_ms_monotonic();
-                        hlog("\nELDEN_MOTION_HID orient-initial state=%d(%s)\n",
-                             gOrientState.state, elden_orient_name(gOrientState.state));
+                        hlog("\nELDEN_MOTION_HID orient-initial state=%d(%s) bank=%u\n",
+                             gOrientState.state, elden_orient_name(gOrientState.state), bank);
                     }
                 }
             }
@@ -807,9 +813,6 @@ IOReturn EldenSensorPageHid::demandAction(OSObject *owner, void *drvObj, void *p
     }
     IOReturn rc = ((MotionSetPropertiesFn)ELDEN_MOTION_DRIVER_SET_PROPERTIES)(drv, obj);
     if (rc == kIOReturnSuccess) {
-        if (val && dev->last_hz == 0u && hz > 0u) {
-            requestOrientReplay();
-        }
         dev->last_hz = hz;
     } else if (val) {
         uint32_t prev_eff = dev->last_hz;
@@ -852,7 +855,17 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
         return -19;
     }
 
-    IOService *resource = IOService::getResourceService();
+    IOService *resource = nullptr;
+    OSDictionary *hidMatch = IOService::serviceMatching("IOHIDResource");
+    if (hidMatch) {
+        resource = IOService::waitForMatchingService(hidMatch, 5000000000ULL);
+        hidMatch->release();
+    }
+    const bool usedHidResource = (resource != nullptr);
+    if (!resource) {
+        resource = IOService::getResourceService();
+        if (resource) resource->retain();
+    }
     if (!resource) {
         hlog("\nELDEN_MOTION_HID getResourceService returned null\n");
         return -19;
@@ -873,8 +886,9 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
         __atomic_store_n(&gStats[k].published, 1u, __ATOMIC_RELEASE);
         ++pubCount;
     }
-    hlog("\nELDEN_MOTION_HID published=%u/3 accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(gts7-10b)\n",
-         pubCount);
+    resource->release();
+    hlog("\nELDEN_MOTION_HID published=%u/3 parent=%s accel=0xff00/0x03 gyro=0xff00/0x09 orient=0x20/0x8a(switch-11b-2bank)\n",
+         pubCount, usedHidResource ? "IOHIDResource" : "IOResources");
     return pubCount == ELDEN_SENSOR_HID_COUNT ? 0 : -19;
 }
 
@@ -919,33 +933,40 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         }
         uint64_t baseMs = __atomic_load_n(&gMotionFirstSampleMs, __ATOMIC_ACQUIRE);
         int changed = elden_orient_update(&gOrientState, oq16[0], oq16[1], oq16[2], nowMs);
+        if (gOrientState.state > ELDEN_ORIENT_UNKNOWN &&
+            (changed > 0 || __atomic_load_n(&gLastOrientPack, __ATOMIC_ACQUIRE) == 0ULL)) {
+            uint64_t seedTs = mach_absolute_time();
+            if (seedTs <= gOrientLastTs) seedTs = gOrientLastTs + 1ULL;
+            gOrientLastTs = seedTs;
+            __atomic_store_n(&gLastOrientPack,
+                             ((uint64_t)(uint8_t)gOrientState.state << 56) | (seedTs & ((1ULL << 56) - 1ULL)),
+                             __ATOMIC_RELEASE);
+        }
         auto *odev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE);
         if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN && baseMs != 0 && nowMs >= baseMs + 42000ULL) {
             bool delivered = __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE) != 0;
             bool replayReq = __atomic_exchange_n(&gOrientReplayPending, 0u, __ATOMIC_ACQ_REL) != 0;
             if (changed > 0 || !delivered || replayReq) {
-                if (replayReq && changed <= 0) {
-                    uint8_t clr[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
-                    if (elden_sensor_hid_encode_orient(-1, mach_absolute_time(), clr)) {
-                        (void)odev->submitReport(clr, sizeof(clr));
-                    }
-                }
                 uint8_t orep[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
                 uint64_t ots = mach_absolute_time();
-                if (elden_sensor_hid_encode_orient(gOrientState.state, ots, orep)) {
+                if (ots <= gOrientLastTs) ots = gOrientLastTs + 1ULL;
+                uint32_t bank = __atomic_load_n(&gOrientBank, __ATOMIC_ACQUIRE) & 1u;
+                if (elden_sensor_hid_encode_orient(gOrientState.state, bank, ots, orep)) {
                     IOReturn orc = odev->submitReport(orep, sizeof(orep));
                     if (orc == kIOReturnSuccess) {
+                        gOrientLastTs = ots;
+                        __atomic_store_n(&gOrientBank, bank ^ 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&gLastOrientPack, ((uint64_t)(uint8_t)gOrientState.state << 56) | (ots & ((1ULL << 56) - 1ULL)), __ATOMIC_RELEASE);
                         __atomic_store_n(&gOrientDelivered, 1u, __ATOMIC_RELEASE);
                         gOrientLastKeepaliveMs = nowMs;
                         if (changed > 0) {
-                            hlog("\nELDEN_MOTION_HID orient-change state=%d(%s) ts=%llu\n",
-                                 changed, elden_orient_name(changed), (unsigned long long)mach_absolute_time());
+                            hlog("\nELDEN_MOTION_HID orient-change state=%d(%s) bank=%u ts=%llu\n",
+                                 changed, elden_orient_name(changed), bank, (unsigned long long)ots);
                         } else if (replayReq) {
                             uint32_t rn = __atomic_fetch_add(&gOrientReplayLogs, 1u, __ATOMIC_RELAXED);
                             if (rn < 16u) {
-                                hlog("\nELDEN_MOTION_HID orient-replay state=%d(%s) sent=%u rc=%x\n",
-                                     gOrientState.state, elden_orient_name(gOrientState.state),
+                                hlog("\nELDEN_MOTION_HID orient-replay state=%d(%s) bank=%u sent=%u rc=%x\n",
+                                     gOrientState.state, elden_orient_name(gOrientState.state), bank,
                                      gStats[ELDEN_SENSOR_HID_ORIENT].sent, (unsigned)orc);
                             }
                         }
