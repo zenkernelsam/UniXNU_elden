@@ -54,11 +54,12 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
-    flush_reg = '0x08fcu' if shadow_v3 else 'kDpWbm2Sw0R2'
+    flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else 'kDpWbm2Sw0R2'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
+        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
         const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
@@ -511,14 +512,14 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         edits.append((
             'extern "C" void elden_wifi_station_disconnect(void){',
             'extern "C" int elden_wifi_shadow_v3_install(void *ab){\n'
-            '    static const uint32_t kShadowV3[9]={\n'
-            '        0x00a46000u, 0x00a370ccu, 0x00a3b04cu, 0x00a3b08cu, 0x00a370e4u,\n'
-            '        0x00a370b8u, 0x00a37010u, 0x00a3b020u, 0x00a3b0acu,\n'
+            '    static const uint32_t kShadowV3[7]={\n'
+            '        0x01b80400u, 0x01b83400u, 0x01b8340cu, 0x01b85400u, 0x01b8540cu,\n'
+            '        0x01b86400u, 0x01b88400u,\n'
             '    };\n'
             '    if(ab){\n'
             '        auto *base=static_cast<uint8_t *>(ab);\n'
             '        *reinterpret_cast<const uint32_t **>(base+0x190)=kShadowV3;\n'
-            '        *reinterpret_cast<uint32_t *>(base+0x198)=9u;\n'
+            '        *reinterpret_cast<uint32_t *>(base+0x198)=7u;\n'
             '    }\n'
             '    return elden_wifi_station_native_start();\n'
             '}\n'

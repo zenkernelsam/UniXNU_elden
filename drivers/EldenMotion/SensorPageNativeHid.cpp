@@ -318,7 +318,7 @@ static constexpr uint32_t kEldenSpuSelCommand = 6u;
 static constexpr uint32_t kEldenSpuSelConfig = 0x20u;
 static constexpr const char *kEldenSpuPluginType = "7ACF5332-1A35-4893-87CB-BA64E1887FAE";
 static constexpr const char *kEldenSpuPluginPath = "AppleSPU.kext/PlugIns/AppleSPULib.plugin";
-static constexpr const char *kEldenSpuSandboxGrant = "backboardd,locationd,SpringBoard,sensorkitd";
+static constexpr const char *kEldenSpuSandboxGrant = "backboardd,locationd,SpringBoard,sensorkitd,audiomxd";
 
 static int publishProductDtNode(const char *name) {
     IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
