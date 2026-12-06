@@ -938,11 +938,12 @@ public:
             if(!gpuWrote(request,memory,allocation))return;
             if(!tearReady(request))return;
             uint64_t rotStart=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotStart));
+            const uint64_t alignedDstBytes=(bootMapping->getLength()+4095ull)&~4095ull;
             if(elden_gpu_rotate_present_submit && elden_gpu_rotate_present_complete &&
                gopFenceIrq && fenceWakeSource && fenceTimer && &native_adreno_arm_display_watch) {
                 uint32_t outFence=0;
                 int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
-                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,&outFence);
+                    video.v_baseAddr,alignedDstBytes,video.v_rowBytes,panelWidth,panelHeight,turn,&outFence);
                 if(subRc==0 && outFence!=0) {
                     transferred=true;
                     presentPendingReq=request;
@@ -970,7 +971,7 @@ public:
                 }
             }
             int rotRc=elden_gpu_rotate_present(memory,allocation,sourceStride,width,height,
-                video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn);
+                video.v_baseAddr,alignedDstBytes,video.v_rowBytes,panelWidth,panelHeight,turn);
             if(rotRc==0) {
                 uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
                 ++gpuOfferAccepted;
