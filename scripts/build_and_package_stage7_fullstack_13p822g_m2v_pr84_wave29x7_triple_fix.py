@@ -146,7 +146,7 @@ W29X7_BT_PREF_CLEAN_BLOCK = r'''
             if (open(p, &om, &mfd) == 0) {
                 struct close_args cm = {.fd = mfd};
                 int32_t cr = 0;
-                (void)close(p, &cm, &cr);
+                (void)sys_close(p, &cm, &cr);
             } else {
                 bt_clean = 1;
                 for (unsigned bi = 0; bi < 4u; bi++) {
@@ -163,7 +163,7 @@ W29X7_BT_PREF_CLEAN_BLOCK = r'''
                     if (open(p, &oc, &cfd) == 0) {
                         struct close_args cc = {.fd = cfd};
                         int32_t cr = 0;
-                        (void)close(p, &cc, &cr);
+                        (void)sys_close(p, &cc, &cr);
                     }
                 }
             }
