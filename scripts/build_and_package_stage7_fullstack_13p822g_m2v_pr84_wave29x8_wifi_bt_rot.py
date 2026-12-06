@@ -827,6 +827,7 @@ def main() -> None:
         "sheng-gpu-addon", "ecp=4", "m2v-lazy-staging=0",
         "elden-early-wdt=1", "elden-tear-wait=1", f"erto={RTC_OFFSET_SEC}",
         "elden-ui-replay=1", "elden-frame-preview=1", "elden-buttons=1",
+        "elden-wcn-power=2",
     ])
     boot_args_bytes = len(new_args.replace("@SESSION@", "0" * 16).encode())
     assert boot_args_bytes <= 1023
