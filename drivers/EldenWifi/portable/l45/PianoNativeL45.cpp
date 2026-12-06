@@ -1,0 +1,727 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Pure native PianoWifi Level 4-5 (PBL/BHI/BHIe + MHI + QRTR + QMI WLFW)
+ * replacing Linux ath12k/mhi in WifiRuntimeMsiBinding.o for WCN7861 (17cb:110e).
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
+
+extern "C" {
+void *memset(void *, int, size_t);
+void *memcpy(void *, const void *, size_t);
+int memcmp(const void *, const void *, size_t);
+int strcmp(const char *, const char *);
+size_t strlen(const char *);
+int snprintf(char *, size_t, const char *, ...);
+int vsnprintf(char *, size_t, const char *, va_list);
+
+int elden_wifi_runtime_bind(void *consumer);
+int elden_wifi_runtime_unbind(void *consumer);
+int elden_wifi_runtime_enable_master(void);
+}
+
+#include "../../RuntimeApi.h"
+#include "../PortableApi.h"
+#include "../station/StationApi.h"
+
+/* Isolate PianoWifi's QRTR symbols from EldenPower/EldenMotion's QcomQrtr. */
+#define qcom_qrtr_init         elden_pw_qrtr_init
+#define qcom_qrtr_add_service  elden_pw_qrtr_add_service
+#define qcom_qrtr_add_client   elden_pw_qrtr_add_client
+#define qcom_qrtr_remove_port  elden_pw_qrtr_remove_port
+#define qcom_qrtr_del_client   elden_pw_qrtr_del_client
+#define qcom_qrtr_start        elden_pw_qrtr_start
+#define qcom_qrtr_receive      elden_pw_qrtr_receive
+#define qcom_qrtr_send_data    elden_pw_qrtr_send_data
+#define qcom_qrtr_find_remote  elden_pw_qrtr_find_remote
+#define qcom_qrtr_send_buffer  elden_pw_qrtr_send_buffer
+#define qcom_qrtr_poll         elden_pw_qrtr_poll
+#define qcom_qrtr_find_service elden_pw_qrtr_find_service
+#define qcom_qmi_parse         elden_pw_qmi_parse
+#define qcom_qmi_tlv           elden_pw_qmi_tlv
+#define qcom_servloc_answer    elden_pw_servloc_answer
+
+#include "upstream/WifiHw.h"
+#include "upstream/WifiMhi.h"
+#include "upstream/WifiPbl.h"
+#include "upstream/WifiChannels.h"
+#include "upstream/WifiQrtr.h"
+#include "upstream/WifiQmi.h"
+#include "upstream/WifiWlfw.h"
+
+/* Include WifiQrtr.c directly inside this TU with prefixed symbols. */
+extern "C" {
+#include "upstream/WifiQrtr.c"
+}
+
+namespace {
+
+using namespace pianowifi;
+
+constexpr uint32_t kL45ArenaBytes = 32u << 20;
+constexpr uint32_t kStaArenaBytes = 4u << 20;
+constexpr uint32_t kFwTimeoutMs = 15000u;
+constexpr uint32_t kQmiTimeoutMs = 10000u;
+
+const struct lx_platform *g_plat;
+struct nw_board g_board;
+uintptr_t g_bar_va;
+uint32_t g_bar_bytes;
+uint32_t g_consumer_tag;
+bool g_bound;
+bool g_started;
+bool g_portable_ready;
+bool g_station_native_started;
+bool g_chip_dead;
+bool g_wake_asserted;
+
+void *g_l45_cpu;
+uint64_t g_l45_bus;
+void *g_sta_cpu;
+uint64_t g_sta_bus;
+
+alignas(Arena) uint8_t g_arena_raw[sizeof(Arena)];
+alignas(MhiBoot) uint8_t g_boot_raw[sizeof(MhiBoot)];
+alignas(MhiContexts) uint8_t g_contexts_raw[sizeof(MhiContexts)];
+alignas(Ipcr) uint8_t g_ipcr_raw[sizeof(Ipcr)];
+alignas(WlfwClient) uint8_t g_client_raw[sizeof(WlfwClient)];
+QcomQrtr g_router;
+#define g_arena    (*reinterpret_cast<Arena *>(g_arena_raw))
+#define g_boot     (*reinterpret_cast<MhiBoot *>(g_boot_raw))
+#define g_contexts (*reinterpret_cast<MhiContexts *>(g_contexts_raw))
+#define g_ipcr     (*reinterpret_cast<Ipcr *>(g_ipcr_raw))
+#define g_client   (*reinterpret_cast<WlfwClient *>(g_client_raw))
+uint32_t g_wlfw_instance;
+uint32_t g_m0_events, g_m1_answers, g_qrtr_unrouted;
+uint64_t g_last_report_ms;
+struct EldenPortableStatus g_port_status;
+
+static inline void dsb_sy() { __asm__ volatile("dsb sy" ::: "memory"); }
+
+static void l45_log(int level, const char *fmt, ...)
+{
+    if (!g_plat || !g_plat->log) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    g_plat->log(level, buf);
+}
+
+static uint64_t now_ms()
+{
+    return (g_plat && g_plat->now_ms) ? g_plat->now_ms() : 0;
+}
+
+static void sleep_ms(unsigned ms)
+{
+    if (g_plat && g_plat->sleep_ms) g_plat->sleep_ms(ms);
+}
+
+static uint32_t bar_rd(void *, uint32_t off)
+{
+    if (!g_bar_va || (off & 3u) || off + 4u > g_bar_bytes) return 0xffffffffu;
+    return *reinterpret_cast<volatile uint32_t *>(g_bar_va + off);
+}
+
+static void bar_wr(void *, uint32_t off, uint32_t value)
+{
+    if (!g_bar_va || (off & 3u) || off + 4u > g_bar_bytes) return;
+    *reinterpret_cast<volatile uint32_t *>(g_bar_va + off) = value;
+    dsb_sy();
+}
+
+static uint32_t chip_read(void *, uint32_t address)
+{
+    if (address < kChipWindowStart) return bar_rd(nullptr, address);
+    bar_wr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
+    (void)bar_rd(nullptr, kChipWindowReg);
+    return bar_rd(nullptr, kChipWindowStart + (address & kChipWindowRange));
+}
+
+static void chip_write(void *, uint32_t address, uint32_t value)
+{
+    if (address < kChipWindowStart) {
+        bar_wr(nullptr, address, value);
+        return;
+    }
+    bar_wr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
+    (void)bar_rd(nullptr, kChipWindowReg);
+    bar_wr(nullptr, kChipWindowStart + (address & kChipWindowRange), value);
+}
+
+static void portable_note(void *, int level, const char *line)
+{
+    if (g_plat && g_plat->log && line) g_plat->log(level, line);
+}
+
+static MhiIo mhi_io() { return MhiIo{nullptr, bar_rd, bar_wr}; }
+static ChipIo chip_io() { return ChipIo{nullptr, chip_read, chip_write}; }
+
+static int enable_msi()
+{
+    if (!g_board.cfg_read || !g_board.cfg_write || !g_board.msi_target || !g_board.msi_cap) return -22;
+    uint32_t lo = 0, hi = 0, data = 0;
+    int rc = g_board.msi_target(&lo, &hi, &data);
+    if (rc) return rc;
+    uint32_t head = 0;
+    rc = g_board.cfg_read((int)g_board.msi_cap, 4, &head);
+    if (rc) return rc;
+    if ((head & 0xffu) != 0x05u) return -19;
+    const uint32_t ctl = head >> 16;
+    const bool is64 = (ctl & kMsiCtl64) != 0;
+    const bool has_mask = (ctl & kMsiCtlMask) != 0;
+    /* Disable MSI while programming, 1 vector (MME = 0), matching PianoWifi & Config.c */
+    const uint32_t ctl_off = ctl & ~(kMsiCtlEnable | kMsiCtlMmeMask);
+    rc = g_board.cfg_write((int)g_board.msi_cap, 4, (head & 0xffffu) | (ctl_off << 16));
+    if (rc) return rc;
+    rc = g_board.cfg_write((int)g_board.msi_cap + 4, 4, lo);
+    if (rc) return rc;
+    if (is64) {
+        rc = g_board.cfg_write((int)g_board.msi_cap + 8, 4, hi);
+        if (rc) return rc;
+    }
+    rc = g_board.cfg_write((int)g_board.msi_cap + (is64 ? 12 : 8), 2, data & 0xffffu);
+    if (rc) return rc;
+    if (has_mask) {
+        rc = g_board.cfg_write((int)g_board.msi_cap + (is64 ? 16 : 12), 4, 0);
+        if (rc) return rc;
+    }
+    const uint32_t ctl_on = ctl_off | kMsiCtlEnable;
+    rc = g_board.cfg_write((int)g_board.msi_cap, 4, (head & 0xffffu) | (ctl_on << 16));
+    if (rc) return rc;
+    l45_log(4, "ELDEN_PIANO_L45 msi=1 cap=%#x lo=%#x is64=%u", g_board.msi_cap, lo, (unsigned)is64);
+    return 0;
+}
+
+static bool wlfw_find(uint32_t *node, uint32_t *port)
+{
+    if (!qcom_qrtr_find_service(&g_router, kWlfwService, g_wlfw_instance, node, port)) return true;
+    for (uint32_t i = 0; i < g_router.remote_count; ++i) {
+        if (g_router.remote[i].service == kWlfwService) {
+            g_wlfw_instance = g_router.remote[i].instance;
+            if (node) *node = g_router.remote[i].node;
+            if (port) *port = g_router.remote[i].port;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int qrtr_send_cb(void *, const uint8_t *packet, uint32_t length)
+{
+    const MhiIo io = mhi_io();
+    for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
+        if (g_ipcr.tx[i].va == packet) return ipcrSubmitTx(g_ipcr, io, i, length) ? 0 : -1;
+    }
+    const int idx = ipcrClaimTx(g_ipcr);
+    if (idx < 0 || length > g_ipcr.tx[idx].bytes) return -1;
+    memcpy(g_ipcr.tx[idx].va, packet, length);
+    return ipcrSubmitTx(g_ipcr, io, (unsigned)idx, length) ? 0 : -1;
+}
+
+static void qrtr_rx_cb(void *, QcomQrtr *, uint32_t, uint32_t, uint32_t, const uint8_t *data, uint32_t length)
+{
+    wlfwReceive(g_client, data, length);
+}
+
+static unsigned pump_mhi(bool &stop)
+{
+    bool fatal = false;
+    const MhiIo io = mhi_io();
+    const unsigned seen = ipcrPoll(g_ipcr, g_contexts, io,
+        [&](uint32_t kind, uint32_t, uint32_t code, uint32_t length, uint8_t *va) {
+            switch (kind) {
+            case kIpcrPacket:
+                if (qcom_qrtr_receive(&g_router, va, length)) ++g_qrtr_unrouted;
+                break;
+            case kIpcrState:
+                if (code == kStateM0) {
+                    ++g_m0_events;
+                    ipcrRingAll(g_ipcr, g_contexts, io);
+                } else if (code == kStateM1) {
+                    ++g_m1_answers;
+                    mhiSetState(io, kStateM2);
+                    mhiDevWake(io, g_boot.reglen, false);
+                    mhiDevWake(io, g_boot.reglen, true);
+                } else if (code == kStateSysErr) {
+                    fatal = true;
+                }
+                break;
+            case kIpcrEe:
+                if (code == kEeRddm) fatal = true;
+                break;
+            default:
+                break;
+            }
+        });
+    if (seen) ipcrPostRx(g_ipcr, io);
+    qcom_qrtr_poll(&g_router);
+    const MhiHealth h = mhiHealth(io, g_boot.bhi);
+    if (h.dead()) fatal = true;
+    if (fatal) g_chip_dead = true;
+    stop = fatal;
+    return seen;
+}
+
+static bool start_ipcr_channel(uint32_t channel)
+{
+    const MhiIo io = mhi_io();
+    if (!ipcrStart(g_ipcr, io, channel)) return false;
+    const uint64_t began = now_ms(), deadline = began + kMhiCommandTimeoutMs;
+    unsigned rerings = 0;
+    while (now_ms() < deadline) {
+        bool stop = false;
+        pump_mhi(stop);
+        if (stop) return false;
+        const unsigned slot = (channel == kChanIpcrOut) ? 0u : 1u;
+        if (g_ipcr.started[slot]) return true;
+        const uint64_t dt = now_ms() - began;
+        if ((rerings == 0 && dt >= 250) || (rerings == 1 && dt >= 1000)) {
+            ipcrRingAll(g_ipcr, g_contexts, io);
+            ++rerings;
+        }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+static const char *map_fw_name(const char *name)
+{
+    if (!name) return nullptr;
+    if (!strcmp(name, kRegdbName)) return "regdb.bin";
+    if (!strcmp(name, kM3Name)) return "m3.bin";
+    if (!strcmp(name, kAuxUcName)) return "aux_ucode.bin";
+    if (!strcmp(name, kQdssName)) return nullptr; /* skip QDSS */
+    return "board.bin";
+}
+
+static uint8_t *wlfw_claim_cb(void *, uint32_t *capacity)
+{
+    const int idx = ipcrClaimTx(g_ipcr);
+    if (idx < 0) return nullptr;
+    *capacity = g_ipcr.tx[idx].bytes - QCOM_QRTR_HEADER;
+    return g_ipcr.tx[idx].va + QCOM_QRTR_HEADER;
+}
+
+static int wlfw_send_cb(void *, uint8_t *buffer, uint32_t length)
+{
+    uint8_t *base = buffer - QCOM_QRTR_HEADER;
+    uint32_t node = 0, port = 0;
+    if (!wlfw_find(&node, &port)) return -1;
+    for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
+        if (g_ipcr.tx[i].va == base) {
+            return qcom_qrtr_send_buffer(&g_router, base, g_ipcr.tx[i].bytes, kQrtrClientPort, node, port, length);
+        }
+    }
+    return -1;
+}
+
+static uint32_t wlfw_file_size_cb(void *, const char *name)
+{
+    const char *mapped = map_fw_name(name);
+    if (!mapped || !g_plat || !g_plat->fw_get) return 0;
+    const uint8_t *data = nullptr;
+    size_t bytes = 0;
+    if (g_plat->fw_get(mapped, &data, &bytes) != 0 || !data || !bytes) return 0;
+    return (uint32_t)bytes;
+}
+
+static int wlfw_file_read_cb(void *, const char *name, uint64_t offset, void *to, uint32_t bytes)
+{
+    const char *mapped = map_fw_name(name);
+    if (!mapped || !g_plat || !g_plat->fw_get || !to) return -1;
+    const uint8_t *data = nullptr;
+    size_t total = 0;
+    if (g_plat->fw_get(mapped, &data, &total) != 0 || !data) return -1;
+    if (offset > total || bytes > total - offset) return -1;
+    memcpy(to, data + offset, bytes);
+    return 0;
+}
+
+static uint64_t wlfw_memory_cb(void *, uint32_t bytes, uint8_t **va)
+{
+    uint64_t bus = 0;
+    uint8_t *p = arenaAlloc(g_arena, bytes, &bus);
+    if (!p) return 0;
+    if (va) *va = p;
+    return bus;
+}
+
+static void wlfw_step_cb(void *, int step, const char *what)
+{
+    l45_log(4, "ELDEN_PIANO_L45 wlfw step=%d %s", step, what ? what : "");
+}
+
+static int run_level4_and_level5()
+{
+    const MhiIo mio = mhi_io();
+    const ChipIo cio = chip_io();
+
+    /* 1. Load amss.bin from Elden firmware cache */
+    const uint8_t *amss = nullptr;
+    size_t amss_bytes = 0;
+    if (g_plat->fw_get("amss.bin", &amss, &amss_bytes) != 0 || !amss || amss_bytes <= kMhiSblBytes) {
+        l45_log(3, "ELDEN_PIANO_L45 amss.bin missing/short bytes=%llu", (unsigned long long)amss_bytes);
+        return -2;
+    }
+    FwLayout layout;
+    const uint8_t *magic2 = amss + kMhiSblBytes;
+    if (!firmwareLayoutFromMagic(magic2, (uint32_t)amss_bytes, kMhiSblBytes, layout)) {
+        l45_log(3, "ELDEN_PIANO_L45 invalid amss layout bytes=%llu", (unsigned long long)amss_bytes);
+        return -22;
+    }
+    const uint32_t segments = (layout.imageBytes + kMhiSegBytes - 1u) / kMhiSegBytes;
+    if (segments == 0 || segments > kMhiMaxSegments) return -22;
+
+    /* 2. Allocate 32 MiB contiguous DMA arena for Level 4-5 */
+    g_l45_cpu = g_plat->dma_alloc(kL45ArenaBytes, &g_l45_bus);
+    if (!g_l45_cpu || !g_l45_bus) {
+        l45_log(3, "ELDEN_PIANO_L45 dma_alloc 32MiB failed");
+        return -12;
+    }
+    g_arena = Arena{static_cast<uint8_t *>(g_l45_cpu), g_l45_bus, kL45ArenaBytes, 0};
+
+    /* 3. Stage SBL + BHIe segments + BHIe vector table */
+    uint64_t sbl_bus = 0, table_bus = 0;
+    uint8_t *sbl_va = arenaAlloc(g_arena, kMhiSblBytes, &sbl_bus);
+    if (!sbl_va) return -12;
+    memcpy(sbl_va, amss + layout.sblOffset, layout.sblBytes);
+
+    uint64_t seg_bus[kMhiMaxSegments] = {};
+    for (uint32_t i = 0; i < segments; ++i) {
+        uint8_t *sv = arenaAlloc(g_arena, kMhiSegBytes, &seg_bus[i]);
+        if (!sv) return -12;
+        const uint32_t done = i * kMhiSegBytes;
+        const uint32_t left = layout.imageBytes - done;
+        memcpy(sv, amss + layout.imageOffset + done, left < kMhiSegBytes ? left : kMhiSegBytes);
+    }
+    BhieEntry *table = reinterpret_cast<BhieEntry *>(arenaAlloc(g_arena, 4096u, &table_bus));
+    if (!table) return -12;
+    const uint32_t table_entries = bhieTable(table, 4096u / sizeof(BhieEntry), seg_bus, layout.imageBytes, kMhiSegBytes);
+    if (!table_entries) return -12;
+
+    /* 4. Open MHI registers, enable MSI + Bus Master, run chipPowerOnReset */
+    if (!mhiOpen(g_boot, mio, g_bar_bytes)) {
+        l45_log(3, "ELDEN_PIANO_L45 mhiOpen failed err=%d", (int)g_boot.error);
+        return -5;
+    }
+    int rc = enable_msi();
+    if (rc) {
+        l45_log(3, "ELDEN_PIANO_L45 enable_msi failed rc=%d", rc);
+        return rc;
+    }
+    rc = elden_wifi_runtime_enable_master();
+    if (rc) {
+        l45_log(3, "ELDEN_PIANO_L45 enable_master failed rc=%d", rc);
+        return rc;
+    }
+
+    ChipReset cr;
+    chipPowerOnReset(cio, sleep_ms, g_boot.bhi, cr);
+    l45_log(4, "ELDEN_PIANO_L45 chipReset ee=%#x mhi=%#x->%#x linkLost=%u",
+            cr.ee, cr.mhiStatusBefore, cr.mhiStatusAfter, (unsigned)cr.linkLost);
+    if (cr.linkLost) return -5;
+
+    /* 5. Plan MHI contexts + IPCR channels 20/21 before doorbell */
+    uint64_t ctx_bus = 0;
+    uint8_t *ctx_va = arenaAlloc(g_arena, kMhiContextBytes, &ctx_bus);
+    if (!ctx_va || !mhiContextsPlan(g_contexts, ctx_va, ctx_bus, kMhiContextBytes)) return -12;
+    if (!ipcrPlan(g_ipcr, g_arena, g_contexts)) return -12;
+    dsb_sy();
+
+    /* 6. BHI + BHIe firmware load to Mission Mode */
+    uint32_t phase = mhiBegin(g_boot, 0, sbl_bus, layout.sblBytes, table_bus,
+                              table_entries * (uint32_t)sizeof(BhieEntry), (uint32_t)now_ms() | 1u);
+    const uint64_t l4_start = now_ms();
+    uint64_t since = l4_start;
+    uint32_t last_phase = phase;
+    while (phase != kMhiDone && phase != kMhiFailed) {
+        if (phase == kMhiNeedContexts) {
+            dsb_sy();
+            mhiContextsProgram(g_contexts, mio, g_boot.reglen);
+            phase = mhiContextsDone(g_boot);
+        } else {
+            phase = mhiStep(g_boot);
+            if (phase != kMhiNeedContexts && phase != kMhiDone && phase != kMhiFailed) {
+                mhiEventAck(g_contexts, mio, g_boot.reglen);
+            }
+        }
+        const uint64_t t = now_ms();
+        if (phase != last_phase) {
+            l45_log(4, "ELDEN_PIANO_L45 mhi phase=%s ee=%s state=%#x ms=%llu",
+                    mhiPhaseName(phase), mhiEeName(g_boot.ee), g_boot.state, (unsigned long long)(t - l4_start));
+            last_phase = phase;
+            since = t;
+        }
+        if (t - since > kFwTimeoutMs) {
+            phase = mhiTimedOut(g_boot);
+            break;
+        }
+        sleep_ms(5);
+    }
+    if (phase != kMhiDone) {
+        l45_log(3, "ELDEN_PIANO_L45 level4 FAILED phase=%s err=%s code=%#x dbg=%#x/%#x/%#x",
+                mhiPhaseName(g_boot.failedPhase), mhiFailName(g_boot.error),
+                g_boot.errcode, g_boot.errdbg[0], g_boot.errdbg[1], g_boot.errdbg[2]);
+        return -110;
+    }
+
+    /* 7. Mission Mode: assert MHI DEV_WAKE (ch 127 = 1) ONCE, NEVER touch 0x3004! */
+    g_wake_asserted = mhiDevWake(mio, g_boot.reglen, true);
+    l45_log(4, "ELDEN_PIANO_L45 mission-mode ms=%llu devWake=%u",
+            (unsigned long long)(now_ms() - l4_start), (unsigned)g_wake_asserted);
+    if (mhiHealth(mio, g_boot.bhi).dead()) return -5;
+
+    /* 8. Level 5: IPCR channels 20/21 + QRTR + QMI WLFW (mode=1, shadow=0!) */
+    if (!ipcrOpen(g_ipcr, mio, g_boot.reglen)) return -5;
+    if (!start_ipcr_channel(kChanIpcrOut) || !start_ipcr_channel(kChanIpcrIn)) {
+        l45_log(3, "ELDEN_PIANO_L45 IPCR channel start failed");
+        return -5;
+    }
+    ipcrPostRx(g_ipcr, mio);
+    if (!ipcrRxPosted(g_ipcr)) return -5;
+
+    qcom_qrtr_init(&g_router, kQrtrLocalNode, qrtr_send_cb, nullptr);
+    if (qcom_qrtr_add_client(&g_router, kQrtrClientPort, qrtr_rx_cb, nullptr) != 0) return -12;
+
+    const uint64_t hello_from = now_ms();
+    bool died = false;
+    while (!g_router.hello_received && now_ms() - hello_from < 500u) {
+        bool stop = false;
+        pump_mhi(stop);
+        if (stop) { died = true; break; }
+        sleep_ms(2);
+    }
+    if (!g_router.hello_sent && !died) qcom_qrtr_start(&g_router);
+
+    uint32_t node = 0, port = 0;
+    uint64_t deadline = now_ms() + kQmiTimeoutMs;
+    while (!died && now_ms() < deadline) {
+        bool stop = false;
+        pump_mhi(stop);
+        if (stop) { died = true; break; }
+        if (wlfw_find(&node, &port)) break;
+        sleep_ms(5);
+    }
+    if (died || !wlfw_find(&node, &port)) {
+        l45_log(3, "ELDEN_PIANO_L45 WLFW service not announced died=%u hello=%u",
+                (unsigned)died, (unsigned)g_router.hello_received);
+        return -110;
+    }
+
+    WlfwIo wio = {};
+    wio.claim = wlfw_claim_cb;
+    wio.send = wlfw_send_cb;
+    wio.file_size = wlfw_file_size_cb;
+    wio.file_read = wlfw_file_read_cb;
+    wio.memory = wlfw_memory_cb;
+    wio.step = wlfw_step_cb;
+    if (!wlfwStart(g_client, wio, /*mode=*/1u, /*shadow=*/0u)) {
+        l45_log(3, "ELDEN_PIANO_L45 wlfwStart failed err=%s", wlfwErrorName(g_client.error));
+        return -5;
+    }
+
+    int last_step = g_client.step;
+    unsigned heard = 0;
+    deadline = now_ms() + kQmiTimeoutMs;
+    while (g_client.step != kWlfwStepDone && g_client.step != kWlfwStepStopped) {
+        bool stop = false;
+        pump_mhi(stop);
+        if (stop) { wlfwTimedOut(g_client); break; }
+        const unsigned now_heard = g_client.responses + g_client.indications;
+        if (g_client.step != last_step || now_heard != heard) {
+            last_step = g_client.step;
+            heard = now_heard;
+            deadline = now_ms() + kQmiTimeoutMs;
+            continue;
+        }
+        if (now_ms() > deadline) {
+            wlfwTimedOut(g_client);
+            break;
+        }
+        sleep_ms(2);
+    }
+    if (g_client.step != kWlfwStepDone) {
+        l45_log(3, "ELDEN_PIANO_L45 WLFW failed step=%d err=%s result=%u/%#x",
+                g_client.step, wlfwErrorName(g_client.error), g_client.result, g_client.resultError);
+        return -110;
+    }
+    l45_log(4, "ELDEN_PIANO_L45 WLFW DONE chip=%#x board=%#x fw=%#x arenaUsed=%u/%u m1=%u",
+            g_client.chipId, g_client.boardId, g_client.fwVersion,
+            g_arena.used, g_arena.bytes, g_m1_answers);
+    return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+struct nw_wifi_stats nw_wifi_stats;
+
+void nw_wifi_set_platform(const struct lx_platform *plat)
+{
+    g_plat = plat;
+}
+
+void nw_wifi_irq_mode(int) {}
+void nw_wifi_irq_pending(uint32_t) {}
+void nw_wifi_poll(void) {}
+
+unsigned nw_wifi_wait_ms(unsigned max_ms)
+{
+    return max_ms > 5u ? 5u : max_ms;
+}
+
+void nw_wifi_set_events(const struct nw_wifi_events *ev)
+{
+    elden_wifi_station_events(ev);
+}
+
+void nw_wifi_platform_shutdown(void) {}
+
+int nw_wifi_bss_count(void)
+{
+    return (int)g_port_status.bss;
+}
+
+void nw_wifi_stop(void)
+{
+    if (g_portable_ready) {
+        const uint64_t deadline = now_ms() + 1000u;
+        while (now_ms() < deadline) {
+            if (elden_wifi_portable_stop_tick(&g_consumer_tag, now_ms()) != 0) break;
+            sleep_ms(5);
+        }
+        elden_wifi_portable_disable(&g_consumer_tag);
+        g_portable_ready = false;
+    }
+    if (g_station_native_started) {
+        elden_wifi_station_native_stop();
+        g_station_native_started = false;
+    }
+    if (g_wake_asserted && g_bar_va && g_boot.reglen) {
+        mhiDevWake(mhi_io(), g_boot.reglen, false);
+        g_wake_asserted = false;
+    }
+    if (g_sta_cpu && g_plat && g_plat->dma_free) {
+        g_plat->dma_free(kStaArenaBytes, g_sta_cpu, g_sta_bus);
+        g_sta_cpu = nullptr;
+        g_sta_bus = 0;
+    }
+    if (g_l45_cpu && g_plat && g_plat->dma_free) {
+        g_plat->dma_free(kL45ArenaBytes, g_l45_cpu, g_l45_bus);
+        g_l45_cpu = nullptr;
+        g_l45_bus = 0;
+    }
+    if (g_bound) {
+        elden_wifi_runtime_unbind(&g_consumer_tag);
+        g_bound = false;
+    }
+    g_started = false;
+}
+
+int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
+{
+    if (!plat || !board || !board->bar || board->bar_len < 0x100000u) return -22;
+    g_plat = plat;
+    g_board = *board;
+    g_bar_va = reinterpret_cast<uintptr_t>(board->bar);
+    g_bar_bytes = (board->bar_len > kBar0BytesExpected) ? kBar0BytesExpected : (uint32_t)board->bar_len;
+    g_bound = false;
+    g_started = false;
+    g_portable_ready = false;
+    g_station_native_started = false;
+    g_chip_dead = false;
+    g_wake_asserted = false;
+    g_l45_cpu = nullptr; g_l45_bus = 0;
+    g_sta_cpu = nullptr; g_sta_bus = 0;
+    g_m0_events = g_m1_answers = g_qrtr_unrouted = 0;
+    g_last_report_ms = 0;
+    g_wlfw_instance = kWlfwInstanceWord;
+    memset(&nw_wifi_stats, 0, sizeof(nw_wifi_stats));
+    memset(&g_port_status, 0, sizeof(g_port_status));
+    renew(g_arena);
+    renew(g_boot);
+    renew(g_contexts);
+    renew(g_ipcr);
+    renew(g_client);
+
+    int rc = elden_wifi_runtime_bind(&g_consumer_tag);
+    if (rc) {
+        nw_wifi_stats.last_err = rc;
+        return rc;
+    }
+    g_bound = true;
+    nw_wifi_stats.stage = 2;
+
+    rc = run_level4_and_level5();
+    if (rc) {
+        nw_wifi_stats.last_err = rc;
+        nw_wifi_stop();
+        return rc;
+    }
+
+    /* Handoff to Level 6-8 (Station.cpp) with pure PianoWifi BAR0 ChipIo */
+    g_sta_cpu = g_plat->dma_alloc(kStaArenaBytes, &g_sta_bus);
+    if (!g_sta_cpu || !g_sta_bus) {
+        nw_wifi_stats.last_err = -12;
+        nw_wifi_stop();
+        return -12;
+    }
+    uint8_t mac[6] = {0x02, 0x70, 0x00, 0x00, 0x78, 0x61};
+    const uint8_t *mac_data = nullptr;
+    size_t mac_bytes = 0;
+    if (g_plat->fw_get && g_plat->fw_get("wlan_mac.bin", &mac_data, &mac_bytes) == 0 && mac_data && mac_bytes >= 6) {
+        memcpy(mac, mac_data, 6);
+    }
+    struct EldenPortableIo pio = {&g_consumer_tag, chip_read, chip_write, portable_note};
+    rc = elden_wifi_portable_prepare(&pio, g_sta_cpu, g_sta_bus, kStaArenaBytes, mac, now_ms());
+    if (rc) {
+        l45_log(3, "ELDEN_PIANO_L45 portable_prepare failed rc=%d", rc);
+        nw_wifi_stats.last_err = rc;
+        nw_wifi_stop();
+        return rc;
+    }
+    g_portable_ready = true;
+    rc = elden_wifi_station_native_start();
+    l45_log(4, "ELDEN_PIANO_L45 station_native_start rc=%d (pure PianoWifi L4-L8)", rc);
+    g_station_native_started = (rc == 0);
+    nw_wifi_stats.stage = 3;
+    g_started = true;
+    return 0;
+}
+
+int nw_wifi_step(void)
+{
+    if (!g_started || !g_portable_ready) return 0;
+    bool stop = false;
+    const unsigned mhi_ev = pump_mhi(stop);
+    const uint64_t t = now_ms();
+    const int busy = elden_wifi_portable_tick(&g_consumer_tag, t, &g_port_status);
+    if (g_port_status.step == 629) nw_wifi_stats.stage = 4;
+    nw_wifi_stats.bss_seen = g_port_status.bss;
+    nw_wifi_stats.last_err = g_port_status.error;
+    if (t - g_last_report_ms >= 1000u) {
+        g_last_report_ms = t;
+        struct EldenStationStatus st = {};
+        elden_wifi_station_counters(&st);
+        l45_log(4, "ELDEN_PORTABLE state=%d error=%d ready=%u commands=%u events=%u credits=%u wait=%u m1=%u",
+                g_port_status.step, g_port_status.error, g_port_status.ready,
+                g_port_status.commands, g_port_status.events,
+                g_port_status.credit_reports, g_port_status.credit_waits, g_m1_answers);
+        l45_log(4, "ELDEN_PORTABLE scan=%u started=%u completed=%u bss=%u mgmt=%u htt=%u CE=%u/%u/%u dropped=%u",
+                g_port_status.scans, g_port_status.started, g_port_status.completed,
+                g_port_status.bss, g_port_status.management_frames, g_port_status.htt_announced,
+                g_port_status.ce_sent, g_port_status.ce_received, g_port_status.ce_completions,
+                g_port_status.ce_dropped);
+        l45_log(4, "ELDEN_STATION stage=%d error=%d failed=%d start=%u auth=%u assoc=%u port=%u keys=%u RX=%u TX=%u EAPOL=%u/%u done=%u ack=%u",
+                st.step, st.error, st.failed_step, st.vdev_started, st.authentication, st.association,
+                st.port_open, st.keys_installed, st.rx_frames, st.tx_frames,
+                st.rx_eapol, st.tx_eapol, st.tx_completions, st.tx_acked);
+    }
+    return (busy || mhi_ev) ? 1 : 0;
+}
+
+}  // extern "C"

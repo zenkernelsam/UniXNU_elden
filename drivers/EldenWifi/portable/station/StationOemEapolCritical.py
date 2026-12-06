@@ -49,18 +49,18 @@ def replace_once(text, old, new, label):
     return text.replace(old, new, 1)
 
 
-def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, ce_only_shadow_v3=False):
+def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, ce_only_shadow_v3=False, pure_piano_l45=False):
     if sha(data) != READY_SOURCE_SHA:
         raise ValueError('OEM EAPOL critical patch requires the qualified ready object')
     send = '        const bool sent=dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);'
     critical_arg = 'f->eapol'
     flush_reg = '0x08fcu' if (shadow_v3 and not ce_only_shadow_v3) else 'kDpWbm2Sw0R2'
+    wake_line = '' if pure_piano_l45 else '        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
     replacement = f'''        // The successful station donor uses voice TID 7 on WMM peers.
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
-        if(f->eapol&&(owner_io.read(owner_io.owner,0x3004u)&1u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}}while(wt1-wt0<96000ULL);}}
-        const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
+{wake_line}        const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
         if(sent&&!f->eapol&&f->length>=14){{
@@ -212,7 +212,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
-        '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
+        ('' if pure_piano_l45 else '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n') +
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
         '         const auto &hep=link.htc.ep[link.httEndpoint];\n'
@@ -547,7 +547,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     return derive(data, READY_SOURCE_SHA, edits)
 
 
-def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=False):
+def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=False, pure_piano_l45=False):
     if sha(data) != DP_SOURCE_SHA:
         raise ValueError('OEM EAPOL critical patch requires the fixed donor Dp header')
     text = data.decode()
@@ -575,7 +575,7 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
             '}',
             'wave29z: shadow_reg_v3 BAR0 doorbell redirect',
         )
-    else:
+    elif not pure_piano_l45:
         text = replace_once(
             text,
             'inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)\n'
@@ -897,7 +897,7 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
     return text.encode()
 
 
-def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
+def ce_header(data, *, shadow_v3=False, shadow_base=0x0920, pure_piano_l45=False):
     if sha(data) != CE_SOURCE_SHA:
         raise ValueError('Wave 29e CE barrier patch requires the fixed donor Ce header')
     text = data.decode()
@@ -931,7 +931,7 @@ def ce_header(data, *, shadow_v3=False, shadow_base=0x0920):
             '}',
             'wave30: CE0..CE4 shadow_reg_v3 BAR0 doorbell redirect',
         )
-    else:
+    elif not pure_piano_l45:
         text = replace_once(
             text,
             'inline void chipWrite(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)\n'
