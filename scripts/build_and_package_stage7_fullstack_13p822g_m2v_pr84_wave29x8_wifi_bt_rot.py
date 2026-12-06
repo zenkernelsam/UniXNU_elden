@@ -61,6 +61,7 @@ sys.path[:0] = [
 from avb_guard import check_image, metadata
 from boot_formats import Fat
 from link_v91_kernel import verify_original_executables
+from replay_xnu_objects import global_symbols
 from verify_v91_assets import verify_loader
 
 from build_and_package_stage7_fullstack_12p998g_m2v_new_wave14b import (
@@ -102,6 +103,10 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28i_autorotate_tear
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28j_ux_mega_fix import (
     assert_zero_fp_simd_obj,
+    weaken_macho_defined_symbols,
+)
+from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29z_wifi_shadow_rot_fix import (
+    patch_wrmb_shadow_v3,
 )
 from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave28w_bt_adt_mac import (
     OUT_WIN as WAVE28W_OUT_WIN,
@@ -282,14 +287,16 @@ def main() -> None:
     s2 = sta_wire.station(s1)
     s3 = sta_ready.station(s2)
     assert hashlib.sha256(s3).hexdigest() == sta_oem.READY_SOURCE_SHA
-    s4 = sta_oem.station(s3, oem_target_pdev=False, oem_tcl_v1=True, shadow_v3=False)
+    s4 = sta_oem.station(s3, oem_target_pdev=False, oem_tcl_v1=True, shadow_v3=True)
     assert b"EAPOL_M1_SKIP sess/ready/up/dt" in s4 and b"if(is_m1&&send_rc==0)" in s4
+    assert b"kShadowV3[16]" in s4 and b"0x01b80400u" in s4
 
     dp_h_derived = sta_oem.dp_header(
         (sta_root / "upstream/WifiDp.h").read_bytes(),
-        single_pdev_bank=True, oem_index_bank=True, shadow_v3=False,
+        single_pdev_bank=True, oem_index_bank=True, shadow_v3=True,
     )
-    ce_h_derived = sta_oem.ce_header((sta_root.parent / "upstream/WifiCe.h").read_bytes())
+    ce_h_derived = sta_oem.ce_header((sta_root.parent / "upstream/WifiCe.h").read_bytes(), shadow_v3=True)
+    assert b"0x0920u + 4u * i" in ce_h_derived
 
     sta_build_dir = OUT / "wifi_station"
     (sta_build_dir / "portable/station/upstream").mkdir(parents=True)
@@ -330,14 +337,22 @@ def main() -> None:
     check_zero_fp_simd_diff(old_sta_obj, new_sta_obj, "Station.o")
     new_sta_sha = sha_file(new_sta_obj)
 
+    sta_defs = {n for n, v in global_symbols(new_sta_obj).items() if v[0] & 0x0E}
+    assert "_elden_wifi_shadow_v3_install" in sta_defs
+    sta_c_defs = {n for n in sta_defs if n.startswith("_elden_wifi_") and n != "_elden_wifi_shadow_v3_install"}
     pcie_ar_dir = OUT / "pcie_ar"
     pcie_ar_dir.mkdir()
     run([LLVM_AR, "x", str(old_pcie_ar)], "pcie-extract-w29x8", OUT, cwd=pcie_ar_dir)
+    wrmb_orig = OUT / "WifiRuntimeMsiBinding.orig.o"
+    shutil.copy2(pcie_ar_dir / "WifiRuntimeMsiBinding.o", wrmb_orig)
+    wrmb_weak = OUT / "WifiRuntimeMsiBinding.weak.o"
+    weaken_macho_defined_symbols(wrmb_orig, wrmb_weak, sta_defs, sta_c_defs)
+    patch_wrmb_shadow_v3(wrmb_weak, pcie_ar_dir / "WifiRuntimeMsiBinding.o", OUT)
     shutil.copy2(new_sta_obj, pcie_ar_dir / "Station.o")
     pcie_members = sorted(p.name for p in pcie_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
     new_pcie_ar = pcie_ar_dir / "libEldenPcie.a"
     run([LLVM_AR, "--format=darwin", "rcs", new_pcie_ar, *pcie_members], "pcie-ar-w29x8", OUT, cwd=pcie_ar_dir)
-    print(f"[OK] Step 2 libEldenPcie.a rebuilt (Wi-Fi M1 session guard fix, 0 FP/SIMD): {new_sta_sha[:12]}")
+    print(f"[OK] Step 2 libEldenPcie.a rebuilt (16-ring DP+CE shadow_reg_v3 + M1 guard, 0 FP/SIMD): {new_sta_sha[:12]}")
 
     # ------------------------------------------------------------------
     # Step 3: Rebuild kern_exec.o (one-shot w29x7 BT-OFF pref reset)

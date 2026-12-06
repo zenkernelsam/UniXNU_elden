@@ -934,15 +934,6 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         }
         uint64_t baseMs = __atomic_load_n(&gMotionFirstSampleMs, __ATOMIC_ACQUIRE);
         int changed = elden_orient_update(&gOrientState, oq16[0], oq16[1], oq16[2], nowMs);
-        if (gOrientState.state > ELDEN_ORIENT_UNKNOWN &&
-            (changed > 0 || __atomic_load_n(&gLastOrientPack, __ATOMIC_ACQUIRE) == 0ULL)) {
-            uint64_t seedTs = mach_absolute_time();
-            if (seedTs <= gOrientLastTs) seedTs = gOrientLastTs + 1ULL;
-            gOrientLastTs = seedTs;
-            __atomic_store_n(&gLastOrientPack,
-                             ((uint64_t)(uint8_t)gOrientState.state << 56) | (seedTs & ((1ULL << 56) - 1ULL)),
-                             __ATOMIC_RELEASE);
-        }
         auto *odev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE);
         if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN && baseMs != 0 && nowMs >= baseMs + 42000ULL) {
             bool delivered = __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE) != 0;
