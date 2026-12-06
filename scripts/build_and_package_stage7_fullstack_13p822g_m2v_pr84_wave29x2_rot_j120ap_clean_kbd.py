@@ -158,7 +158,7 @@ def align_adt_j120ap(orig_adt: bytes) -> bytes:
     # IODTPlatformExpert::getModelName() (sysctl hw.model) reads the FIRST entry of /device-tree.compatible.
     # Putting "J120AP" first makes sysctl hw.model == "J120AP" so CoreMotion selects J120 (type 62)
     # and opens our 0x20/0x8a orientation device + 'ashd' SPU user client!
-    set_prop(tree, "compatible", b"J120AP\0iPad7,1\0AppleARM\0lenovo,elden\0qcom,sm8750\0")
+    set_prop(tree, "compatible", b"J120AP\0lenovo,elden\0qcom,sm8750\0")
 
     new_adt = serialize_adt(tree)
     vtree, vend = parse_adt(new_adt, 0)
@@ -167,7 +167,7 @@ def align_adt_j120ap(orig_adt: bytes) -> bytes:
     vr = prop_dict(vtree)
     assert vc["text-fixups"] == orig_tf
     assert vc["ephemeral-storage"] == orig_eph == struct.pack("<I", 1)
-    assert vr["compatible"].startswith(b"J120AP\0iPad7,1\0")
+    assert vr["compatible"] == b"J120AP\0lenovo,elden\0qcom,sm8750\0"
     print(f"[OK] ADT /device-tree.compatible set to J120AP first ({len(adt1)}B -> {len(new_adt)}B; text-fixups & ephemeral=1 intact)")
     return new_adt
 
