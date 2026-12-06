@@ -168,9 +168,9 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x30u):0xffffffffu,
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x34u):0xffffffffu,
             bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x38u):0xffffffffu,
-            bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x3cu):0xffffffffu,link.events
+            owner_io.read(owner_io.owner,0x48u),link.events
         };
-        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cepwr_tx,9);
+        diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/mhist/ev",cepwr_tx,9);
         const uint32_t dp_ring_ro[]={
             owner_io.read(owner_io.owner,kDpIdleLinkR2),
             owner_io.read(owner_io.owner,kDpIdleLinkR2+4u),
@@ -199,11 +199,19 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    __atomic_thread_fence(__ATOMIC_RELEASE);\n'
         '#endif\n'
         '    raw_io_write(ctx,address,value);\n'
+        '}\n'
+        'static void elden_mhi_dev_wake(bool on){\n'
+        '    const uint32_t chdb=owner_io.read(owner_io.owner,0x18u);\n'
+        '    if(chdb>=0x100u&&chdb<0x10000u&&(chdb&3u)==0u){\n'
+        '        owner_io.write(owner_io.owner,chdb+8u*127u+4u,0u);\n'
+        '        owner_io.write(owner_io.owner,chdb+8u*127u,on?1u:0u);\n'
+        '    }\n'
         '}'
     ))
     edits.append((
         'prepared=1;owner_io=*io;arenaInit(arena,(uint8_t *)cpu,bus,bytes);',
         'prepared=1;owner_io=*io;raw_io_write=owner_io.write;owner_io.write=barrier_io_write;'
+        'elden_mhi_dev_wake(true);owner_io.write(owner_io.owner,0x3004u,1u);'
         'arenaInit(arena,(uint8_t *)cpu,bus,bytes);'
     ))
     edits.append((
@@ -212,6 +220,14 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     ))
     edits.append((
         '    linkRun(link,now);\n    if(link.step==kLinkHandOff){',
+        '    {const uint32_t ms=owner_io.read(owner_io.owner,0x48u),mst=(ms>>8)&0xffu;\n'
+        '     if(mst==3u||mst==4u){\n'
+        '         if(mst==3u){const uint32_t mc=owner_io.read(owner_io.owner,0x38u);owner_io.write(owner_io.owner,0x38u,(mc&~0xff02u)|(4u<<8));}\n'
+        '         elden_mhi_dev_wake(false);elden_mhi_dev_wake(true);owner_io.write(owner_io.owner,0x3004u,1u);\n'
+        '         uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));\n'
+        '         do{if(owner_io.read(owner_io.owner,0x1e04040u)==2u)break;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);\n'
+        '         static uint32_t rewake_logs;if(rewake_logs<16u){++rewake_logs;const uint32_t rv[]={rewake_logs,mst,ms,owner_io.read(owner_io.owner,0x1e04040u),owner_io.read(owner_io.owner,0x3004u)};diag_line("MHI_REWAKE n/st/mhist/scr/wake",rv,5);}\n'
+        '     }}\n'
         '    if(link.step==kLinkRxRings&&owner_io.read(owner_io.owner,0x3004u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
         '    {static uint64_t htt_stall_ms;static uint32_t htt_kick_logs;\n'
         '     if((link.step==kLinkRxRings||link.step==kLinkHttVersion)&&link.httEndpoint>0&&link.httEndpoint<int(kHtcEndpoints)){\n'
