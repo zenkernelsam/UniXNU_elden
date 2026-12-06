@@ -75,6 +75,8 @@ from build_and_package_stage7_fullstack_12p998g_m2v_new_wave14b import (
     COMPACT_FLAGS,
     TARGET_GPU_HZ,
     build_fat16_80m,
+    append_cdhashes,
+    pad8,
     check_zero_fp_simd_diff,
     run,
     sections,
@@ -127,6 +129,44 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave29x6_bt_off_fix_kbd
     WORK as WAVE29X6_WORK,
     W29X6_RULES,
 )
+
+from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave27 import (
+    unpack_ngpuadd2,
+)
+import zlib
+
+ROT_BUNDLE_DIR = EDL_WORK / "m2v-pr84-rot-20261206"
+
+
+def replace_bundle_in_ngpuadd2(base_blob: bytes, rot_dir: Path) -> bytes:
+    base_entries = unpack_ngpuadd2(base_blob)
+    files = []
+    for name, (mode, data) in base_entries.items():
+        if name.startswith("addons/NativeAdrenoMetal.bundle/"):
+            continue
+        files.append((name, mode, data))
+    bundle_dir = rot_dir / "NativeAdrenoMetal.bundle"
+    assert (bundle_dir / "_CodeSignature/CodeResources").is_file()
+    assert (bundle_dir / "gpu-build.json").is_file()
+    assert (bundle_dir / "Info.plist").is_file()
+    for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+        rel = "addons/NativeAdrenoMetal.bundle/" + path.relative_to(bundle_dir).as_posix()
+        mode = 0o755 if path.name in ("NativeAdrenoMetal", "libvulkan_freedreno.dylib") else 0o644
+        files.append((rel, mode, path.read_bytes()))
+    files.sort(key=lambda x: x[0])
+    body = b""
+    for name, mode, data in files:
+        encoded = name.encode("utf-8") + b"\0"
+        packed = zlib.compress(data, 9)
+        body += struct.pack("<IIQQ", len(encoded), mode, len(data), len(packed)) + pad8(encoded) + pad8(packed)
+    blob = b"NGPUADD2" + struct.pack("<IIQ", len(files), 0, 24 + len(body)) + body
+    unpacked = unpack_ngpuadd2(blob)
+    assert len(unpacked) == len(files)
+    for name, mode, data in files:
+        umode, udata = unpacked[name]
+        assert umode == mode and udata == data
+    return blob
+
 
 WORK = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot")
 OUT_WIN = EDL_WORK / "stage7-fullstack-13p822g-m2v-pr84-wave29x8-wifi-bt-rot-20261206"
@@ -750,6 +790,15 @@ def main() -> None:
     # Wave 29x20: Official 20B J120AP /product/product-id (required for CoreMotion J120AP type 62) + ephemeral-storage=1
     adt_bytes = align_adt_j120ap_product_id(orig_adt_bytes)
     gpuaddon_bytes = w28w_fat.read("EFI/UniXNU/Payloads/kernel.macho.gpuaddon")
+    # Wave 29x37: Repackage NativeAdrenoMetal.bundle with GPU MTLTextureDescriptor.rotation (1..4) support
+    if (ROT_BUNDLE_DIR / "trust.json").is_file():
+        rot_trust = json.loads((ROT_BUNDLE_DIR / "trust.json").read_text(encoding="utf-8"))
+        rot_cdhash = rot_trust["cdhash"]
+        if bytes.fromhex(rot_cdhash) not in trust_bytes:
+            trust_bytes = append_cdhashes(trust_bytes, [rot_cdhash])
+        assert bytes.fromhex(rot_cdhash) in trust_bytes
+        gpuaddon_bytes = replace_bundle_in_ngpuadd2(gpuaddon_bytes, ROT_BUNDLE_DIR)
+        print(f"[OK] Wave 29x37: Packaged rotated-texture NativeAdrenoMetal.bundle (cdhash={rot_cdhash}, gpuaddon={len(gpuaddon_bytes)} B)")
 
     loader_path = INPUTS / "boot-assets/EldenPayloadLoader.efi"
     data_path = STAGE6_FILES / "Payloads/data.packed"
