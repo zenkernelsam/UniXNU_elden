@@ -127,7 +127,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         const HttPeerMap *pm=httPeerMapOf(htt,link.options.vdevId,sta.bssid);
         {const uint32_t pv[]={0u,pm?pm->type:0,pm?pm->peerId:0,pm?pm->hwPeerId:0,pm?pm->astHash:0,pm?(uint32_t)pm->hasSearch:0};diag_line("TX_LMAC_PM lmac/type/pid/hwpid/hash/has",pv,6);}
         if(!dp.programmed)dpProgram(dp,{owner_io.owner,owner_io.read,owner_io.write});
-        dpTxSetupPeer(dp,{owner_io.owner,owner_io.read,owner_io.write},link.options.vdevId,kDpPdevSingle,pm);
+        dpTxSetupPeer(dp,{owner_io.owner,owner_io.read,owner_io.write},link.options.vdevId,tx_target_pdev-1u,pm);
     }'''
         else:
             tx_replace = '''    if(current&&sta.vdevUp&&!dp.txReady&&tx_target_pdev){
