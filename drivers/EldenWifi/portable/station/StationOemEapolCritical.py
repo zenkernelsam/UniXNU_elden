@@ -365,10 +365,10 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         if(is_m1&&send_rc==0){m1_last_ms=rx_now;m1_tx_seen=dp.st.txEapol;}"""
     edits.append((rx_old,rx_new))
     edits.append((
-        '    if(pending&&connected&&sent&&(!station_began||staFinished(sta))){',
+        '    if(pending&&connected&&sent&&ready&&(!station_began||staFinished(sta))){',
         '    static uint64_t first_join_ready_ms=0;\n'
-        '    if(pending&&connected&&sent&&!station_began&&!first_join_ready_ms){first_join_ready_ms=now+5000ull;}\n'
-        '    if(pending&&connected&&sent&&(!station_began||staFinished(sta))&&(station_began||now>=first_join_ready_ms)){',
+        '    if(pending&&connected&&sent&&ready&&!station_began&&!first_join_ready_ms){first_join_ready_ms=now+5000ull;}\n'
+        '    if(pending&&connected&&sent&&ready&&(!station_began||staFinished(sta))&&(station_began||now>=first_join_ready_ms)){',
     ))
     edits.append((
         '    if(what==kStaRepPeerAssocConf||what==kStaRepStartResp){',
