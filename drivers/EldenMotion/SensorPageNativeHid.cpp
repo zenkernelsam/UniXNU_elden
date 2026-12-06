@@ -835,6 +835,24 @@ extern "C" int elden_motion_native_hid_start(const EldenMotionNativeProducer *p)
          (unsigned long long)p->suid[0].high, (unsigned long long)p->suid[0].low,
          (unsigned long long)p->suid[1].high, (unsigned long long)p->suid[1].low);
 
+    /* Wave 29x35: Publish IOMFBNumLayers = {MaxNumLayers: 1} on NativeLegacyDisplay
+     * (exact gts7xlwifi/NativeLegacyDisplay.cpp:551 + ios-on-switch-lmao:6191 fix).
+     * Forces CoreAnimation to composite rotated landscape layers into layer 0 instead
+     * of detaching them to a nonexistent IOSurfaceAccelerator/overlay (black screen!). */
+    if (OSDictionary *dm = IOService::serviceMatching("NativeLegacyDisplay")) {
+        if (IOService *disp = IOService::waitForMatchingService(dm, 1000000000ULL)) {
+            OSDictionary *layers = OSDictionary::withCapacity(1);
+            OSNumber *count = OSNumber::withNumber(1ULL, 32);
+            bool ok = layers && count && layers->setObject("MaxNumLayers", count) &&
+                      disp->setProperty("IOMFBNumLayers", layers);
+            hlog("\nELDEN_DISPLAY_ONE_LAYER ok=%u\n", (unsigned)ok);
+            OSSafeReleaseNULL(count);
+            OSSafeReleaseNULL(layers);
+            disp->release();
+        }
+        dm->release();
+    }
+
     kern_return_t k1 = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     kern_return_t k2 = OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver");
     void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
