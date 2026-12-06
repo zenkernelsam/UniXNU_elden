@@ -563,10 +563,9 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
         # Keep the existing station search mode and the descriptor's VDEV ID.
         bank = 'kDpBankStation & ~kDpBankVdevCheck'
         if oem_index_bank:
-            # wave29r: restore ADDRY_EN (BIT(11)=0x0800) in TX_BANK_CONFIG
-            # (ENCAP=ETH(2) | INDEX_LOOKUP_EN(1) | ADDRY_EN(1), VDEV_ID_CHECK_EN=0)
-            # matching Ath12kWifi STA+ETH contract.
-            bank = '0x00000a04u'
+            # wave29x10: restore VDEV_ID_CHECK_EN (BIT(14)=0x4000) matching Linux v7.0.14
+            # wifi7/dp_tx.c:951-975 (ENCAP=ETH(2) | INDEX_LOOKUP_EN | ADDRY_EN | VDEV_ID_CHECK_EN)
+            bank = '0x00004a04u'
         text = replace_once(
             text,
             '  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);',

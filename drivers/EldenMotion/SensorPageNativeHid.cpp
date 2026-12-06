@@ -314,6 +314,7 @@ using MotionSetPropertiesFn = IOReturn (*)(IOService *, OSObject *);
 
 static SensorHidStats gStats[ELDEN_SENSOR_HID_COUNT] = {};
 static EldenMotionNativeProducer gProducer = {};
+static uint64_t gMotionFirstSampleMs = 0;
 static EldenOrientState gOrientState = {};
 static EldenMotionRotation gLegacyRotation = {};
 static uint32_t gStarted = 0;
@@ -564,6 +565,12 @@ public:
         }
         if (self->kind == ELDEN_SENSOR_HID_ORIENT &&
             gOrientState.state > ELDEN_ORIENT_UNKNOWN) {
+            uint64_t baseMs = __atomic_load_n(&gMotionFirstSampleMs, __ATOMIC_ACQUIRE);
+            uint64_t tickNowMs = now_ms_monotonic();
+            if (baseMs == 0 || tickNowMs < baseMs + 55000ULL) {
+                src->setTimeoutMS(200);
+                return;
+            }
             if (!__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
                 uint8_t report[ELDEN_SENSOR_ORIENT_REPORT_BYTES];
                 if (elden_sensor_hid_encode_orient(gOrientState.state, mach_absolute_time(), report)) {
@@ -922,9 +929,14 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         }
 
         uint64_t nowMs = now_ms_monotonic();
+        uint64_t zeroBase = 0;
+        if (nowMs > 0) {
+            __atomic_compare_exchange_n(&gMotionFirstSampleMs, &zeroBase, nowMs, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        uint64_t baseMs = __atomic_load_n(&gMotionFirstSampleMs, __ATOMIC_ACQUIRE);
         int changed = elden_orient_update(&gOrientState, oq16[0], oq16[1], oq16[2], nowMs);
         auto *odev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_ORIENT], __ATOMIC_ACQUIRE);
-        if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN && nowMs >= 65000ULL) {
+        if (odev && gOrientState.state > ELDEN_ORIENT_UNKNOWN && baseMs != 0 && nowMs >= baseMs + 55000ULL) {
             bool delivered = __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE) != 0;
             bool replayReq = __atomic_exchange_n(&gOrientReplayPending, 0u, __ATOMIC_ACQ_REL) != 0;
             if (changed > 0 || !delivered || replayReq) {
