@@ -129,29 +129,14 @@ static void stampEventDriver(IORegistryEntry *driver, unsigned kind) {
     if (!driver) return;
     IORegistryEntry *targets[2] = { driver, driver->getParentEntry(gIOServicePlane) };
     if (kind == ELDEN_SENSOR_HID_ORIENT) {
-        OSArray *pairs = OSArray::withCapacity(1);
-        if (pairs) {
-            OSDictionary *pair = OSDictionary::withCapacity(2);
-            OSNumber *page = OSNumber::withNumber(0x20ULL, 32);
-            OSNumber *usage = OSNumber::withNumber(0x8aULL, 32);
-            if (pair && page && usage) {
-                pair->setObject("DeviceUsagePage", page);
-                pair->setObject("DeviceUsage", usage);
-                pairs->setObject(pair);
-            }
-            OSSafeReleaseNULL(page);
-            OSSafeReleaseNULL(usage);
-            OSSafeReleaseNULL(pair);
-        }
+        /* Wave 29x13: Exact UniXNU-gts7xlwifi stampBuiltIn (keep descriptor's DeviceUsagePairs!) */
         for (unsigned i = 0; i < 2u; ++i) {
             IORegistryEntry *t = targets[i];
             if (!t) continue;
             t->setProperty("Built-In", kOSBooleanTrue);
             t->setProperty("PrimaryUsagePage", 0x20ULL, 32);
             t->setProperty("PrimaryUsage", 0x8aULL, 32);
-            if (pairs) t->setProperty("DeviceUsagePairs", pairs);
         }
-        OSSafeReleaseNULL(pairs);
         return;
     }
     const unsigned appleUsage = (kind == ELDEN_SENSOR_HID_ACCEL) ? 3u : 9u;
@@ -505,7 +490,8 @@ public:
             return *out ? kIOReturnSuccess : kIOReturnNoMemory;
         }
         uint8_t desc[ELDEN_SENSOR_MAX_DESC_BYTES];
-        size_t len = elden_sensor_hid_build_descriptor(kind, 0, desc, sizeof(desc));
+        /* Wave 29x13: Exact UniXNU-gts7xlwifi keyboard-first descriptor for orient (with_kbd_prefix=1) */
+        size_t len = elden_sensor_hid_build_descriptor(kind, 1, desc, sizeof(desc));
         if (!len) return kIOReturnBadArgument;
         *out = IOBufferMemoryDescriptor::withBytes(desc, len, kIODirectionNone);
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -601,22 +587,29 @@ public:
     bool start(IOService *provider) override {
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
-        if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
-            !setProperty("Built-In", kOSBooleanTrue) ||
-            !setProperty("VendorID", (unsigned long long)kEldenSensorVendorID, 32) ||
-            !setProperty("ProductID", (unsigned long long)sensorProductId(kind), 32) ||
-            !setProperty("PrimaryUsagePage", (unsigned long long)sensorPrimaryUsagePage(kind), 32) ||
-            !setProperty("PrimaryUsage", (unsigned long long)sensorPrimaryUsage(kind), 32)) {
-            return false;
+        if (kind == ELDEN_SENSOR_HID_ORIENT) {
+            /* Wave 29x13: Exact UniXNU-gts7xlwifi orientOnly start():
+             * only HIDDefaultBehavior=true + Built-In=true; let stock Apple keyboard
+             * personality bind IOHIDEventDriver, then stampBuiltIn sets PrimaryUsage 0x20/0x8a. */
+            if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
+                !setProperty("Built-In", kOSBooleanTrue)) {
+                return false;
+            }
+        } else {
+            if (!setProperty("HIDDefaultBehavior", kOSBooleanTrue) ||
+                !setProperty("Built-In", kOSBooleanTrue) ||
+                !setProperty("VendorID", (unsigned long long)kEldenSensorVendorID, 32) ||
+                !setProperty("ProductID", (unsigned long long)sensorProductId(kind), 32) ||
+                !setProperty("PrimaryUsagePage", (unsigned long long)sensorPrimaryUsagePage(kind), 32) ||
+                !setProperty("PrimaryUsage", (unsigned long long)sensorPrimaryUsage(kind), 32)) {
+                return false;
+            }
+            OSArray *pairs = buildDeviceUsagePairs(kind);
+            bool pairsOk = pairs && setProperty("DeviceUsagePairs", pairs);
+            OSSafeReleaseNULL(pairs);
+            if (!pairsOk) return false;
+            registerSensorEventDriverPersonality(kind);
         }
-        OSArray *pairs = buildDeviceUsagePairs(kind);
-        bool pairsOk = pairs && setProperty("DeviceUsagePairs", pairs);
-        OSSafeReleaseNULL(pairs);
-        if (!pairsOk) return false;
-        /* Wave 29x12: Match UniXNU-gts7xlwifi (real-hardware 21H461 auto-rotation):
-         * Transport="SPU" without IOCFPlugInTypes/ashd so CLOrientationNotifier uses
-         * the 0x20/0x8a IOHIDEventDriver + 0xff15/0x02 8B timestamp child directly. */
-        registerSensorEventDriverPersonality(kind);
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, &EldenSensorPageHid::onTick);
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
