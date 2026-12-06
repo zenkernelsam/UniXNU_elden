@@ -519,6 +519,10 @@ def main() -> None:
     w29x6_lcmd = json.loads((WAVE29X6_WORK / "kernel/link-command.json").read_text())
     mot_arg = next(s for s in w29x6_lcmd if "libEldenMotion.a" in s)
     old_mot_ar = Path(mot_arg.split(",", 2)[2])
+    disp_arg = next(s for s in w29x6_lcmd if "libNativeLegacyDisplay.late.a" in s)
+    old_disp_ar = Path(disp_arg.split(",", 2)[2])
+    gpu_arg = next(s for s in w29x6_lcmd if "libEldenGpu.a" in s)
+    old_gpu_ar = Path(gpu_arg.split(",", 2)[2])
     w29v_lcmd = json.loads(Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave29v-ipad71-adt-rot-wifi/kernel/link-command.json").read_text())
     pcie_arg = next(s for s in w29v_lcmd if "libEldenPcie.a" in s)
     old_pcie_ar = Path(pcie_arg.split(",", 2)[2])
@@ -720,6 +724,99 @@ def main() -> None:
     print(f"[OK] Step 3 kern_exec.o rebuilt (one-shot w29x7 BT-OFF pref reset, 0 FP/SIMD): {new_ke_sha[:12]}")
 
     # ------------------------------------------------------------------
+    # Step 3b: Rebuild libEldenGpu.a (NativeAdrenoPublish.o with async GPU A2D present submit/complete)
+    # ------------------------------------------------------------------
+    w28r_gpu_src = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28r-grand-merge/kernel/gpu_src")
+    research_dir = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/research")
+    gpu_inc = [
+        w28r_gpu_src,
+        WORKTREE / "drivers/EldenGpu",
+        WORKTREE / "drivers/EldenGpu/upstream",
+        research_dir / "Adreno740-a830",
+        research_dir / "ArmSmmu4K-night",
+        research_dir / "AdrenoPM4-night",
+        research_dir / "AdrenoFirmware-a830",
+        research_dir / "GopFramebuffer-official",
+    ]
+    gpu_after = [Path("/root/xnu-tree/bsd"), Path("/root/xnu-tree/iokit"), Path("/root/xnu-tree/libkern")]
+    old_pub_obj = OUT / "NativeAdrenoPublish.old.o"
+    old_pub_obj.write_bytes(subprocess.check_output([str(LLVM_AR), "p", str(old_gpu_ar), "NativeAdrenoPublish.o"]))
+    new_pub_obj = OUT / "NativeAdrenoPublish.o"
+    compile_cxx_cc1(
+        BASE_NATIVE, "/NativeLegacyDisplay.cpp",
+        w28r_gpu_src / "NativeAdrenoPublish.cpp", new_pub_obj,
+        gpu_inc, OUT, "gpu-publish-w29x54", after_includes=gpu_after,
+    )
+    assert sections(new_pub_obj).get("__DATA/__mod_init_func") == sections(old_pub_obj).get("__DATA/__mod_init_func")
+    assert_zero_fp_simd_obj(new_pub_obj, "NativeAdrenoPublish.o")
+    check_zero_fp_simd_diff(old_pub_obj, new_pub_obj, "NativeAdrenoPublish.o")
+    pub_syms = global_symbols(new_pub_obj)
+    assert "_elden_gpu_rotate_present_submit" in pub_syms and "_elden_gpu_rotate_present_complete" in pub_syms
+    new_pub_sha = sha_file(new_pub_obj)
+    gpu_ar_dir = OUT / "gpu_ar"
+    gpu_ar_dir.mkdir()
+    run([LLVM_AR, "x", str(old_gpu_ar)], "gpu-extract-w29x54", OUT, cwd=gpu_ar_dir)
+    shutil.copy2(new_pub_obj, gpu_ar_dir / "NativeAdrenoPublish.o")
+    gpu_members = sorted(p.name for p in gpu_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
+    new_gpu_ar = gpu_ar_dir / "libEldenGpu.a"
+    run([LLVM_AR, "--format=darwin", "rcs", new_gpu_ar, *gpu_members], "gpu-ar-w29x54", OUT, cwd=gpu_ar_dir)
+    print(f"[OK] Step 3b libEldenGpu.a rebuilt (P0-1 async A2D present submit/complete, 0 FP/SIMD): {new_pub_sha[:12]}")
+
+    # ------------------------------------------------------------------
+    # Step 3c: Rebuild libNativeLegacyDisplay.late.a (P0-1 async IRQ present + P0-2 IOMFBNumLayers=1)
+    # ------------------------------------------------------------------
+    disp_src = WORKTREE / "profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp"
+    old_disp_obj = OUT / "NativeLegacyDisplay.late.old.o"
+    old_disp_obj.write_bytes(subprocess.check_output([str(LLVM_AR), "p", str(old_disp_ar), "NativeLegacyDisplay.late.o"]))
+    cap = json.loads((BASE_NATIVE / "capture.json").read_text())
+    res = json.loads((BASE_NATIVE / "build/results.json").read_text())
+    disp_idx = next(i for i, j in enumerate(cap["jobs"]) if j["file"].endswith("/NativeLegacyDisplay.cpp"))
+    dcmd = list(res[str(disp_idx)]["command"])
+    if "-ivfsoverlay" in dcmd:
+        dvi = dcmd.index("-ivfsoverlay") + 1
+        dov = json.loads(Path(dcmd[dvi]).read_text())
+        dov["fallthrough"] = True
+        dov_p = OUT / "NativeLegacyDisplay.overlay.json"
+        dov_p.write_text(json.dumps(dov))
+        dcmd[dvi] = str(dov_p)
+    old_dsrc = next(x for x in dcmd if x.endswith("/NativeLegacyDisplay.cpp"))
+    dcmd[dcmd.index(old_dsrc)] = str(disp_src)
+    raw_disp_obj = OUT / "NativeLegacyDisplay.o"
+    new_disp_obj = OUT / "NativeLegacyDisplay.late.o"
+    dcmd[dcmd.index("-o") + 1] = str(raw_disp_obj)
+    ins_d = dcmd.index("-cc1") + 1
+    dcmd = dcmd[:ins_d] + [
+        "-I", str(WORKTREE / "profiles/v104-display-cache/sources"),
+        "-I", str(WORKTREE / "profiles/v95-fbwc-pairs/sources"),
+        "-I", str(WORKTREE / "drivers/EldenFramebuffer"),
+        "-idirafter", "/root/xnu-tree/iokit",
+        "-target-feature", "-neon", "-target-feature", "-fp-armv8",
+    ] + dcmd[ins_d:]
+    disp_cwd = CLEAN_BT_BASE / "units/working/EldenDisplayGlue"
+    if not disp_cwd.exists():
+        disp_cwd = OUT
+    run(dcmd, "display-native-compile-w29x54", OUT, cwd=disp_cwd, env=env)
+    run([
+        OBJCOPY,
+        "--remove-section=__DATA,__mod_init_func",
+        "--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp",
+        raw_disp_obj, new_disp_obj,
+    ], "display-native-late-w29x54", OUT)
+    verify_scalar_no_init(new_disp_obj, OUT, "NativeLegacyDisplay.late.o")
+    assert_zero_fp_simd_obj(new_disp_obj, "NativeLegacyDisplay.late.o")
+    check_zero_fp_simd_diff(old_disp_obj, new_disp_obj, "NativeLegacyDisplay.late.o")
+    assert b"IOMFBNumLayers" in new_disp_obj.read_bytes() and b"async=%llu irq=%llu" in new_disp_obj.read_bytes()
+    new_disp_sha = sha_file(new_disp_obj)
+    disp_ar_dir = OUT / "disp_ar"
+    disp_ar_dir.mkdir()
+    run([LLVM_AR, "x", str(old_disp_ar)], "disp-extract-w29x54", OUT, cwd=disp_ar_dir)
+    shutil.copy2(new_disp_obj, disp_ar_dir / "NativeLegacyDisplay.late.o")
+    disp_members = sorted(p.name for p in disp_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
+    new_disp_ar = disp_ar_dir / "libNativeLegacyDisplay.late.a"
+    run([LLVM_AR, "--format=darwin", "rcs", new_disp_ar, *disp_members], "disp-ar-w29x54", OUT, cwd=disp_ar_dir)
+    print(f"[OK] Step 3c libNativeLegacyDisplay.late.a rebuilt (P0-1 async IRQ + P0-2 IOMFBNumLayers=1, 0 FP/SIMD): {new_disp_sha[:12]}")
+
+    # ------------------------------------------------------------------
     # Step 4: Relink native.macho -> Prelink 30/30 -> Entry -> J120AP ADT -> AVB
     # ------------------------------------------------------------------
     fl_idx = w29x6_lcmd.index("-filelist")
@@ -734,6 +831,10 @@ def main() -> None:
             lcmd.append(str(new_fl_path))
         elif s == mot_arg:
             lcmd.append(f"-Wl,-force_load,{new_mot_ar}")
+        elif s == disp_arg:
+            lcmd.append(f"-Wl,-force_load,{new_disp_ar}")
+        elif s == gpu_arg:
+            lcmd.append(f"-Wl,-force_load,{new_gpu_ar}")
         elif "libEldenPcie.a" in s:
             lcmd.append(f"-Wl,-force_load,{new_pcie_ar}")
         else:

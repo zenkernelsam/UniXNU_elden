@@ -492,3 +492,130 @@ extern "C" int elden_gpu_rotate_present(
     }
     return kIOReturnSuccess;
 }
+
+/* Wave 29x54 (P0-1): Non-blocking A830 A2D present submit + completion check so
+ * NativeLegacyDisplay can sleep on the GPU retirement IRQ instead of spinning
+ * CPU with IODelay(10) on the Display IOWorkLoop. */
+extern "C" int elden_gpu_rotate_present_submit(
+    IOMemoryDescriptor *srcMemory,
+    uint64_t srcMapBytes,
+    uint64_t srcStride,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint64_t dstPhysical,
+    uint64_t dstMapBytes,
+    uint64_t dstStride,
+    uint32_t dstWidth,
+    uint32_t dstHeight,
+    uint32_t rotateMode,
+    uint32_t *outFence) {
+    if (outFence) *outFence = 0;
+    if (!srcMemory || !srcMapBytes || !srcStride || !srcWidth || !srcHeight ||
+        !dstPhysical || !dstMapBytes || !dstStride || !dstWidth || !dstHeight || !outFence)
+        return kIOReturnBadArgument;
+    if (rotateMode != 0u && rotateMode != 1u && rotateMode != 3u)
+        return kIOReturnBadArgument;
+    if (rotateMode == 0u) {
+        if (srcWidth != dstWidth || srcHeight != dstHeight)
+            return kIOReturnBadArgument;
+    } else {
+        if (srcWidth != dstHeight || srcHeight != dstWidth)
+            return kIOReturnBadArgument;
+    }
+    if ((srcStride & 3u) || (dstStride & 63u))
+        return kIOReturnBadArgument;
+
+    const uint32_t a2dRotate = (rotateMode == 0) ? 0u : ((rotateMode == 1) ? 3u : 1u);
+    uint32_t fence = 0;
+    uint64_t srcIova = 0;
+    unsigned srcSlot = EldenGpuRotatePresentState::kSrcSlots;
+    bool mapMiss = false;
+    bool mapEvict = false;
+    unsigned deferredMemIdx = EldenGpuRotatePresentState::kSrcSlots + 1u;
+    IOMemoryDescriptor *deferredDesc = nullptr;
+    IOReturn rc = kIOReturnSuccess;
+
+    IOLockLock(g.lock);
+    if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnNotReady;
+    }
+    rc = eldenRotatePresentEnsureInitLocked(dstPhysical, dstMapBytes);
+    if (!rc) rc = eldenRotatePresentMapSrcLocked(
+        srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
+        &deferredMemIdx, &deferredDesc);
+    if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
+        (void)g.submit->retireCompleted();
+        if (g.submit->outstanding()) {
+            const uint32_t drainFence = g.ring->lastSubmitted();
+            IOLockUnlock(g.lock);
+            if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
+                (void)gRotatePresent.memPool[deferredMemIdx].release();
+                if (deferredDesc) deferredDesc->release();
+                IOLockLock(g.lock);
+                gRotatePresent.importBusy = false;
+                IOLockUnlock(g.lock);
+            }
+            *outFence = drainFence;
+            return kIOReturnBusy;
+        }
+    }
+    if (!rc) {
+        uint32_t *ibWords = static_cast<uint32_t *>(gRotatePresent.ibMem.mapping());
+        const size_t wordCount = eldenBuildA830RotateBlitIb(
+            ibWords, srcIova, srcStride, srcWidth, srcHeight,
+            EldenGpuRotatePresentState::kDstIova, dstStride, dstWidth, dstHeight, a2dRotate);
+        __asm__ volatile("dsb sy" ::: "memory");
+        NativeAdrenoSubmitBuffer ib{gRotatePresent.ibHandle, EldenGpuRotatePresentState::kIbIova, wordCount * 4};
+        g.submit->nextPriority(0);
+        rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
+        g.submit->nextPriority(-1);
+        if (!rc) {
+            gEldenLastSubmitVm = gRotatePresent.vm->vm();
+            if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
+                gRotatePresent.slots[srcSlot].lastFence = fence;
+        }
+    }
+    IOLockUnlock(g.lock);
+
+    if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
+        (void)gRotatePresent.memPool[deferredMemIdx].release();
+        if (deferredDesc) deferredDesc->release();
+        IOLockLock(g.lock);
+        gRotatePresent.importBusy = false;
+        IOLockUnlock(g.lock);
+    }
+
+    if (rc) {
+        ++gRotatePresent.failedCount;
+        if (gRotatePresent.failedCount <= 4)
+            IOLog("ELDEN_GPU_PRESENT async submit fail mode=%u a2d_rot=%u rc=0x%x\n", rotateMode, a2dRotate, (unsigned)rc);
+        return rc;
+    }
+    ++gRotatePresent.submittedCount;
+    if (!gRotatePresent.loggedInit) {
+        gRotatePresent.loggedInit = true;
+        IOLog("\nELDEN_GPU_PRESENT ok async=1 rotate_mode=%u a2d_rot=%u src=%ux%u(stride=%llu) dst=%ux%u(stride=%llu) pa=0x%llx fence=%u\n",
+            rotateMode, a2dRotate, srcWidth, srcHeight, (unsigned long long)srcStride,
+            dstWidth, dstHeight, (unsigned long long)dstStride, (unsigned long long)dstPhysical, fence);
+    }
+    *outFence = fence;
+    return kIOReturnSuccess;
+}
+
+extern "C" int elden_gpu_rotate_present_complete(uint32_t fence) {
+    if (!fence) return kIOReturnBadArgument;
+    if (eldenRingFencePending(fence)) return kIOReturnNotReady;
+    if (g.ring->poisoned()) {
+        IOLockLock(g.lock);
+        IOReturn rc = g.submit->wait(fence, &g.clock, 0);
+        IOLockUnlock(g.lock);
+        return rc;
+    }
+    if (IOLockTryLock(g.lock)) {
+        IOReturn rc = g.submit->wait(fence, &g.clock, 0);
+        IOLockUnlock(g.lock);
+        return rc;
+    }
+    return kIOReturnSuccess;
+}

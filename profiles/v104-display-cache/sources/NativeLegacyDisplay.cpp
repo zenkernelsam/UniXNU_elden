@@ -81,6 +81,10 @@ extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_imp
 extern "C" int elden_gpu_rotate_present(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
     uint32_t srcWidth,uint32_t srcHeight,uint64_t dstPhysical,uint64_t dstBytes,uint64_t dstStride,
     uint32_t dstWidth,uint32_t dstHeight,unsigned rotateMode) __attribute__((weak_import));
+extern "C" int elden_gpu_rotate_present_submit(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
+    uint32_t srcWidth,uint32_t srcHeight,uint64_t dstPhysical,uint64_t dstBytes,uint64_t dstStride,
+    uint32_t dstWidth,uint32_t dstHeight,unsigned rotateMode,uint32_t *outFence) __attribute__((weak_import));
+extern "C" int elden_gpu_rotate_present_complete(uint32_t fence) __attribute__((weak_import));
 
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
@@ -226,6 +230,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t fenceWaitUsTotal=0,fenceSlowCount=0,fenceTimeoutForced=0;
     uint32_t fenceWaitUsMax=0;
     uint64_t fenceReportCount=0;
+    // Wave 29x54 (P0-1): Async GPU A2D present retirement state (zero IODelay CPU spin).
+    const OriginalLegacySwapRequest *presentPendingReq=nullptr;
+    uint32_t presentFence=0;
+    uint64_t presentStartTicks=0,presentLength=0,presentSinceAbs=0;
+    uint64_t presentAsyncCount=0,presentIrqWakes=0,presentTimerWakes=0,presentTimeouts=0;
 
     static uint64_t nowUs() {
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000ull;
@@ -478,7 +487,76 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         mdpLineWaiter.waitBeforePresent(nullptr,elden_mdp::kShortSpinMaxTicks);
         return true;
     }
+    void finishAsyncPresent(const OriginalLegacySwapRequest *request,uint64_t length,uint64_t rotStart) {
+        uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
+        ++gpuOfferAccepted;
+        ++presentAsyncCount;
+        if(gpuOfferAccepted==1 || gpuOfferAccepted==4 || gpuOfferAccepted==8 || gpuOfferAccepted==16 || gpuOfferAccepted==32 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
+            IOLog("\nELDEN_DISPLAY gpu_present accepted=%llu declined=%llu early_retires=%llu early_fail=%llu async=%llu irq=%llu timer=%llu to=%llu\n",
+                gpuOfferAccepted,gpuOfferDeclined,native_legacy_early_retires,native_legacy_early_failures,
+                presentAsyncCount,presentIrqWakes,presentTimerWakes,presentTimeouts);
+        if(gpuOfferAccepted<=8 || (gpuOfferAccepted%64)==0)
+            IOLog("\nELDEN_DISPLAY GPU copy bytes=%llu ticks=%llu status=0 async=1\n",length,rotEnd-rotStart);
+        shadowValid=false;
+        const uint64_t doneAbs=mach_absolute_time();
+        if(dispPacingReady) {
+            uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
+            dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
+            (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
+            if(gpuOfferAccepted==1 || gpuOfferAccepted==16 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
+                logPacingStats("present");
+        }
+        native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+        if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
+           vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
+            latchRequest=request;
+            latchStart=doneAbs;
+            latchTarget=vsyncNext;
+            armLatchTimer(true);
+        } else {
+            if(gopVsyncPll && !vsyncPllAnchor)vsyncPllAnchor=doneAbs;
+            ++latchDirectRetires;
+            finishTransfer(request);
+        }
+    }
+    void presentCompleteTick(bool fromIrq) {
+        if(!presentPendingReq)return;
+        if(fromIrq) {
+            if(fenceTimer)fenceTimer->cancelTimeout();
+            fenceWatchArmed=false;
+            ++presentIrqWakes;
+        } else {
+            if(fenceWatchArmed) {
+                fenceWatchArmed=false;
+                if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+            }
+            ++presentTimerWakes;
+        }
+        int crc=elden_gpu_rotate_present_complete ? elden_gpu_rotate_present_complete(presentFence) : kIOReturnSuccess;
+        if(crc==kIOReturnNotReady) {
+            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-presentSinceAbs,&ns);
+            if(ns<200000000ull) {
+                if(fenceWakeSource && &native_adreno_arm_display_watch) {
+                    fenceWatchArmed=true;
+                    native_adreno_arm_display_watch(0,0,presentFence,false);
+                }
+                if(fenceTimer)fenceTimer->setTimeoutUS(2000);
+                return;
+            }
+            ++presentTimeouts;
+        }
+        const OriginalLegacySwapRequest *req=presentPendingReq;
+        const uint64_t len=presentLength;
+        const uint64_t rstart=presentStartTicks;
+        presentPendingReq=nullptr;
+        presentFence=0;
+        finishAsyncPresent(req,len,rstart);
+    }
     void fenceTick(bool fromIrq) {
+        if(presentPendingReq) {
+            presentCompleteTick(fromIrq);
+            return;
+        }
         if(!fenceFor)return;
         if(fromIrq) {
             if(fenceTimer)fenceTimer->cancelTimeout();
@@ -553,6 +631,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             OSSafeReleaseNULL(latchTimer);
         }
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+        presentPendingReq=nullptr;presentFence=0;
         e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;e1Flags=0;
         latchRequest=nullptr;vsyncPllAnchor=0;latchCoarseWake=false;
     }
@@ -749,6 +828,18 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        // Wave 29x54 (P0-2): Publish IOMFBNumLayers={MaxNumLayers:1} BEFORE IOService::registerService()
+        // so backboardd never races with SensorPageNativeHid's async waitForMatchingService.
+        if(primary) {
+            if(OSDictionary *nl=OSDictionary::withCapacity(1)) {
+                if(OSNumber *one=OSNumber::withNumber(1ULL,32)) {
+                    nl->setObject("MaxNumLayers",one);
+                    one->release();
+                }
+                setProperty("IOMFBNumLayers",nl);
+                nl->release();
+            }
+        }
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}
@@ -847,6 +938,37 @@ public:
             if(!gpuWrote(request,memory,allocation))return;
             if(!tearReady(request))return;
             uint64_t rotStart=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotStart));
+            if(elden_gpu_rotate_present_submit && elden_gpu_rotate_present_complete &&
+               gopFenceIrq && fenceWakeSource && fenceTimer && &native_adreno_arm_display_watch) {
+                uint32_t outFence=0;
+                int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
+                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,&outFence);
+                if(subRc==0 && outFence!=0) {
+                    transferred=true;
+                    presentPendingReq=request;
+                    presentFence=outFence;
+                    presentStartTicks=rotStart;
+                    presentLength=length;
+                    presentSinceAbs=mach_absolute_time();
+                    if(elden_gpu_rotate_present_complete(outFence)==kIOReturnSuccess) {
+                        presentPendingReq=nullptr;
+                        presentFence=0;
+                        finishAsyncPresent(request,length,rotStart);
+                    } else {
+                        fenceWatchArmed=true;
+                        native_adreno_arm_display_watch(0,0,outFence,false);
+                        fenceTimer->setTimeoutUS(2000);
+                    }
+                    return;
+                }
+                if(subRc==kIOReturnBusy && outFence!=0) {
+                    fenceFor=request;
+                    fenceWatchArmed=true;
+                    native_adreno_arm_display_watch(0,0,outFence,false);
+                    fenceTimer->setTimeoutUS(1000);
+                    return;
+                }
+            }
             int rotRc=elden_gpu_rotate_present(memory,allocation,sourceStride,width,height,
                 video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn);
             if(rotRc==0) {
