@@ -59,9 +59,9 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
         if(f->eapol&&owner_io.read(owner_io.owner,0x3004u)==0u){{owner_io.write(owner_io.owner,0x3004u,1u);}}
-        const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg});
+        const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
-        if(sent)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
+        if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);
         if(sent&&!f->eapol&&f->length>=14){{
             static unsigned en0_tx_log,en0_tx_arp,en0_tx_v6;
             const uint32_t et=(((uint32_t)f->bytes[12])<<8)|f->bytes[13];
@@ -96,8 +96,19 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
         }}'''
     edits = [(send, replacement)]
     edits.append((
-        '        if(sent)netQueuePop(tx_queue,true);unlock();if(!sent)return;',
-        '        if(sent){const bool was_eapol=f->eapol;netQueuePop(tx_queue,true);unlock();if(was_eapol)return;}else{unlock();return;}',
+        'static void transmit(){\n    for(unsigned budget=0;budget<16;budget++){',
+        'static void transmit(){\n    bool any_sent=false;\n    for(unsigned budget=0;budget<4;budget++){',
+    ))
+    edits.append((
+        '        if(!f){unlock();return;}',
+        '        if(!f){unlock();break;}',
+    ))
+    edits.append((
+        '        if(sent)netQueuePop(tx_queue,true);unlock();if(!sent)return;\n    }\n}',
+        '        if(sent){const bool was_eapol=f->eapol;if(!was_eapol)any_sent=true;netQueuePop(tx_queue,true);unlock();if(was_eapol)return;}else{unlock();break;}\n'
+        '    }\n'
+        '    if(any_sent){dpFlushTx(dp,{owner_io.owner,owner_io.read,owner_io.write});(void)owner_io.read(owner_io.owner,kDpWbm2Sw0R2);}\n'
+        '}',
     ))
     edits.append((
         '        if(f->eapol&&live&&!dp.txReady){unlock();return;}',
@@ -284,7 +295,25 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False):
     ))
     edits.append((
         '    dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);',
-        '    rx_now=now;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else tx_ready_ms=0;{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){const uint32_t av[]={bi,txAge[bi],dp.st.txFrames,dp.st.txCompletions};diag_line("TX_SLOT_AGED bi/age/txF/txC",av,4);}}else txAge[bi]=0;}dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);}'
+        '    rx_now=now;static bool aged_snap_logged;if(dp.txReady&&sta.vdevUp){if(!tx_ready_ms)tx_ready_ms=now;}else{tx_ready_ms=0;aged_snap_logged=false;}'
+        '{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){'
+        'const uint32_t av[]={bi,txAge[bi],dp.st.txFrames,dp.st.txCompletions};diag_line("TX_SLOT_AGED bi/age/txF/txC",av,4);'
+        'if(bi==0u&&!aged_snap_logged){aged_snap_logged=true;'
+        'const uint32_t ts[]={dp.tcl.ours,dp.tcl.theirs?*dp.tcl.theirs:0xffffffffu,dp.txComp.ours,dp.txComp.theirs?*dp.txComp.theirs:0xffffffffu,'
+        'owner_io.read(owner_io.owner,dp.tcl.r2),owner_io.read(owner_io.owner,dp.tcl.r2+4u),'
+        'owner_io.read(owner_io.owner,dp.txComp.r2),owner_io.read(owner_io.owner,dp.txComp.r2+4u)};'
+        'diag_line("TCL_STALL tclO/tclT/wbmO/wbmT/tclH/tclP/wbmH/wbmP",ts,8);'
+        'const uint32_t bhi=owner_io.read(owner_io.owner,0x28u);'
+        'const uint32_t cp[]={owner_io.read(owner_io.owner,0x1e04040u),owner_io.read(owner_io.owner,0x3004u),owner_io.read(owner_io.owner,0x3278u),'
+        'bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x28u):0xffffffffu,bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x30u):0xffffffffu,'
+        'bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x34u):0xffffffffu,bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x38u):0xffffffffu,'
+        'bhi<0x10000u?owner_io.read(owner_io.owner,bhi+0x3cu):0xffffffffu,link.events};'
+        'diag_line("CEPWR_TX scratch/wake/win/ee/err/d1/d2/d3/ev",cp,9);'
+        'const uint32_t dr[]={owner_io.read(owner_io.owner,kDpIdleLinkR2),owner_io.read(owner_io.owner,kDpIdleLinkR2+4u),'
+        'owner_io.read(owner_io.owner,kDpSw2WbmR2),owner_io.read(owner_io.owner,kDpSw2WbmR2+4u),'
+        'owner_io.read(owner_io.owner,kUnitTcl),owner_io.read(owner_io.owner,kUnitWbm)};'
+        'diag_line("DP_RING_RO idlH/idlT/s2wH/s2wT/tcl0/wbm0",dr,6);}'
+        '}}else txAge[bi]=0;}dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);}'
     ))
     rx_old="""        uint8_t message[PIANO_WIFI_8021X_MSG_MAX];
         const uint32_t n=netBuildEapolRx(message,sizeof(message),++message_sequence,generation,frame+6,frame+14,bytes-14);
@@ -476,9 +505,17 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
     text = replace_once(
         text,
         'inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)\n{\n  using namespace dpdetail;',
-        'inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length, bool critical = false)\n'
+        'inline void dpFlushTx(Dp &dp, const ChipIo &io)\n'
+        '{\n  using namespace dpdetail;\n  publishBarrier();\n  write(dp, io, dp.tcl.r2, dp.tcl.ours * dp.tcl.words);\n}\n\n'
+        'inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length, bool critical = false, bool ringDoorbell = true)\n'
         '{\n  using namespace dpdetail;\n',
         'TX encoder and critical descriptor fields',
+    )
+    text = replace_once(
+        text,
+        '  publishBarrier();\n  write(dp, io, r.r2, r.ours * r.words);',
+        '  publishBarrier();\n  if (ringDoorbell) write(dp, io, r.r2, r.ours * r.words);',
+        'wave29s: optional batch doorbell in dpSend',
     )
     text = replace_once(
         text,
@@ -528,7 +565,7 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False):
     text = replace_once(
         text,
         '  uint8_t *pointers = arenaAlloc(arena, 4 * 8, &pointersBus);',
-        '  uint8_t *pointers = arenaAlloc(arena, 4 * 16, &pointersBus);',
+        '  uint8_t *pointers = arenaAlloc(arena, 4 * 24, &pointersBus);',
         'Peach TX shadow pointers',
     )
     text = replace_once(
@@ -644,7 +681,10 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
     return false;
 ''',
         '''      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
-      !plan(dp.sw2wbm, arena, 128, kDpWbmEntryWords, kDpSw2WbmR0, kDpSw2WbmR2, kDpRingIdSw2Wbm, pointers, pointersBus, index))
+      !plan(dp.sw2wbm, arena, 128, kDpWbmEntryWords, kDpSw2WbmR0, kDpSw2WbmR2, kDpRingIdSw2Wbm, pointers, pointersBus, index) ||
+      !plan(dp.reoCmd, arena, 128, kDpReoCmdEntryWords, kDpReoCmdR0, kDpReoCmdR2, kDpRingIdReoCmd, pointers, pointersBus, index) ||
+      !plan(dp.reoStatus, arena, 128, kDpReoStatusEntryWords, kDpReoStatusR0, kDpReoStatusR2, kDpRingIdReoStatus, pointers, pointersBus, index) ||
+      !plan(dp.reoReinject, arena, 32, kDpReoEntryWords, kDpReoReinjectR0, kDpReoReinjectR2, kDpRingIdReoReinject, pointers, pointersBus, index))
     return false;
 ''',
         'r75 fabric ring planning',
@@ -657,6 +697,22 @@ constexpr uint32_t kDpReoCmdEntryWords = 10, kDpReoStatusEntryWords = 28;
       program(dp, io, dp.sw2wbm, true);
       break;''',
         'r75 fabric rings programmed',
+    )
+    text = replace_once(
+        text,
+        '    case kDpBlockReo: program(dp, io, dp.reo, false); break;',
+        '''    case kDpBlockReo:
+      program(dp, io, dp.reo, false);
+      for (uint32_t i = 0; i < dp.reoCmd.entries; ++i) {
+        uint8_t *e = dp.reoCmd.va + i * dp.reoCmd.words * 4;
+        for (uint32_t j = 0; j < dp.reoCmd.words * 4; ++j) e[j] = 0;
+        put32(e + 8, (i + 1u) & 0xffffu);
+      }
+      program(dp, io, dp.reoCmd, true);
+      program(dp, io, dp.reoStatus, false);
+      program(dp, io, dp.reoReinject, true);
+      break;''',
+        'wave29s: REO_CMD (TLV64 cmd_num) + REO_STATUS + REO_REINJECT programmed',
     )
     text = replace_once(
         text,
