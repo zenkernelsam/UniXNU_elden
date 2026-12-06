@@ -352,8 +352,9 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False):
         const bool is_m3=(info&0x01c8u)==0x01c8u;
         if(is_m1){
             const uint64_t m1_guard=(dp.st.txEapol==m1_tx_seen)?900ull:4000ull;
+            const bool tx_settle=!tx_ready_ms||(rx_now<tx_ready_ms+500ull);
             const bool tx_inflight=dp.st.txEapol>dp.st.txCompletions&&m1_last_ms&&(rx_now-m1_last_ms<4000ull);
-            const bool skip=!session||!dp.txReady||!sta.vdevUp||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
+            const bool skip=!session||!dp.txReady||!sta.vdevUp||tx_settle||m3_seen_flag||tx_inflight||(m1_last_ms&&rx_now-m1_last_ms<m1_guard);
             if(skip){const uint32_t sv[]={(uint32_t)(session!=0),(uint32_t)dp.txReady,(uint32_t)sta.vdevUp,(uint32_t)(m1_last_ms?rx_now-m1_last_ms:0)};diag_line("EAPOL_M1_SKIP sess/ready/up/dt",sv,4);return;}
         }
         if(is_m3)m3_seen_flag=true;
@@ -563,9 +564,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
         # Keep the existing station search mode and the descriptor's VDEV ID.
         bank = 'kDpBankStation & ~kDpBankVdevCheck'
         if oem_index_bank:
-            # wave29x10: restore VDEV_ID_CHECK_EN (BIT(14)=0x4000) matching Linux v7.0.14
-            # wifi7/dp_tx.c:951-975 (ENCAP=ETH(2) | INDEX_LOOKUP_EN | ADDRY_EN | VDEV_ID_CHECK_EN)
-            bank = '0x00004a04u'
+            # wave29r/29v proven working bank config (ENCAP=ETH(2) | INDEX_LOOKUP_EN | ADDRY_EN)
+            bank = '0x00000a04u'
         text = replace_once(
             text,
             '  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);',
