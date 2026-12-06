@@ -591,6 +591,16 @@ public:
             !setProperty("Built-In", kOSBooleanTrue)) {
             return false;
         }
+        if (kind == ELDEN_SENSOR_HID_ORIENT) {
+            OSDictionary *types = OSDictionary::withCapacity(1);
+            OSString *path = OSString::withCString(kEldenSpuPluginPath);
+            bool spuOk = types && path && types->setObject(kEldenSpuPluginType, path) &&
+                         setProperty("IOCFPlugInTypes", types) &&
+                         setProperty("NativeSandboxGrantProcess", kEldenSpuSandboxGrant);
+            OSSafeReleaseNULL(types);
+            OSSafeReleaseNULL(path);
+            if (!spuOk) return false;
+        }
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, &EldenSensorPageHid::onTick);
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {

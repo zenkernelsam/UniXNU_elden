@@ -451,8 +451,8 @@ def main() -> None:
     w28w_fat = Fat(w28w_decomp[len(shim) + len(uefi_bytes):])
     trust_bytes = w28w_fat.read("EFI/UniXNU/Payloads/kernel.macho.trustcache")
     orig_adt_bytes = w28w_fat.read("EFI/UniXNU/Payloads/kernel.macho.adt")
-    # Wave 29x14: Exact UniXNU-gts7xlwifi ADT (iPad7,1/J120/2732 WITHOUT J120AP product-id)
-    adt_bytes = align_adt_keep_ephemeral(orig_adt_bytes)
+    # Wave 29x20: Official 20B J120AP /product/product-id (required for CoreMotion J120AP type 62) + ephemeral-storage=1
+    adt_bytes = align_adt_j120ap_product_id(orig_adt_bytes)
     gpuaddon_bytes = w28w_fat.read("EFI/UniXNU/Payloads/kernel.macho.gpuaddon")
 
     loader_path = INPUTS / "boot-assets/EldenPayloadLoader.efi"
