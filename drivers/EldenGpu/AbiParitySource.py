@@ -63,6 +63,12 @@ def copy_additive_headers(out_dir):
 
 def abi_h(text):
     text = once(text,
+        '    uint32_t shareability;        /* 2 outer, 3 inner */\n'
+        '    uint32_t reserved;            /* zero */\n',
+        '    uint32_t shareability;        /* 2 outer, 3 inner */\n'
+        '    uint32_t reserved;            /* NativeAdrenoMapFlag* (0 = default) */\n',
+        'abi_h map reserved comment')
+    text = once(text,
         '    NativeAdrenoMethodNote = 18,\n',
         '    NativeAdrenoMethodNote = 18,\n'
         '    NativeAdrenoMethodSubmitManifest = 19,\n'
@@ -81,6 +87,9 @@ def abi_h(text):
         'abi params flags')
     text = once(text,
         '#if defined(__cplusplus)\n',
+        'enum {\n'
+        '    NativeAdrenoMapFlagRequireUncached = 1u << 0,\n'
+        '};\n'
         'enum {\n'
         '    NativeAdrenoManifestFlagHasManifest   = 1u << 0,\n'
         '    NativeAdrenoManifestFlagComplete      = 1u << 1,\n'
@@ -192,6 +201,18 @@ def memory_h(text):
         '    IOReturn adoptImport(struct NativeAdrenoImportedPages *prepared,void *task,uint64_t address,size_t bytes,\n'
         '        unsigned output_bits,size_t byte_budget);\n',
         'memory_h import outside lock decls')
+    text = once(text,
+        '    bool writeCombined() const {return write_combined_;}\n',
+        '    bool writeCombined() const {return write_combined_;}\n'
+        '    bool needsAcquireDeviceWrites() const\n'
+        '    {return backed() && prepared_ && !quarantined_ && !(imported_ && owner_uncached_) && (!write_combined_ || imported_);}\n',
+        'memory_h needsAcquireDeviceWrites')
+    text = once(text,
+        'IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);\n',
+        'IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation);\n'
+        'IOReturn NativeAdrenoMaintainPhysicalSpans(const struct NativeAdrenoPhysicalSpan *spans,size_t count,\n'
+        '    size_t offset,size_t bytes,NativeAdrenoCacheOperation);\n',
+        'memory_h maintain spans decl')
     return text
 
 
@@ -224,6 +245,24 @@ def memory_cpp(text):
         '    range=IOMemoryDescriptor::withAddressRange(address,bytes,options,static_cast<task_t>(task));\n'
         '    if(range)__atomic_fetch_add(&native_adreno_import_persistent[1],1u,__ATOMIC_RELAXED);\n',
         'memory_cpp importRange atomic counters')
+    text = once(text,
+        'IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)\n'
+        '{\n'
+        '    for(size_t i=0;i<span_count_;++i) {\n'
+        '        const NativeAdrenoPhysicalSpan &span=spans_[i];\n'
+        '        const size_t begin=offset>span.offset?offset:span.offset;\n'
+        '        const size_t end=offset+bytes<span.offset+span.bytes?offset+bytes:span.offset+span.bytes;\n'
+        '        if(begin>=end)continue;\n'
+        '        const IOReturn status=NativeAdrenoMaintainPhysicalPages(span.physical+(begin-span.offset),end-begin,op);\n'
+        '        if(status)return status;\n'
+        '    }\n'
+        '    return kIOReturnSuccess;\n'
+        '}\n',
+        'IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation op)\n'
+        '{\n'
+        '    return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op);\n'
+        '}\n',
+        'memory_cpp maintainImported span batching (PR #37)')
     text = once(text,
         'failed:\n'
         '    (void)release();return status;\n'
@@ -332,6 +371,52 @@ def memory_cpp(text):
     return text
 
 
+def cpu_cpp(text):
+    text = once(text,
+        'IOReturn NativeAdrenoSetPagesCacheMode(',
+        'IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans,size_t count,\n'
+        '    size_t offset,size_t bytes,NativeAdrenoCacheOperation op)\n'
+        '{\n'
+        '    if(!spans || !count || !bytes || ((offset|bytes)&4095) || offset>SIZE_MAX-bytes ||\n'
+        '        op>NativeAdrenoInvalidate || op<NativeAdrenoClean)return kIOReturnBadArgument;\n'
+        '    const uint64_t began=mach_absolute_time();\n'
+        '    uint64_t ctr=0;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));\n'
+        '    const size_t line=(size_t)4<<((ctr>>16)&15);\n'
+        '    if(line>4096)return kIOReturnUnsupported;\n'
+        '    size_t i=0,span_off=0;\n'
+        '    unsigned run=0;\n'
+        '    bool preempt_off=false;\n'
+        '    const size_t range_end=offset+bytes;\n'
+        '    while(i<count) {\n'
+        '        const NativeAdrenoPhysicalSpan &span=spans[i];\n'
+        '        const size_t begin=offset>span.offset?offset:span.offset;\n'
+        '        const size_t end=range_end<span.offset+span.bytes?range_end:span.offset+span.bytes;\n'
+        '        if(begin>=end){++i;span_off=0;continue;}\n'
+        '        const size_t cur_off=begin+span_off;\n'
+        '        if(cur_off>=end){++i;span_off=0;continue;}\n'
+        '        if(!preempt_off){disable_preemption();__asm__ volatile("dsb sy":::"memory");preempt_off=true;run=0;}\n'
+        '        const uint64_t page=span.physical+(cur_off-span.offset);\n'
+        '        if(page>=gPhysBase && page-gPhysBase<gPhysSize) {\n'
+        '            const vm_offset_t alias=phystokv(page);\n'
+        '            if(!alias){__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}\n'
+        '            for(uintptr_t address=alias,pend=alias+4096;address<pend;address+=line) {\n'
+        '                if(op==NativeAdrenoClean)__asm__ volatile("dc cvac, %0"::"r"(address):"memory");\n'
+        '                else if(op==NativeAdrenoCleanInvalidate)__asm__ volatile("dc civac, %0"::"r"(address):"memory");\n'
+        '                else __asm__ volatile("dc ivac, %0"::"r"(address):"memory");\n'
+        '            }\n'
+        '        }\n'
+        '        span_off+=4096;\n'
+        '        if(++run>=64){__asm__ volatile("dsb sy":::"memory");enable_preemption();preempt_off=false;}\n'
+        '    }\n'
+        '    if(preempt_off){__asm__ volatile("dsb sy":::"memory");enable_preemption();}\n'
+        '    noteMaintenance(began,bytes);\n'
+        '    return kIOReturnSuccess;\n'
+        '}\n'
+        'IOReturn NativeAdrenoSetPagesCacheMode(',
+        'cpu_cpp NativeAdrenoMaintainPhysicalSpans (PR #37)')
+    return text
+
+
 def vm_h(text):
     text = once(text,
         '#include "NativeAdrenoHandleIndex.h"\n',
@@ -373,6 +458,7 @@ def vm_h(text):
         '        uint32_t alias_peers=0;\n'
         '        uint64_t phys_min=0,phys_max=0;\n'
         '        uint64_t last_cleaned_cpu_tag=0;\n'
+        '        uint32_t retire_leases=0;\n'
         '    };\n',
         'vm_h mapping fields')
     text = once(text,
@@ -380,6 +466,17 @@ def vm_h(text):
         '    IOReturn acquireImported();\n'
         '    IOReturn publishMappedScoped(const NativeAdrenoSubmitManifest &manifest,uint32_t stats_slot);\n'
         '    IOReturn acquireImportedScoped(const NativeAdrenoSubmitManifest &manifest,uint32_t stats_slot);\n'
+        '    struct AcquireItem {\n'
+        '        NativeAdrenoVm *vm=nullptr;\n'
+        '        uint64_t vm_handle=0;\n'
+        '        NativeAdrenoMemory *memory=nullptr;\n'
+        '        size_t offset=0,bytes=0;\n'
+        '    };\n'
+        '    enum class AcquireCollect : uint8_t { DoneInline, Collected, Overflow, Error };\n'
+        '    AcquireCollect collectAcquireScoped(const NativeAdrenoSubmitManifest &manifest,uint32_t stats_slot,\n'
+        '        AcquireItem *out,size_t capacity,size_t *count);\n'
+        '    AcquireCollect collectAcquireFallback(AcquireItem *out,size_t capacity,size_t *count);\n'
+        '    IOReturn finishAcquireItem(uint64_t vm_handle,IOReturn item_status);\n'
         '    bool collectWriteTargets(const NativeAdrenoSubmitManifest &manifest,NativeAdrenoWriteTarget *out,uint8_t max_out,uint8_t *out_count) const;\n'
         '    bool describeSurfaceTarget(uint64_t handle,NativeAdrenoWriteTarget *out) const;\n'
         '    static bool extractSurfaceTarget(const NativeAdrenoMemory *memory,NativeAdrenoWriteTarget *out);\n',
@@ -401,7 +498,7 @@ def vm_cpp(text):
         '{\n'
         '    if(maintainAll())return false;\n'
         '    if(native_adreno_maint_scoped==~0u) {\n'
-        '        uint32_t on=0;PE_parse_boot_argn("gpu-maint-scoped",&on,sizeof on);\n'
+        '        uint32_t on=1;PE_parse_boot_argn("gpu-maint-scoped",&on,sizeof on);\n'
         '        native_adreno_maint_scoped=on?1:0;\n'
         '    }\n'
         '    return native_adreno_maint_scoped!=0;\n'
@@ -528,6 +625,67 @@ def vm_cpp(text):
         '}\n'
         'IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const\n',
         'vm_cpp scoped and targets')
+    text = once(text,
+        'IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const\n',
+        'NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireScoped(const NativeAdrenoSubmitManifest &manifest,uint32_t stats_slot,\n'
+        '    AcquireItem *out,size_t capacity,size_t *count)\n'
+        '{\n'
+        '    if(!out || !count || *count>capacity)return AcquireCollect::Error;\n'
+        '    if(!attached_ || poisoned_)return AcquireCollect::Error;\n'
+        '    const uint32_t row=stats_slot==0?0u:1u;\n'
+        '    const bool usable=(manifest.flags&NativeAdrenoManifestFlagHasManifest) &&\n'
+        '                      (manifest.flags&NativeAdrenoManifestFlagComplete) &&\n'
+        '                      !manifest.kernel_invalid_handle;\n'
+        '    if(!usable || !maintainScoped())return collectAcquireFallback(out,capacity,count);\n'
+        '    sync();\n'
+        '    native_adreno_obs3_stats[row][4]=native_adreno_obs3_stats[row][4]+1;\n'
+        '    const uint32_t n=manifest.count<=NativeAdrenoAbiMaxManifestLegacyAccesses?manifest.count:NativeAdrenoAbiMaxManifestLegacyAccesses;\n'
+        '    size_t added=0;\n'
+        '    for(uint32_t i=0;i<n;++i) {\n'
+        '        const NativeAdrenoManifestEntry &e=manifest.entries[i];\n'
+        '        if(!(e.pages_and_flags&NativeAdrenoAccessFlagWrite))continue;\n'
+        '        Mapping *m=find(e.vm_handle);\n'
+        '        if(!m || !m->memory || !(m->work&WorkComplete))continue;\n'
+        '        if(!m->memory->needsAcquireDeviceWrites())continue;\n'
+        '        if(*count+added>=capacity)return AcquireCollect::Overflow;\n'
+        '        out[(*count)+added]={this,m->handle,m->memory,0,m->memory->bytes()};\n'
+        '        ++added;\n'
+        '    }\n'
+        '    for(size_t k=0;k<added;++k){Mapping *m=find(out[*count+k].vm_handle);if(m)++m->retire_leases;}\n'
+        '    *count+=added;\n'
+        '    return added?AcquireCollect::Collected:AcquireCollect::DoneInline;\n'
+        '}\n'
+        'NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(AcquireItem *out,size_t capacity,size_t *count)\n'
+        '{\n'
+        '    if(!out || !count || *count>capacity)return AcquireCollect::Error;\n'
+        '    if(!attached_ || poisoned_)return AcquireCollect::Error;\n'
+        '    sync();\n'
+        '    size_t added=0;\n'
+        '    for(size_t i=0;i<care_count_;++i) {\n'
+        '        Mapping &m=mappings_[care_[i]];\n'
+        '        if(!(m.work&WorkComplete) || !m.memory)continue;\n'
+        '        if(!m.memory->needsAcquireDeviceWrites())continue;\n'
+        '        if(*count+added>=capacity)return AcquireCollect::Overflow;\n'
+        '        out[(*count)+added]={this,m.handle,m.memory,0,m.memory->bytes()};\n'
+        '        ++added;\n'
+        '    }\n'
+        '    for(size_t k=0;k<added;++k){Mapping *m=find(out[*count+k].vm_handle);if(m)++m->retire_leases;}\n'
+        '    *count+=added;\n'
+        '    return added?AcquireCollect::Collected:AcquireCollect::DoneInline;\n'
+        '}\n'
+        'IOReturn NativeAdrenoVm::finishAcquireItem(uint64_t vm_handle,IOReturn item_status)\n'
+        '{\n'
+        '    Mapping *m=find(vm_handle);\n'
+        '    if(m && m->retire_leases)--m->retire_leases;\n'
+        '    if(item_status!=kIOReturnSuccess)return fail(ArmSmmu4KIoError);\n'
+        '    return kIOReturnSuccess;\n'
+        '}\n'
+        'IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const\n',
+        'vm_cpp collectAcquire + finishAcquireItem')
+    text = once(text,
+        '    if(record->jobs)return kIOReturnBusy;\n',
+        '    if(record->jobs || record->retire_leases)return kIOReturnBusy;\n',
+        'vm_cpp unmap retire_leases guard')
     # NativeAdreno PR #34 (8afde5b): O(S+N) span cursor in peekWords() for unmapped BOs
     # so snapshot() IB scanning never rescans all spans per dword and avoids elden-early-wdt.
     text = once(text,
@@ -590,10 +748,19 @@ def submit_h(text):
         '        uint8_t write_count=0;\n'
         '        bool writes_complete=false;\n'
         '        uint32_t stats_slot=4;\n'
+        '        bool retiring=false;\n'
         '        void reset() { memset(this, 0, sizeof(*this)); priority = -1; }\n'
         '    };\n'
         '    static_assert(__is_trivially_copyable(Job), "Job::reset uses memset");\n',
         'submit_h job reset')
+    text = once(text,
+        '    IOReturn release(Job &);\n',
+        '    IOReturn release(Job &job,bool acquire_imported=true);\n',
+        'submit_h release signature')
+    text = once(text,
+        '    IOReturn retireCompleted();\n',
+        '    IOReturn retireCompleted(IOLock *lock=nullptr);\n',
+        'submit_h retireCompleted signature')
     text = once(text,
         '    void markPreemptDead(uint32_t reason);\n',
         '    void markPreemptDead(uint32_t reason);\n'
@@ -612,6 +779,7 @@ def submit_h(text):
         '    uint32_t surface_gen_overflow_=1,surface_gen_lru_=0;\n'
         '    uint32_t recovery_epoch_=0;\n'
         '    NativeAdrenoGlobalImportIndex global_imports_{};\n'
+        '    bool retire_in_flight_=false;\n'
         '    NativeAdrenoSubmitManifest pending_manifest_{};\n'
         '    uint32_t pending_stats_slot_=4;\n'
         '    void bumpSurfaceGenOverflow();\n'
@@ -910,9 +1078,18 @@ def submit_cpp(text):
         '}\n',
         'submit_cpp softwareFenceStatus + SurfaceGen')
     text = once(text,
+        'IOReturn NativeAdrenoSubmit::release(Job &job)\n',
+        'IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imported)\n',
+        'submit_cpp release sig')
+    text = once(text,
         '    if(vm->acquireImported())return poison();\n',
-        '    if(vm->acquireImportedScoped(job.manifest,job.stats_slot))return poison();\n',
+        '    if(acquire_imported && vm->acquireImportedScoped(job.manifest,job.stats_slot))return poison();\n',
         'submit_cpp acquireImportedScoped')
+    text = once(text,
+        '    IOReturn swept=retireCompleted();\n',
+        '    if(retire_in_flight_)return kIOReturnBusy;\n'
+        '    IOReturn swept=retireCompleted();\n',
+        'submit_cpp retire_in_flight_ guard in submit')
     text = once(text,
         '    job={};return kIOReturnSuccess;\n',
         '    job.reset();return kIOReturnSuccess;\n',
@@ -957,14 +1134,106 @@ def submit_cpp(text):
         '    return kIOReturnSuccess;\n',
         'submit_cpp wait checkDisplayWatch')
     text = once(text,
+        'IOReturn NativeAdrenoSubmit::retireCompleted()\n'
+        '{\n'
+        '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
+        '    for(auto &job:jobs_) {\n'
+        '        if(!job.active)continue;\n'
+        '        NativeAdrenoRing *const r=ringOfFence(job.fence);\n'
+        '    const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;\n'
+        '        if(state==NativeAdrenoRingFencePoisoned)return poison();\n'
+        '        if(state!=NativeAdrenoRingFenceComplete)continue;\n'
+        '        const IOReturn status=release(job);\n'
+        '        if(status)return status;\n'
+        '        ++stats_.completed;\n'
+        '    }\n'
         '    /* A ring that went idle leaves the CP to the other ring\'s queued work (driveSwitch decides by priority). */\n'
         '    driveSwitch(nullptr);\n'
-        '    return kIOReturnSuccess;\n',
-        '    /* A ring that went idle leaves the CP to the other ring\'s queued work (driveSwitch decides by priority). */\n'
-        '    driveSwitch(nullptr);\n'
-        '    checkDisplayWatch(false);\n'
-        '    return kIOReturnSuccess;\n',
-        'submit_cpp retireCompleted checkDisplayWatch')
+        '    return kIOReturnSuccess;\n'
+        '}\n',
+        'IOReturn NativeAdrenoSubmit::retireCompleted(IOLock *lock)\n'
+        '{\n'
+        '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
+        '    if(!lock) {\n'
+        '        for(auto &job:jobs_) {\n'
+        '            if(!job.active || job.retiring)continue;\n'
+        '            NativeAdrenoRing *const r=ringOfFence(job.fence);\n'
+        '            const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;\n'
+        '            if(state==NativeAdrenoRingFencePoisoned)return poison();\n'
+        '            if(state!=NativeAdrenoRingFenceComplete)continue;\n'
+        '            const IOReturn status=release(job,true);\n'
+        '            if(status)return status;\n'
+        '            ++stats_.completed;\n'
+        '        }\n'
+        '        driveSwitch(nullptr);\n'
+        '        checkDisplayWatch(false);\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n'
+        '    if(retire_in_flight_)return kIOReturnSuccess;\n'
+        '    enum : size_t { kMaxBatchJobs = 16, kMaxAcquireItems = 64 };\n'
+        '    Job *batch_jobs[kMaxBatchJobs]{};\n'
+        '    size_t batch_count=0;\n'
+        '    NativeAdrenoVm::AcquireItem items[kMaxAcquireItems]{};\n'
+        '    IOReturn item_status[kMaxAcquireItems]{};\n'
+        '    size_t item_count=0;\n'
+        '    for(auto &job:jobs_) {\n'
+        '        if(!job.active || job.retiring)continue;\n'
+        '        NativeAdrenoRing *const r=ringOfFence(job.fence);\n'
+        '        const NativeAdrenoRingFence state=r?r->observeFence(job.fence,nullptr,0,nullptr):NativeAdrenoRingFenceArgument;\n'
+        '        if(state==NativeAdrenoRingFencePoisoned)return poison();\n'
+        '        if(state!=NativeAdrenoRingFenceComplete)continue;\n'
+        '        NativeAdrenoVm *vm=job.vm?job.vm:vm_;\n'
+        '        size_t before=item_count;\n'
+        '        const auto col=vm->collectAcquireScoped(job.manifest,job.stats_slot,items,kMaxAcquireItems,&item_count);\n'
+        '        if(col==NativeAdrenoVm::AcquireCollect::Collected && batch_count<kMaxBatchJobs) {\n'
+        '            job.retiring=true;\n'
+        '            batch_jobs[batch_count++]=&job;\n'
+        '        } else {\n'
+        '            for(size_t k=before;k<item_count;++k)(void)items[k].vm->finishAcquireItem(items[k].vm_handle,kIOReturnSuccess);\n'
+        '            item_count=before;\n'
+        '            const IOReturn st=release(job,true);\n'
+        '            if(st)return st;\n'
+        '            ++stats_.completed;\n'
+        '        }\n'
+        '    }\n'
+        '    bool any_err=false;\n'
+        '    IOReturn result=kIOReturnSuccess;\n'
+        '    if(item_count) {\n'
+        '        retire_in_flight_=true;\n'
+        '        IOLockUnlock(lock);\n'
+        '        for(size_t i=0;i<item_count;++i) {\n'
+        '            item_status[i]=items[i].memory->acquireDeviceWrites(items[i].offset,items[i].bytes,NativeAdrenoPhaseComplete);\n'
+        '        }\n'
+        '        IOLockLock(lock);\n'
+        '        retire_in_flight_=false;\n'
+        '        for(size_t i=0;i<item_count;++i) {\n'
+        '            const IOReturn st=items[i].vm->finishAcquireItem(items[i].vm_handle,item_status[i]);\n'
+        '            if(st){any_err=true;if(!result)result=st;}\n'
+        '        }\n'
+        '    }\n'
+        '    for(size_t i=0;i<batch_count;++i) {\n'
+        '        Job *job=batch_jobs[i];\n'
+        '        if(!job)continue;\n'
+        '        job->retiring=false;\n'
+        '        if(!any_err && !poisoned_) {\n'
+        '            const IOReturn st=release(*job,false);\n'
+        '            if(st){any_err=true;if(!result)result=st;}\n'
+        '            else ++stats_.completed;\n'
+        '        }\n'
+        '    }\n'
+        '    if(any_err && !poisoned_)result=poison();\n'
+        '    else if(poisoned_ && !result)result=kIOReturnNotReady;\n'
+        '    if(!poisoned_) {\n'
+        '        driveSwitch(nullptr);\n'
+        '        checkDisplayWatch(false);\n'
+        '    }\n'
+        '    return result;\n'
+        '}\n',
+        'submit_cpp two-phase unlocked retireCompleted (Fix B)')
+    text = once(text,
+        '        for(auto &job:jobs_)if(job.active && job.ring==1 && job.ring!=preempt_.loaded()) {\n',
+        '        for(auto &job:jobs_)if(job.active && !job.retiring && job.ring==1 && job.ring!=preempt_.loaded()) {\n',
+        'submit_cpp hangCheck skip retiring')
     text = once(text,
         '    ++stats_.restarts;\n'
         '    return kIOReturnSuccess;\n',
@@ -1091,6 +1360,26 @@ def userclient_cpp(text):
         '}\n'
         'IOReturn NativeAdrenoUserClient::mapBo(',
         'userclient_cpp importBoPrepared + recordImportFailure')
+    text = once(text,
+        '    if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||\n'
+        '        (request->shareability!=2 && request->shareability!=3) || request->reserved ||\n'
+        '        (request->iova&4095))return kIOReturnBadArgument;\n',
+        '    const bool require_uncached=(request->reserved==NativeAdrenoMapFlagRequireUncached);\n'
+        '    if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||\n'
+        '        (request->shareability!=2 && request->shareability!=3) ||\n'
+        '        (request->reserved && !require_uncached) ||\n'
+        '        (request->iova&4095))return kIOReturnBadArgument;\n',
+        'userclient_cpp mapBo require_uncached check')
+    text = once(text,
+        '    const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;\n',
+        '    const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;\n'
+        '    if(require_uncached) {\n'
+        '        if(!entry->memory.imported() || !(permissions&2u) || request->writeback || request->shareability!=2u)\n'
+        '            return kIOReturnBadArgument;\n'
+        '        if(!entry->memory.ownerUncached())\n'
+        '            return kIOReturnUnsupported;\n'
+        '    }\n',
+        'userclient_cpp mapBo require_uncached gate')
     text = once(text,
         '    if(status)return status;\n'
         '    entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;\n',
@@ -1531,6 +1820,8 @@ def derive(file, raw):
         text = memory_h(text)
     elif file == 'NativeAdrenoMemory.cpp':
         text = memory_cpp(text)
+    elif file == 'NativeAdrenoCpu.cpp':
+        text = cpu_cpp(text)
     elif file == 'NativeAdrenoVm.h':
         text = vm_h(text)
     elif file == 'NativeAdrenoVm.cpp':

@@ -89,7 +89,7 @@ static void w29x32_register_monotonic_clock(void) {
     } else {
         w29x32_mono_base_usec = 1000000ULL;
     }
-    const int kRead = CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED;
+    const int kRead = CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_ANYBODY;
     const int kRW = CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED;
     w29x32_init_oid(&w29x32_mono_oids[0], "monotonicclock", CTLTYPE_INT | kRead,
         w29x32_mono_sec, "IU", "elapsed time");
@@ -564,9 +564,6 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.liveactivitiesd</key><true/>"
         "<key>com.apple.duetexpertd</key><true/>"
         "<key>com.apple.biomesyncd</key><true/>"
-        "<key>com.apple.PerfPowerServices</key><true/>"
-        "<key>com.apple.PerfPowerServicesExtended</key><true/>"
-        "<key>com.apple.perfpowermetricd</key><true/>"
         "<key>com.apple.coreduetd</key><true/>"
         "<key>com.apple.audiomxd</key><true/>"
         "</dict></plist>\n";
@@ -842,6 +839,79 @@ done:
         }
         printf("ELDEN_MOTION_LOG_PLIST err=%d\n", merr);
     }
+    /* Wave 37s1: BootUUID check & cleanup of stale /private/var/db/timed/com.apple.timed.plist */
+    {
+        extern char bootsessionuuid_string[];
+        static const char timed_dir[] = "/private/var/db/timed";
+        static const char timed_plist[] = "/private/var/db/timed/com.apple.timed.plist";
+        static const char timed_marker[] = "/private/var/db/timed/.elden_timed_bootuuid";
+        size_t uuid_len = strlen(bootsessionuuid_string);
+        int keep_timed = 0;
+        char last_uuid[64];
+        size_t last_len = 0;
+        if (uuid_len > 0 && uuid_len < sizeof(last_uuid) &&
+            copyout(timed_marker, scratch, sizeof(timed_marker)) == 0) {
+            int32_t tfd = -1, tcr = 0;
+            struct open_args top = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            if (open(p, &top, &tfd) == 0) {
+                user_ssize_t trd = 0;
+                struct read_args tr = {.fd = tfd, .cbuf = scratch + 0x200, .nbyte = sizeof(last_uuid) - 1};
+                if (read(p, &tr, &trd) == 0 && trd == (user_ssize_t)uuid_len) {
+                    if (copyin(scratch + 0x200, last_uuid, (size_t)trd) == 0) {
+                        last_uuid[trd] = '\0';
+                        last_len = (size_t)trd;
+                    }
+                }
+                struct close_args tcl = {.fd = tfd};
+                (void)sys_close(p, &tcl, &tcr);
+            }
+        }
+        if (last_len == uuid_len && copyout(timed_plist, scratch, sizeof(timed_plist)) == 0) {
+            int32_t pfd = -1, pcr = 0;
+            struct open_args pop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            if (open(p, &pop, &pfd) == 0) {
+                user_ssize_t prd = 0;
+                struct read_args pr = {.fd = pfd, .cbuf = scratch + 0x400, .nbyte = 3072};
+                if (read(p, &pr, &prd) == 0 && prd > (user_ssize_t)last_len) {
+                    char *pbuf = (char *)kalloc_data((vm_size_t)prd, Z_WAITOK);
+                    if (pbuf) {
+                        if (copyin(scratch + 0x400, pbuf, (size_t)prd) == 0) {
+                            keep_timed = w29x30_has_sub(pbuf, (unsigned)prd, last_uuid);
+                        }
+                        kfree_data(pbuf, (vm_size_t)prd);
+                    }
+                }
+                struct close_args pcl = {.fd = pfd};
+                (void)sys_close(p, &pcl, &pcr);
+            }
+        }
+        int timed_ul_err = 0;
+        if (!keep_timed && copyout(timed_plist, scratch, sizeof(timed_plist)) == 0) {
+            struct unlink_args tul = {.path = scratch};
+            int32_t tur = 0;
+            timed_ul_err = unlink(p, &tul, &tur);
+            if (timed_ul_err == ENOENT) timed_ul_err = 0;
+        }
+        if (copyout(timed_dir, scratch, sizeof(timed_dir)) == 0) {
+            struct mkdir_args tmd = {.path = scratch, .mode = 0755};
+            int32_t tmr = 0;
+            (void)mkdir(p, &tmd, &tmr);
+        }
+        if (uuid_len > 0 && uuid_len < 64 && copyout(timed_marker, scratch, sizeof(timed_marker)) == 0) {
+            int32_t mfd = -1, mcr = 0;
+            struct open_args mop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            if (open(p, &mop, &mfd) == 0 && copyout(bootsessionuuid_string, scratch + 0x200, uuid_len) == 0) {
+                user_ssize_t mw = 0;
+                struct write_args mwr = {.fd = mfd, .cbuf = scratch + 0x200, .nbyte = uuid_len};
+                (void)write(p, &mwr, &mw);
+            }
+            if (mfd >= 0) {
+                struct close_args mcl = {.fd = mfd};
+                (void)sys_close(p, &mcl, &mcr);
+            }
+        }
+        printf("ELDEN_TIMED_CACHE keep=%d unlink_err=%d\n", keep_timed, timed_ul_err);
+    }
     w29x32_register_monotonic_clock();
     {
         uint32_t w29x30_diag_en = 0;
@@ -853,7 +923,7 @@ done:
         }
     }
     elden_watchdog_policy_status=error;
-    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w28t-lean12:guardrails+perfpower+coreduetd+audiomxd=disabled; nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);
+    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w28u-lean9:guardrails+coreduetd+audiomxd=disabled; perfpower+nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);
     return error;
 }
 

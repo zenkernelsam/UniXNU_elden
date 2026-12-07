@@ -383,7 +383,7 @@ extern "C" int elden_gpu_rotate_present(
     if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
         const uint64_t drainBegan = g.clock.now_us(g.clock.cookie);
         while (!g.ring->poisoned()) {
-            (void)g.submit->retireCompleted();
+            (void)g.submit->retireCompleted(g.lock);
             if (!g.submit->outstanding()) break;
             const uint64_t elapsed = g.clock.now_us(g.clock.cookie) - drainBegan;
             if (elapsed >= 200000ULL) break;
@@ -552,7 +552,7 @@ extern "C" int elden_gpu_rotate_present_submit(
         srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
         &deferredMemIdx, &deferredDesc);
     if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
-        (void)g.submit->retireCompleted();
+        (void)g.submit->retireCompleted(g.lock);
         if (g.submit->outstanding()) {
             drainFence = g.ring->lastSubmitted();
             rc = kIOReturnBusy;

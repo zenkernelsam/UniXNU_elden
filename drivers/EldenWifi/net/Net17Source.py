@@ -28,8 +28,12 @@ def source():
         if hashlib.sha256(data).hexdigest() not in allowed:raise ValueError('Frozen network donor changed')
     text=(ROOT/'upstream17/WifiNet.cpp').read_text(encoding='utf-8')
     text=replace(text,'#include "nw_abi.h"','#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <sys/errno.h>')
+    text=replace(text,'kEvAssocDone = 9, kEvScanDone = 10 };',
+        'kEvAssocDone = 9, kEvScanDone = 10, kEvRssiChanged = 39 };')
+    text=replace(text,'  uint8_t data[128]; if (length > sizeof data - 16) length = sizeof data - 16;',
+        '  uint8_t data[256]; if (length > sizeof data - 16) length = sizeof data - 16;')
     text=replace(text,'const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx };',
-        'const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, nullptr, nullptr, nullptr };')
+        'const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, nullptr, nullptr, on_link_update };')
     text=replace(text,'lck_mtx_t *gLock;',
         '''lck_mtx_t *gLock;
 static unsigned gStopping=1,gInFlight;
@@ -97,6 +101,24 @@ struct NetCall {
     text=replace(text,'void on_connect_done(int result) {','void on_connect_done(int result) {\n  NetCall call;if(!call.open)return;')
     text=replace(text,'  if (result == NW_RES_OK) { post_link(true); }',
         '  if (result == NW_RES_OK) { elden_wlan_fp_set_link(&gWlanFp, true); elden_wifi_tx_resume(&gWifiTxQueue); elden_btcoex_arb_on_wbm_reclaim(&gBtcoexArb, 1u, true, 0ULL); post_link(true); }')
+    text=replace(text,'    post_event(kEvLinkChanged, &ev, sizeof ev);\n  }\n}',
+        '''    post_event(kEvLinkChanged, &ev, sizeof ev);
+    if (st.signal_dbm < 0 && st.signal_dbm >= -127) {
+      uint8_t lqm[0xb8] = {}; const int32_t rssi = st.signal_dbm; const int16_t noise = -95, snr = static_cast<int16_t>(rssi > -95 ? rssi + 95 : 0);
+      lqm[0] = 1; memcpy(lqm + 4, &rssi, 4); lqm[8] = 1; lqm[9] = lqm[10] = static_cast<uint8_t>(static_cast<int8_t>(st.signal_dbm));
+      lqm[0xb] = 1; memcpy(lqm + 0xc, &snr, 2); lqm[0xe] = 1; memcpy(lqm + 0x10, &noise, 2);
+      post_event(kEvRssiChanged, lqm, sizeof lqm);
+    }
+  }
+}
+void on_link_update(const nw_wifi_status *st) {
+  NetCall call; if (!call.open) return;
+  if (!st || st->state != NW_STA_UP || st->signal_dbm >= 0 || st->signal_dbm < -127) return;
+  uint8_t lqm[0xb8] = {}; const int32_t rssi = st->signal_dbm; const int16_t noise = -95, snr = static_cast<int16_t>(rssi > -95 ? rssi + 95 : 0);
+  lqm[0] = 1; memcpy(lqm + 4, &rssi, 4); lqm[8] = 1; lqm[9] = lqm[10] = static_cast<uint8_t>(static_cast<int8_t>(st->signal_dbm));
+  lqm[0xb] = 1; memcpy(lqm + 0xc, &snr, 2); lqm[0xe] = 1; memcpy(lqm + 0x10, &noise, 2);
+  post_event(kEvRssiChanged, lqm, sizeof lqm);
+}''')
     text=replace(text,'void on_link_lost(int reason) {','void on_link_lost(int reason) {\n  NetCall call;if(!call.open)return;\n  elden_wlan_fp_set_link(&gWlanFp, false); (void)elden_wifi_tx_hold_and_purge(&gWifiTxQueue);')
     text=replace(text,'  note_frame(eth, length, false);',
         '  note_frame(eth, length, false);\n  { EldenWifiRxDesc rd = { .mbuf_id = (uint64_t)(uintptr_t)eth, .byte_len = (uint32_t)length, .rssi_dbm = 0, .flags = 0u }; if (elden_wifi_rx_push(&gWifiRxRing, &rd)) { EldenWifiRxDesc one; (void)elden_wifi_rx_flush_batch(&gWifiRxRing, &one, 1u); } }')

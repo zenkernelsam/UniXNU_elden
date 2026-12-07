@@ -22,7 +22,6 @@ extern "C" {
 void armdt_platform_clock_register(int (*read)(uint64_t *),void (*set)(uint64_t));
 boolean_t ml_at_interrupt_context(void);
 uint64_t mach_absolute_time(void);
-void elden_rtc_register_monotonic_sysctls(void);
 }
 namespace {
 struct Window {
@@ -222,7 +221,6 @@ static int prepare(){
     mono_unlock();
     if(mrc==0&&!monoRegistered){
         monoRegistered=1;
-        elden_rtc_register_monotonic_sysctls();
         IOLog("ELDEN_RTC monotonic-sysctl ok=1 usecs=%llu ticks=%llu rate_us=1000000 write_back_pmic=%u\n",
               (unsigned long long)probeUs,(unsigned long long)probeTicks,(unsigned)mono.write_back_pmic);
     }
