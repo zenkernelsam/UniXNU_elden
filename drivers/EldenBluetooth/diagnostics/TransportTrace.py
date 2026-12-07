@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parents[3]
 HASHES={'BootstrapStatus.cpp':'d28f627fc522eace30b7bce8bc19caeee875a9dce35a1339aad73eb42f6bdeac',
-        'NativeHost.cpp':'646849166bcd935a8c594cff2470a24ed56484f274c15bff1f8eeb9ca64496e3'}
+        'NativeHost.cpp':'591531700321ac037fb5f21819ad21441b3381eeabd8900da5f29ca126a5fc92'}
 def source(name):
     data=(ROOT/'drivers/EldenBluetooth'/name).read_bytes()
     if hashlib.sha256(data).hexdigest()!=HASHES[name]:raise ValueError('Native transport source changed')
@@ -40,8 +40,8 @@ def source(name):
     if(trace<=16)printf("ELDEN_BT_PHASE send-enter call=%u\\n",trace);''')
         change('    for(mbuf_t m=chain;m;m=mbuf_next(m)){','''    if(trace<=16)printf("ELDEN_BT_PHASE send-bridge call=%u\\n",trace);
     for(mbuf_t m=chain;m;m=mbuf_next(m)){''')
-        change('    if(failed){pb_bridge_fail(&h->bridge);return EIO;}return 0;','''    if(trace<=16)printf("ELDEN_BT_PHASE send-result call=%u failed=%u\\n",trace,failed);
-    if(failed){pb_bridge_fail(&h->bridge);return EIO;}return 0;''')
+        change('    consec_drops=0;IOLockUnlock(h->lock);return 0;','''    if(trace<=16)printf("ELDEN_BT_PHASE send-result call=%u failed=0\\n",trace);
+    consec_drops=0;IOLockUnlock(h->lock);return 0;''')
     # Each scoped edit must be reversible to the byte-locked implementation.
     original=text
     for before,after in reversed(edits):

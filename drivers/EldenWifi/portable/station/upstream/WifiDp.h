@@ -81,7 +81,7 @@ struct DpStats {
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
-           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0, txEapolEnc = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };
 
@@ -92,7 +92,7 @@ struct Dp {
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
-  bool planned = false, programmed = false, txReady = false;
+  bool planned = false, programmed = false, txReady = false, ptkReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -377,10 +377,11 @@ inline void dpTxSetup(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pdevId
 inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pdevId, const HttPeerMap *peer)
 {
   const bool search = peer && peer->hasSearch;
+  dp.ptkReady = false;
   dpTxSetup(dp, io, vdevId, pdevId, search ? peer->hwPeerId : 0, search ? peer->astHash : 0);
 }
 
-inline void dpTxStop(Dp &dp) { dp.txReady = false; }
+inline void dpTxStop(Dp &dp) { dp.txReady = false; dp.ptkReady = false; }
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
 // frames (unicast, multicast, null data) and BARs to the host, the descriptor's TLVs (MPDU start, MSDU end, the packet) at the
@@ -437,20 +438,25 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
+  const bool isEapol = length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e;
+  const bool encEapol = dp.ptkReady && isEapol;
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+  put32(e + 16, (length & 0xffffu) | (encEapol ? kDpTclToFw : 0u));             // to firmware only for post-PTK encrypted EAPOL
   put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
-  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+  put32(e + 24, encEapol ? 0u : (dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift));
   put32(e + 28, 0);
   r.ours = (r.ours + 1) % r.entries;
   publishBarrier();
   write(dp, io, r.r2, r.ours * r.words);
   ++dp.st.txFrames;
   dp.st.txBytes += length;
-  if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  if (isEapol) {
+    ++dp.st.txEapol;
+    if (encEapol) ++dp.st.txEapolEnc;
+  }
   return true;
 }
 

@@ -28,6 +28,13 @@ def prepare(c_bytes, h_bytes):
             '        if (got > sizeof b->in) {lock(b); trip(b, PbGuardWrite); unlock(b); break;}\n        if (!got) break;')
     replace('    else if (ring_used(&b->to_uart)) sleep_ms = 0;',
             '    else if (ring_used(&b->to_uart)) sleep_ms = b->pending ? PbBridgeBusyPollMs : 0;')
+    replace('    b->client = 0;\n    ring_clear(&b->to_client);\n    ring_clear(&b->to_uart);',
+            '    b->client = 0;\n'
+            '    pb_h4_tx_reset(&b->from_client);\n'
+            '    b->pending = 0;\n'
+            '    b->pending_opcode = 0;\n'
+            '    ring_clear(&b->to_client);\n'
+            '    ring_clear(&b->to_uart);')
     header=h_bytes.decode()
     if header.count('    uint32_t pending;')!=1:raise ValueError('Bridge header edit is ambiguous')
     header=header.replace('    uint32_t pending;','    uint16_t pending_opcode;\n    uint32_t pending;')

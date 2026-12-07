@@ -6,7 +6,7 @@ from ProfileReadySource import derive
 
 
 READY_SOURCE_SHA = '66585bb02c6a5428a23efbc1ab7de8b29482ebb202d99f500ad8ca741f81c592'
-DP_SOURCE_SHA = 'f49b0c611503112971c263a72a5032abaf2aec8c7fb958782bf05280088a9fde'
+DP_SOURCE_SHA = '3f04273a5955486cdd9f226a3e721e11ede72b56ff468c5b9251746edec5455c'
 CE_SOURCE_SHA = '8d706d0995947a76d928da31d931219d0cf491372d86f871b97a8ed35d12eb74'
 
 
@@ -60,6 +60,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         // OEM critical-flow routing remains a separate TCL decision.
         const uint32_t normal_tid=dp.tid;
         if(false&&f->eapol&&sta.phy.qos)dp.tid=7;
+        dp.ptkReady=keys.pairwiseDone;
 {wake_line}        const bool sent=dpSend(dp,{{owner_io.owner,owner_io.read,owner_io.write}},f->bytes,f->length,{critical_arg},f->eapol);
         dp.tid=normal_tid;
         if(sent&&f->eapol)(void)owner_io.read(owner_io.owner,{flush_reg});
@@ -222,6 +223,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '             if(hsrc.taken!=hsrc.ours){\n'
         '                 if(!htt_stall_ms)htt_stall_ms=now;\n'
         '                 else if(now>=htt_stall_ms+150ull){\n'
+        '                     if((owner_io.read(owner_io.owner,0x3004u)&1u)==0u){owner_io.write(owner_io.owner,0x3004u,1u);uint64_t wt0,wt1;__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt0));do{__asm__ volatile("mrs %0, cntpct_el0":"=r"(wt1));}while(wt1-wt0<96000ULL);}\n'
         '                     cedetail::chipWrite(ce,link.io,hsrc.r2,cedetail::pointerOf(hsrc,hsrc.ours));\n'
         '                     htt_stall_ms=now;\n'
         '                     if(htt_kick_logs<8u){++htt_kick_logs;const uint32_t kv[]={htt_kick_logs,(uint32_t)link.step,hsrc.taken,hsrc.ours,link.options.htt?link.options.htt->announced:0u};diag_line("HTT_CE_REKICK n/step/taken/ours/ann",kv,5);}\n'
@@ -655,8 +657,8 @@ def dp_header(data, *, single_pdev_bank=False, oem_index_bank=False, shadow_v3=F
     )
     text = replace_once(
         text,
-        '  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware',
-        '  put32(e + 16, length & 0xffffu); // wave29r/29s proven ETH BUFFER (W2=0 W3=08010000 W4=len)',
+        '  put32(e + 16, (length & 0xffffu) | (encEapol ? kDpTclToFw : 0u));             // to firmware only for post-PTK encrypted EAPOL',
+        '  put32(e + 16, (length & 0xffffu) | (encEapol ? kDpTclToFw : 0u)); // wave33: ETH BUFFER + post-PTK encrypted EAPOL TO_FW',
         'wave29r: pktOff=0 pure ETH BUFFER in w4',
     )
     text = replace_once(

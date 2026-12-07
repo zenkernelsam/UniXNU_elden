@@ -88,8 +88,17 @@ static errno_t send(kern_ctl_ref,u_int32_t unit,void *info,mbuf_t chain,int){
         if(bytes)pb_bridge_write(&h->bridge,unit,static_cast<const uint8_t *>(mbuf_data(m)),(uint32_t)bytes);
     }
     mbuf_freem(chain);
-    IOLockLock(h->lock);bool failed=h->bridge.tx_dropped!=dropped||h->bridge.link==PbLinkDead;IOLockUnlock(h->lock);
-    if(failed){pb_bridge_fail(&h->bridge);return EIO;}return 0;
+    static uint32_t consec_drops=0;
+    IOLockLock(h->lock);
+    const bool dead=h->bridge.link==PbLinkDead;
+    const bool tx_drop=h->bridge.tx_dropped!=dropped;
+    if(dead){consec_drops=0;IOLockUnlock(h->lock);pb_bridge_fail(&h->bridge);return EIO;}
+    if(tx_drop){
+        ++consec_drops;
+        if(consec_drops>=8u){consec_drops=0;IOLockUnlock(h->lock);pb_bridge_fail(&h->bridge);return EIO;}
+        IOLockUnlock(h->lock);return ENOBUFS;
+    }
+    consec_drops=0;IOLockUnlock(h->lock);return 0;
 }
 static bool control(Host *h){
     kern_ctl_reg r={};strlcpy(r.ctl_name,ControlName,sizeof(r.ctl_name));

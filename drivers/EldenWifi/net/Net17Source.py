@@ -23,6 +23,8 @@ def source():
         if row['output']=='WifiNet.cpp':
             # Wave 30d AG-26 GUARDRAIL_ALLOW comment-only annotation on background threads
             allowed.add('f015db5888a6822e8c0994cec43192881a87886188e5de6baf81ba4e922f438e')
+            # Wave 33 IFF_ALLMULTI on en0 for mDNS/AirPlay/IPv6 multicast
+            allowed.add('c71bfee054cf0e78154f74388b07b866b8ab326fa50384e801a5d8b7a9725bae')
         if hashlib.sha256(data).hexdigest() not in allowed:raise ValueError('Frozen network donor changed')
     text=(ROOT/'upstream17/WifiNet.cpp').read_text(encoding='utf-8')
     text=replace(text,'#include "nw_abi.h"','#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <sys/errno.h>')
