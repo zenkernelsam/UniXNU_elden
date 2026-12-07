@@ -84,6 +84,9 @@ int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
 #define PIANO_WIFI_8021X_VERSION 1u
 #define PIANO_WIFI_8021X_MSG_MAX 2048u
 #define PIANO_WIFI_8021X_EAPOL_MAX 1500u   /* an EAPOL PDU, from its version byte on */
+#define PIANO_WIFI_8021X_AUTH_MAX 512u     /* opaque SAE Commit/Confirm payload */
+#define PIANO_WIFI_8021X_PROFILE_FLAG_PMK 0x01u /* psk[0..63] is 64-hex pre-derived PMK (forbid SAE) */
+#define PIANO_WIFI_8021X_AUTH_FLAG_H2E 0x01u    /* AP RSNXE BIT(5) Hash-to-Element */
 #define PIANO_WIFI_POST_JOIN_DISCONNECT_GRACE_MS 500u
 
 struct piano_wifi_8021x_hdr {
@@ -98,13 +101,17 @@ enum {
   PIANO_WIFI_8021X_EAPOL_RX = 2,    /* struct piano_wifi_8021x_eapol, then the PDU */
   PIANO_WIFI_8021X_RESULT = 3,      /* struct piano_wifi_8021x_result */
   PIANO_WIFI_8021X_PROFILE = 4,     /* struct piano_wifi_8021x_profile; ephemeral menu credential */
+  PIANO_WIFI_8021X_AUTH_START = 5,  /* struct piano_wifi_8021x_auth_start; begin WPA3-SAE */
+  PIANO_WIFI_8021X_AUTH_RX = 6,     /* struct piano_wifi_8021x_auth_frame, then SAE payload */
   /* client -> kext */
   PIANO_WIFI_8021X_EAPOL_TX = 16,   /* struct piano_wifi_8021x_eapol (src ignored), then the PDU */
   PIANO_WIFI_8021X_KEY = 17,        /* struct piano_wifi_8021x_key */
   PIANO_WIFI_8021X_AUTHORIZE = 18,  /* struct piano_wifi_8021x_request */
   PIANO_WIFI_8021X_LINK_QUERY = 19, /* struct piano_wifi_8021x_request (generation ignored): a LINK message comes back */
-  PIANO_WIFI_8021X_LEAVE = 20       /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
+  PIANO_WIFI_8021X_LEAVE = 20,      /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
                                        kext deauthenticates and the association ends (the LINK message says so) */
+  PIANO_WIFI_8021X_AUTH_TX = 21,    /* struct piano_wifi_8021x_auth_frame, then SAE payload */
+  PIANO_WIFI_8021X_AUTH_DONE = 22   /* struct piano_wifi_8021x_auth_done; SAE result + PMKID */
 };
 
 /* A menu SET 20 has no root-only file for the supplicant to read.  The kext sends
@@ -113,10 +120,10 @@ enum {
 struct piano_wifi_8021x_profile {
   uint32_t version;
   uint32_t generation;
-  uint8_t security;                /* 0 open, 1 WPA2-PSK */
+  uint8_t security;                /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE, 3 Auto (WPA2/WPA3) */
   uint8_t ssid_len;
-  uint8_t psk_len;                 /* 0, 8..63 passphrase, or 64 hex PMK */
-  uint8_t reserved;
+  uint8_t psk_len;                 /* 0, 1..64 passphrase, or 64 hex PMK */
+  uint8_t flags;                   /* PIANO_WIFI_8021X_PROFILE_FLAG_* */
   uint8_t ssid[32];
   uint8_t psk[64];
 } __attribute__((packed));
@@ -178,7 +185,7 @@ struct piano_wifi_8021x_eapol {
  * command and wipes every copy of its own as soon as the command is sent. */
 struct piano_wifi_8021x_key {
   uint32_t generation;
-  uint8_t group;           /* 0 pairwise, 1 group */
+  uint8_t group;           /* 0 pairwise, 1 group (GTK), 2 integrity group (IGTK, host-only) */
   uint8_t index;
   uint8_t cipher;          /* the suite type: 4 CCMP-128 (pairwise and group), 2 TKIP (group only) */
   uint8_t key_len;         /* bytes used in key */
@@ -200,6 +207,31 @@ struct piano_wifi_8021x_result {
   int16_t status;
   uint32_t detail;
   uint32_t generation;
+} __attribute__((packed));
+
+struct piano_wifi_8021x_auth_start {
+  uint32_t generation;
+  uint8_t own[6];
+  uint8_t bssid[6];
+  uint8_t akm;             /* 8 = SAE */
+  uint8_t flags;           /* PIANO_WIFI_8021X_AUTH_FLAG_* */
+  uint16_t group;          /* 19 = NIST P-256 */
+} __attribute__((packed));
+
+struct piano_wifi_8021x_auth_frame {
+  uint32_t generation;
+  uint16_t auth_alg;       /* 3 = SAE */
+  uint16_t auth_seq;       /* 1 = Commit, 2 = Confirm */
+  uint16_t status;         /* 0, 76 (anti-clogging), 126 (H2E) */
+  uint16_t body_len;       /* opaque SAE payload bytes following this struct */
+} __attribute__((packed));
+
+struct piano_wifi_8021x_auth_done {
+  uint32_t generation;
+  uint16_t status;         /* 0 = success, non-zero = failed (14/23 = bad key) */
+  uint8_t has_pmkid;       /* 1 when pmkid[16] is valid */
+  uint8_t reserved;
+  uint8_t pmkid[16];
 } __attribute__((packed));
 
 #ifdef __cplusplus

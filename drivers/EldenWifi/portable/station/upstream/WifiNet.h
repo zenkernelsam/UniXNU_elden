@@ -45,9 +45,14 @@ static_assert(sizeof(piano_wifi_8021x_key) == 48, "the key message's size is par
 static_assert(sizeof(piano_wifi_8021x_request) == 8, "the request's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_result) == 12, "the result's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_profile) == 108, "the profile message's size is part of the boundary");
+static_assert(sizeof(piano_wifi_8021x_auth_start) == 20, "the auth start message's size is part of the boundary");
+static_assert(sizeof(piano_wifi_8021x_auth_frame) == 12, "the auth frame header's size is part of the boundary");
+static_assert(sizeof(piano_wifi_8021x_auth_done) == 24, "the auth done message's size is part of the boundary");
 
 // ---------------------------------------------------------------------------------------------- the client's requests
-enum NetRequestKind : uint32_t { kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave };
+enum NetRequestKind : uint32_t {
+  kNetReqNone = 0, kNetReqEapol, kNetReqKey, kNetReqAuthorize, kNetReqLinkQuery, kNetReqLeave, kNetReqAuthTx, kNetReqAuthDone
+};
 
 struct NetRequest {
   uint32_t kind = kNetReqNone;
@@ -59,6 +64,12 @@ struct NetRequest {
   piano_wifi_8021x_key key = {};
   // LEAVE
   uint16_t reason = 0;
+  // AUTH_TX / AUTH_DONE (WPA3-SAE)
+  uint16_t authAlg = 0, authSeq = 0, authStatus = 0;
+  const uint8_t *authBody = nullptr;
+  uint32_t authBodyLength = 0;
+  bool hasPmkid = false;
+  uint8_t pmkid[16] = {};
   int error = 0;   // why the message was refused (an errno), 0 when it was read
 };
 
@@ -90,10 +101,15 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(piano_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip;
-    if (r.key.group > 1 || (!ccmp && !tkip) || (tkip && !r.key.group)) break;
-    if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
-    if ((!r.key.group && r.key.index != 0) || (r.key.group && (r.key.index < 1 || r.key.index > 3))) break;
+    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip,
+               bip = r.key.cipher == 6;
+    if (r.key.group == 2) {
+      if (!bip || r.key.key_len != 16 || (r.key.index != 4 && r.key.index != 5)) break;
+    } else {
+      if (r.key.group > 1 || (!ccmp && !tkip) || (tkip && !r.key.group)) break;
+      if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
+      if ((!r.key.group && r.key.index != 0) || (r.key.group && (r.key.index < 1 || r.key.index > 3))) break;
+    }
     r.kind = kNetReqKey;
     return r;
   }
@@ -106,6 +122,29 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     r.kind = r.type == PIANO_WIFI_8021X_AUTHORIZE ? kNetReqAuthorize : r.type == PIANO_WIFI_8021X_LEAVE ? kNetReqLeave
                                                                                                      : kNetReqLinkQuery;
     return r;
+  case PIANO_WIFI_8021X_AUTH_TX: {
+    if (bodyLength < sizeof(piano_wifi_8021x_auth_frame)) break;
+    r.generation = get32(body);
+    r.authAlg = uint16_t(get16(body + 4));
+    r.authSeq = uint16_t(get16(body + 6));
+    r.authStatus = uint16_t(get16(body + 8));
+    r.authBodyLength = get16(body + 10);
+    if (r.authAlg != 3 || (r.authSeq != 1 && r.authSeq != 2) || r.authBodyLength > PIANO_WIFI_8021X_AUTH_MAX ||
+        sizeof(piano_wifi_8021x_auth_frame) + r.authBodyLength != bodyLength)
+      break;
+    r.authBody = body + sizeof(piano_wifi_8021x_auth_frame);
+    r.kind = kNetReqAuthTx;
+    return r;
+  }
+  case PIANO_WIFI_8021X_AUTH_DONE: {
+    if (bodyLength != sizeof(piano_wifi_8021x_auth_done)) break;
+    r.generation = get32(body);
+    r.authStatus = uint16_t(get16(body + 4));
+    r.hasPmkid = body[6] != 0;
+    copy(r.pmkid, body + 8, 16);
+    r.kind = kNetReqAuthDone;
+    return r;
+  }
   default:
     break;
   }
@@ -118,7 +157,9 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
 inline void netWipeRequest(NetRequest &r)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&r.key), sizeof r.key);
+  netdetail::wipe(r.pmkid, sizeof r.pmkid);
   r.pdu = nullptr;
+  r.authBody = nullptr;
 }
 
 // ------------------------------------------------------------------------------------------- the kext's messages
@@ -180,13 +221,61 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
 
 // ------------------------------------------------------------------------------------------------ EAPOL frames
 // Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes.
-inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm)
+inline uint32_t netBuildAuthStart(uint8_t *m, uint32_t capacity, uint32_t seq, const piano_wifi_8021x_auth_start &start)
 {
-  if (!out || capacity < 22) return 0;
-  const uint8_t e[22] = {kDot11ElementRsn, 20, 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00,
-                         0x0f, 0xac, akm, 0, 0};
-  netdetail::copy(out, e, 22);
-  return 22;
+  const uint32_t length = kNetHdrBytes + sizeof start;
+  if (!m || capacity < length) return 0;
+  netHeader(m, PIANO_WIFI_8021X_AUTH_START, length, seq);
+  netdetail::copy(m + kNetHdrBytes, reinterpret_cast<const uint8_t *>(&start), sizeof start);
+  return length;
+}
+
+inline uint32_t netBuildAuthRx(uint8_t *m, uint32_t capacity, uint32_t seq, uint32_t generation, uint16_t authAlg,
+                               uint16_t authSeq, uint16_t status, const uint8_t *body, uint32_t bodyLen)
+{
+  using namespace netdetail;
+  const uint32_t length = kNetHdrBytes + sizeof(piano_wifi_8021x_auth_frame) + bodyLen;
+  if (!m || (bodyLen && !body) || bodyLen > PIANO_WIFI_8021X_AUTH_MAX || capacity < length) return 0;
+  netHeader(m, PIANO_WIFI_8021X_AUTH_RX, length, seq);
+  uint8_t *p = m + kNetHdrBytes;
+  put32(p, generation);
+  put16(p + 4, authAlg);
+  put16(p + 6, authSeq);
+  put16(p + 8, status);
+  put16(p + 10, bodyLen);
+  if (bodyLen) copy(p + sizeof(piano_wifi_8021x_auth_frame), body, bodyLen);
+  return length;
+}
+
+inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                              bool pmf = false, bool mfpRequired = false, uint8_t groupMgmtCipher = 0,
+                              const uint8_t *pmkid = nullptr)
+{
+  if (!pmf) {
+    if (!out || capacity < 22) return 0;
+    const uint8_t e[22] = {kDot11ElementRsn, 20, 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00,
+                           0x0f, 0xac, akm, 0, 0};
+    netdetail::copy(out, e, 22);
+    return 22;
+  }
+  const uint32_t bodyLen = 20u + 2u + (pmkid ? 16u : 0u) + 4u;
+  const uint32_t total = 2u + bodyLen;
+  if (!out || capacity < total) return 0;
+  const uint16_t caps = uint16_t(kRsnCapMfpCapable | (mfpRequired ? kRsnCapMfpRequired : 0u));
+  uint32_t at = 0;
+  out[at++] = kDot11ElementRsn;
+  out[at++] = uint8_t(bodyLen);
+  netdetail::put16(out + at, 1); at += 2;
+  out[at++] = 0x00; out[at++] = 0x0f; out[at++] = 0xac; out[at++] = group;
+  netdetail::put16(out + at, 1); at += 2;
+  out[at++] = 0x00; out[at++] = 0x0f; out[at++] = 0xac; out[at++] = pairwise;
+  netdetail::put16(out + at, 1); at += 2;
+  out[at++] = 0x00; out[at++] = 0x0f; out[at++] = 0xac; out[at++] = akm;
+  netdetail::put16(out + at, caps); at += 2;
+  netdetail::put16(out + at, pmkid ? 1u : 0u); at += 2;
+  if (pmkid) { netdetail::copy(out + at, pmkid, 16); at += 16; }
+  out[at++] = 0x00; out[at++] = 0x0f; out[at++] = 0xac; out[at++] = groupMgmtCipher ? groupMgmtCipher : 6u;
+  return total;
 }
 
 // An EAPOL PDU into an Ethernet frame: to the access point, from the station, type 0x888e.

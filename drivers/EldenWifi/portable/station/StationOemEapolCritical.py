@@ -5,7 +5,7 @@ import hashlib
 from ProfileReadySource import derive
 
 
-READY_SOURCE_SHA = 'c0032ca727425057211c906bd5d34053e8ecc37c06d0201d784b65a36a2d440d'
+READY_SOURCE_SHA = '3134fe2a0ee29a1660b08d289ce765f96f57a6ae75e1c7f62c1fcf9add4fed39'
 DP_SOURCE_SHA = '3f04273a5955486cdd9f226a3e721e11ede72b56ff468c5b9251746edec5455c'
 CE_SOURCE_SHA = '8d706d0995947a76d928da31d931219d0cf491372d86f871b97a8ed35d12eb74'
 
@@ -494,7 +494,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    }else{rejoin_at=0;}\n'
         '    if(staFinished(sta)&&sta.error&&!network_notified){\n'
         '        network_notified=1;notice(sta.failedStep,"station ended with a protocol failure");\n'
-        '        if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);\n'
+        '        if(callbacks.connect_done)callbacks.connect_done((sta.badKey||bad_key)?NW_RES_BAD_KEY:NW_RES_FAILED);\n'
         '    }',
     ))
     edits.append((

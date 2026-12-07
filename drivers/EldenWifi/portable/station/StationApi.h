@@ -19,7 +19,7 @@ struct EldenStationPort {
 };
 struct EldenStationProfile {
     uint8_t ssid[32],psk[64],bssid[6];
-    uint8_t ssid_bytes,psk_bytes,security,has_bssid;
+    uint8_t ssid_bytes,psk_bytes,security,has_bssid,key_is_pmk;
 };
 struct EldenStationStatus {
     int step,error,failed_step;
@@ -37,6 +37,7 @@ int elden_wifi_station_profile(const struct EldenStationProfile *);
 int elden_wifi_station_bss_get(int,struct nw_bss_info *);
 int elden_wifi_station_scan(const uint8_t *,size_t);
 int elden_wifi_station_connect(const uint8_t *,size_t,const uint8_t *,const char *,size_t);
+int elden_wifi_station_connect_ex(const uint8_t *,size_t,const uint8_t *,const char *,size_t,uint8_t,uint8_t);
 void elden_wifi_station_disconnect(void);
 void elden_wifi_station_power(int);
 int elden_wifi_station_tx(const uint8_t *,size_t);

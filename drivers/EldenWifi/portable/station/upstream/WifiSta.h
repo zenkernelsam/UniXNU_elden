@@ -237,6 +237,11 @@ struct Sta {
   uint8_t groupCipher = 0, pairwise = 0, akm = 0, groupMgmtCipher = 0;
   bool hasPmkid = false, saeWaiting = false, badKey = false, saQueryPending = false;
   uint8_t pmkid[16] = {}, saQueryTransId[2] = {};
+  // WPA3-SAE multi-round authentication relay buffers (pure POD in BSS)
+  bool saeStarted = false, saeRxReady = false, saeTxPending = false;
+  uint16_t saeRxAlg = 0, saeRxSeq = 0, saeRxStatus = 0, saeRxLen = 0;
+  uint16_t saeTxSeq = 0, saeTxStatus = 0, saeTxLen = 0;
+  uint8_t saeRxBody[512] = {}, saeTxBody[512] = {};
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -709,6 +714,11 @@ inline void resetJoin(Sta &s)
   s.tdPhase = 0;
   s.teardownWait = 0;
   s.saeWaiting = false;
+  s.saeStarted = false;
+  s.saeRxReady = false;
+  s.saeTxPending = false;
+  s.saeRxLen = 0;
+  s.saeTxLen = 0;
   s.badKey = false;
   s.hasPmkid = false;
   s.saQueryPending = false;
@@ -936,21 +946,37 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
     }
-    if (a.kind == kDot11AnsAuth && a.toUs && a.authSeq == kDot11AuthRespSeq) {
-      ++s.mgmtOurs;
-      if (s.step != kStaAuth || s.authAnswered) return true;
-      s.authAnswered = true;
-      s.authStatus = a.status;
-      s.authMs = uint32_t(nowMs - s.sentAt);
-      say(s, kStaRepAuthAnswer, a.status, s.authMs);
-      if (a.status != kDot11StatusSuccess) {
-        failCandidate(s, kStaErrAuthRefused, nowMs);
+    if (a.kind == kDot11AnsAuth && a.toUs) {
+      if (s.akm == kRsnAkmSae) {
+        if (s.step != kStaAuth || a.authAlg != kDot11AuthSae) return true;
+        ++s.mgmtOurs;
+        if (a.authBodyLen <= sizeof s.saeRxBody) {
+          s.saeRxAlg = a.authAlg;
+          s.saeRxSeq = a.authSeq;
+          s.saeRxStatus = a.status;
+          s.saeRxLen = uint16_t(a.authBodyLen);
+          for (uint32_t i = 0; i < a.authBodyLen; ++i) s.saeRxBody[i] = a.authBody[i];
+          s.saeRxReady = true;
+          s.deadline = nowMs + s.options.frameWaitMs * 4;
+        }
         return true;
       }
-      s.tries = 0;
-      s.frameOut = false;
-      enter(s, kStaAssoc, nowMs, s.options.frameWaitMs * 2);
-      return true;
+      if (a.authSeq == kDot11AuthRespSeq) {
+        ++s.mgmtOurs;
+        if (s.step != kStaAuth || s.authAnswered) return true;
+        s.authAnswered = true;
+        s.authStatus = a.status;
+        s.authMs = uint32_t(nowMs - s.sentAt);
+        say(s, kStaRepAuthAnswer, a.status, s.authMs);
+        if (a.status != kDot11StatusSuccess) {
+          failCandidate(s, kStaErrAuthRefused, nowMs);
+          return true;
+        }
+        s.tries = 0;
+        s.frameOut = false;
+        enter(s, kStaAssoc, nowMs, s.options.frameWaitMs * 2);
+        return true;
+      }
     }
     if (a.kind == kDot11AnsAssoc && a.toUs) {
       ++s.mgmtOurs;
@@ -1209,6 +1235,29 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (nowMs > s.deadline) fail(s, kStaErrTimeout, nowMs);
     break;
   case kStaAuth:
+    if (s.akm == kRsnAkmSae) {
+      if (!s.saeWaiting) {
+        s.saeWaiting = true;
+        s.saeStarted = true;
+        s.deadline = nowMs + s.options.frameWaitMs * 6;
+        break;
+      }
+      if (s.saeTxPending && paced) {
+        const StaDma &d = s.env.frame[kStaFrameAuth];
+        const uint32_t length = dot11BuildAuthSae(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq,
+                                                  s.saeTxSeq, s.saeTxStatus, s.saeTxBody, s.saeTxLen);
+        s.saeTxPending = false;
+        if (!length || !postFrame(s, kStaFrameAuth, length, kDot11Auth)) {
+          fail(s, kStaErrBuild, nowMs);
+          break;
+        }
+        s.deadline = nowMs + s.options.frameWaitMs * 4;
+        break;
+      }
+      if (nowMs > s.deadline) failCandidate(s, kStaErrNoAnswer, nowMs);
+      break;
+    }
+    [[fallthrough]];
   case kStaAssoc: {
     const bool auth = s.step == kStaAuth;
     if (!s.frameOut) {
@@ -1340,6 +1389,42 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.step != kStaPeerAssoc && nowMs > s.deadline + s.options.stepMs)
     fail(s, kStaErrTimeout, nowMs);
   return s.step;
+}
+
+inline bool staSaeOfferTx(Sta &s, uint16_t authSeq, uint16_t status, const uint8_t *body, uint32_t len)
+{
+  if (s.step != kStaAuth || s.akm != kRsnAkmSae || s.saeTxPending || len > sizeof s.saeTxBody) return false;
+  s.saeTxSeq = authSeq;
+  s.saeTxStatus = status;
+  s.saeTxLen = uint16_t(len);
+  for (uint32_t i = 0; i < len; ++i) s.saeTxBody[i] = body[i];
+  s.saeTxPending = true;
+  return true;
+}
+
+inline bool staSaeDone(Sta &s, uint16_t status, bool hasPmkid, const uint8_t *pmkid, uint64_t nowMs)
+{
+  if (s.step != kStaAuth || s.akm != kRsnAkmSae) return false;
+  s.saeWaiting = false;
+  s.saeTxPending = false;
+  s.saeRxReady = false;
+  if (status == kDot11StatusSuccess) {
+    s.hasPmkid = hasPmkid && pmkid != nullptr;
+    for (unsigned i = 0; i < 16; ++i) s.pmkid[i] = s.hasPmkid ? pmkid[i] : 0;
+    s.authAnswered = true;
+    s.authStatus = 0;
+    s.tries = 0;
+    s.frameOut = false;
+    stadetail::enter(s, kStaAssoc, nowMs, s.options.frameWaitMs * 2);
+    return true;
+  }
+  if (status == 14 || status == 23) {
+    s.badKey = true;
+    stadetail::fail(s, kStaErrAuthRefused, nowMs);
+  } else {
+    stadetail::failCandidate(s, kStaErrAuthRefused, nowMs);
+  }
+  return true;
 }
 
 }  // namespace pianowifi

@@ -6,7 +6,7 @@ the already-owned TCL/WBM configuration/pointers, not frame/key/SSID data.
 from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parent
-EXPECTED='b8793cf5cebdbeef6ffb656c8a78fcb65612545691debec492a665d73dd56731'
+EXPECTED='48b15873c160f4108290d1cbb8ee74a6357b7d27cf83f66f68a3449c829f6577'
 OBSERVATION=r'''
 static void diag_line(const char *name,const uint32_t *values,unsigned count){
     if(!owner_io.note)return;
