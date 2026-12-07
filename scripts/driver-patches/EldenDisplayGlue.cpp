@@ -83,7 +83,7 @@ static void previewWorker(void *argument,wait_result_t) {
     auto send=[&](const char *text)->bool {
         while(previewCounter()-began<hz*15ULL) {
             if(elden_usb_preview_line(text,(unsigned)strlen(text)))return true;
-            IOSleep(2);
+            IOSleep(2); /* GUARDRAIL_ALLOW: async previewWorker USB transport backoff, non-hotpath */
         }
         return false;
     };
@@ -201,7 +201,7 @@ void native_legacy_display_probe(void) {
 void native_legacy_display_late_probe(void) {
     if(!requested || stage)return;
     stage=1;
-    for(unsigned n=0;n<3000 && !elden_recovery_armed();++n)IOSleep(10);
+    for(unsigned n=0;n<3000 && !elden_recovery_armed();++n)IOSleep(10); /* GUARDRAIL_ALLOW: one-shot boot late_probe wait for recovery arming, non-hotpath */
     if(!elden_recovery_armed()){report("\nELDEN_DISPLAY refused: recovery not armed\n");return;}
     PE_Video video={};
     bool videoOK=videoQualified(video),metaOK=originalClassQualified();

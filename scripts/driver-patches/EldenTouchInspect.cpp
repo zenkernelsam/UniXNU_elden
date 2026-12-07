@@ -92,7 +92,7 @@ static void inspect() {
     report("\nELDEN_TOUCH_INSPECT end writes=0 no-controller-claim\n");
 }
 static void worker(void *,wait_result_t) {
-    for(unsigned n=0;n<12000 && (!elden_recovery_armed() || native_owner_data_status!=0 || !elden_init_exec_accepted);++n)IOSleep(10);
+    for(unsigned n=0;n<12000 && (!elden_recovery_armed() || native_owner_data_status!=0 || !elden_init_exec_accepted);++n)IOSleep(10); /* GUARDRAIL_ALLOW: one-shot boot diagnostic worker wait, non-hotpath */
     if(elden_recovery_armed() && native_owner_data_status==0 && elden_init_exec_accepted)inspect();
     else report("\nELDEN_TOUCH_INSPECT refused baseline not ready\n");
     thread_terminate(current_thread());

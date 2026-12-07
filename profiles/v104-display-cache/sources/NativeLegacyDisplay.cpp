@@ -749,6 +749,17 @@ public:
         // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when sheng-vsync asks for more.
         unsigned hz=0;PE_parse_boot_argn("sheng-vsync",&hz,sizeof(hz));
         if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
+        // Wave 30-Sprint 1: Publish IOMFBNumLayers = {MaxNumLayers: 1} before registerService
+        // so WindowServer/CoreAnimation always sees single-layer composition from boot without
+        // racing against SensorPageNativeHid.cpp's post-registration property write.
+        if(primary) {
+            OSDictionary *layers=OSDictionary::withCapacity(1);
+            OSNumber *count=OSNumber::withNumber(1ULL,32);
+            if(layers && count && layers->setObject("MaxNumLayers",count)) {
+                setProperty("IOMFBNumLayers",layers);
+            }
+            OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+        }
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
     bool isMainDisplay() override {return primary;}

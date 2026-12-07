@@ -1,3 +1,228 @@
+
+#include <sys/dirent.h>
+#include <sys/sysctl.h>
+
+/* Wave 29x32: Apple PMU monotonic clock sysctls (aligned with ios-on-switch-lmao SwitchMonotonicClock.cpp).
+ * Fixes 21H461 locationd SIGABRT crash-loop inside CoreTime TMSetSourceUnavailable! */
+struct w29x32_latched_time {
+    uint64_t monotonic_usec;
+    uint64_t mach_time;
+};
+static uint64_t w29x32_mono_base_usec;
+static int64_t w29x32_mono_offset_usec;
+static int w29x32_mono_offset_set;
+static int w29x32_mono_registered;
+static struct sysctl_oid w29x32_mono_oids[4];
+
+static struct w29x32_latched_time w29x32_mono_latch(void) {
+    struct w29x32_latched_time t;
+    uint64_t ns = 0;
+    t.mach_time = mach_absolute_time();
+    absolutetime_to_nanoseconds(t.mach_time, &ns);
+    t.monotonic_usec = w29x32_mono_base_usec + (ns / 1000ULL);
+    return t;
+}
+
+static int w29x32_mono_sec SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    uint32_t secs = (uint32_t)(w29x32_mono_latch().monotonic_usec / 1000000ULL);
+    return SYSCTL_OUT(req, &secs, sizeof(secs));
+}
+
+static int w29x32_mono_usecs SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    struct w29x32_latched_time t = w29x32_mono_latch();
+    size_t len = sizeof(t);
+    if (req->oldptr && req->oldlen < len) len = req->oldlen;
+    return SYSCTL_OUT(req, &t, len);
+}
+
+static int w29x32_mono_rate SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    uint64_t rate = 1000ULL;
+    return SYSCTL_OUT(req, &rate, sizeof(rate));
+}
+
+static int w29x32_mono_offset SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int64_t off = 0;
+    if (__atomic_load_n(&w29x32_mono_offset_set, __ATOMIC_ACQUIRE)) {
+        off = __atomic_load_n(&w29x32_mono_offset_usec, __ATOMIC_RELAXED);
+    } else {
+        clock_sec_t cs = 0;
+        clock_usec_t cu = 0;
+        clock_get_calendar_microtime(&cs, &cu);
+        struct w29x32_latched_time t = w29x32_mono_latch();
+        uint64_t utc_usec = (uint64_t)cs * 1000000ULL + (uint64_t)cu;
+        off = (int64_t)(utc_usec - t.monotonic_usec);
+    }
+    int err = SYSCTL_OUT(req, &off, sizeof(off));
+    if (err || !req->newptr) return err;
+    int64_t next = 0;
+    err = SYSCTL_IN(req, &next, sizeof(next));
+    if (err) return err;
+    __atomic_store_n(&w29x32_mono_offset_usec, next, __ATOMIC_RELAXED);
+    __atomic_store_n(&w29x32_mono_offset_set, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static void w29x32_init_oid(struct sysctl_oid *oid, const char *name, int kind,
+    int (*handler) SYSCTL_HANDLER_ARGS, const char *fmt, const char *descr) {
+    memset(oid, 0, sizeof(*oid));
+    oid->oid_parent = &sysctl__kern_children;
+    oid->oid_number = OID_AUTO;
+    oid->oid_kind = kind | CTLFLAG_OID2;
+    oid->oid_name = name;
+    oid->oid_handler = handler;
+    oid->oid_fmt = fmt;
+    oid->oid_descr = descr;
+    oid->oid_version = SYSCTL_OID_VERSION;
+}
+
+static void w29x32_register_monotonic_clock(void) {
+    if (__atomic_exchange_n(&w29x32_mono_registered, 1, __ATOMIC_ACQ_REL)) return;
+    clock_sec_t cs = 0;
+    clock_usec_t cu = 0;
+    clock_get_calendar_microtime(&cs, &cu);
+    if ((int64_t)cs > 946684800LL) {
+        w29x32_mono_base_usec = (uint64_t)((int64_t)cs - 946684800LL) * 1000000ULL;
+    } else {
+        w29x32_mono_base_usec = 1000000ULL;
+    }
+    const int kRead = CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED;
+    const int kRW = CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED;
+    w29x32_init_oid(&w29x32_mono_oids[0], "monotonicclock", CTLTYPE_INT | kRead,
+        w29x32_mono_sec, "IU", "elapsed time");
+    w29x32_init_oid(&w29x32_mono_oids[1], "monotonicclock_usecs", CTLTYPE_QUAD | kRead,
+        w29x32_mono_usecs, "Q", "elapsed time");
+    w29x32_init_oid(&w29x32_mono_oids[2], "monotonicclock_rate_usecs", CTLTYPE_QUAD | kRead,
+        w29x32_mono_rate, "Q", "elapsed time rate");
+    w29x32_init_oid(&w29x32_mono_oids[3], "monotoniclock_offset_usecs", CTLTYPE_QUAD | kRW,
+        w29x32_mono_offset, "Q", "calendar time offset");
+    for (unsigned i = 0; i < 4u; ++i) sysctl_register_oid(&w29x32_mono_oids[i]);
+    printf("ELDEN_MONOTONIC_CLOCK registered=4 base_sec=%llu\n",
+        (unsigned long long)(w29x32_mono_base_usec / 1000000ULL));
+}
+
+static char w29x30_dir_buf[4096];
+static char w29x30_file_buf[4096];
+static char w29x30_pick[4][256];
+
+static int w29x30_has_sub(const char *s, unsigned len, const char *sub) {
+    unsigned slen = (unsigned)strlen(sub);
+    if (slen == 0u || len < slen) return 0;
+    for (unsigned i = 0; i + slen <= len; ++i) {
+        unsigned j = 0;
+        while (j < slen && s[i + j] == sub[j]) ++j;
+        if (j == slen) return 1;
+    }
+    return 0;
+}
+
+static int w29x30_is_target_ips(const char *nm, unsigned len) {
+    if (len < 15u) return 0;
+    if (nm[len - 4u] != '.' || nm[len - 3u] != 'i' || nm[len - 2u] != 'p' || nm[len - 1u] != 's') return 0;
+    if (!w29x30_has_sub(nm, len, "2026-12-06")) return 0;
+    return w29x30_has_sub(nm, len, "locationd") ||
+           w29x30_has_sub(nm, len, "SpringBoard") ||
+           w29x30_has_sub(nm, len, "backboardd") ||
+           w29x30_has_sub(nm, len, "AegirPoster") ||
+           w29x30_has_sub(nm, len, "wifid");
+}
+
+static void w29x30_dump_file(const char *path) {
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = NULLVP;
+    int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+    if (err || !vp) {
+        printf("\nELDEN_DIAG_OPEN_ERR path=%s err=%d\n", path, err);
+        return;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    err = vnode_getattr(vp, &va, ctx);
+    if (!err) {
+        int len = va.va_data_size > 3840u ? 3840 : (int)va.va_data_size;
+        int resid = len;
+        err = vn_rdwr(UIO_READ, vp, w29x30_file_buf, len, 0, UIO_SYSSPACE,
+            IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        if (!err && resid >= 0 && resid <= len) {
+            len -= resid;
+            printf("\nELDEN_DIAG_FILE path=%s size=%llu head=%d\n", path, (unsigned long long)va.va_data_size, len);
+            for (int at = 0; at < len;) {
+                int n = 0;
+                while (at + n < len && n < 120 && w29x30_file_buf[at + n] != '\n') ++n;
+                if (n > 0) printf("DIAG: %.*s\n", n, w29x30_file_buf + at);
+                at += n;
+                if (at < len && w29x30_file_buf[at] == '\n') ++at;
+            }
+        }
+    }
+    vnode_close(vp, FREAD, ctx);
+}
+
+static void w29x30_scan_crashes(unsigned round) {
+    static const char *const roots[] = {
+        "/private/var/mobile/Library/Logs/CrashReporter",
+        "/private/var/root/Library/Logs/CrashReporter",
+        "/Library/Logs/DiagnosticReports",
+    };
+    vfs_context_t ctx = vfs_context_kernel();
+    unsigned picked = 0, total = 0, today = 0;
+    printf("\nELDEN_DIAG_SCAN_BEGIN round=%u\n", round);
+    for (unsigned r = 0; r < 3u; ++r) {
+        vnode_t dir = NULLVP;
+        if (vnode_lookup(roots[r], 0, &dir, ctx) != 0 || !dir) continue;
+        if (vnode_vtype(dir) == VDIR) {
+            off_t off = 0;
+            int eof = 0;
+            while (!eof) {
+                uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
+                if (!uio) break;
+                uio_addiov(uio, CAST_USER_ADDR_T(w29x30_dir_buf), sizeof(w29x30_dir_buf));
+                int count = 0;
+                int err = VNOP_READDIR(dir, uio, 0, &eof, &count, ctx);
+                size_t got = sizeof(w29x30_dir_buf) - (size_t)uio_resid(uio);
+                off = uio_offset(uio);
+                uio_free(uio);
+                if (err || !got) break;
+                for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
+                    const struct dirent *d = (const struct dirent *)(w29x30_dir_buf + at);
+                    if (!d->d_reclen) { eof = 1; break; }
+                    at += d->d_reclen;
+                    if (!d->d_ino || d->d_type != DT_REG) continue;
+                    ++total;
+                    if (w29x30_has_sub(d->d_name, d->d_namlen, "2026-12-06")) {
+                        ++today;
+                        if (today <= 48u) {
+                            printf("ELDEN_CRASH_TODAY %s/%.*s\n", roots[r], (int)d->d_namlen, d->d_name);
+                        }
+                    }
+                    if (picked < 4u && w29x30_is_target_ips(d->d_name, d->d_namlen)) {
+                        snprintf(w29x30_pick[picked], sizeof(w29x30_pick[0]), "%s/%.*s",
+                            roots[r], (int)d->d_namlen, d->d_name);
+                        ++picked;
+                    }
+                }
+            }
+        }
+        vnode_put(dir);
+    }
+    printf("ELDEN_DIAG_SCAN_END round=%u total=%u today=%u picked=%u\n", round, total, today, picked);
+    for (unsigned i = 0; i < picked; ++i) {
+        w29x30_dump_file(w29x30_pick[i]);
+    }
+}
+
+static void w29x30_diag_thread(void *arg, wait_result_t wr) {
+    (void)arg; (void)wr;
+    static int w29x30_chan;
+    (void)tsleep(&w29x30_chan, PWAIT, "edig1", 55 * hz);
+    w29x30_scan_crashes(1u);
+    thread_terminate(current_thread());
+}
+
 // SPDX-License-Identifier: MIT
 // Adapted from UniXNU's BootWatchdogPolicy.c: normal launchd overrides on RAM Data.
 // Explicit board bring-up switch; no executable, trust, or critical-exit patches.
@@ -325,7 +550,7 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
     PE_parse_boot_argn("elden-disable-watchdogd", &enabled, sizeof(enabled));
     if (enabled != 1) return 0;
     if (native_owner_data_status != 0 || native_owner_data_readonly != 0 ||
-        native_owner_data_seed_size != UINT64_C(536870912)) return EINVAL;
+        native_owner_data_seed_size != UINT64_C(2147483648)) return EINVAL;
     static const char directory[] = "/private/var/db/com.apple.xpc.launchd";
     static const char path[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
     static const char marker[] = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
@@ -333,15 +558,25 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.watchdogd</key><true/></dict></plist>\n";
     static const char policy_unported[] = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
         "<key>com.apple.watchdogd</key><true/>"
-        "<key>com.apple.nehelper</key><true/>"
-        "<key>com.apple.locationd</key><true/></dict></plist>\n";
+        "<key>com.apple.softwareupdateservicesd</key><true/>"
+        "<key>com.apple.fairplayd.A2</key><true/>"
+        "<key>com.apple.lskdd</key><true/>"
+        "<key>com.apple.liveactivitiesd</key><true/>"
+        "<key>com.apple.duetexpertd</key><true/>"
+        "<key>com.apple.biomesyncd</key><true/>"
+        "<key>com.apple.PerfPowerServices</key><true/>"
+        "<key>com.apple.PerfPowerServicesExtended</key><true/>"
+        "<key>com.apple.perfpowermetricd</key><true/>"
+        "<key>com.apple.coreduetd</key><true/>"
+        "<key>com.apple.audiomxd</key><true/>"
+        "</dict></plist>\n";
     int unported = 0;
     if (!PE_parse_boot_argn("elden-disable-unported-services", &unported, sizeof(unported)))
         PE_parse_boot_argn("edus", &unported, sizeof(unported));
     if (unported != 0 && unported != 1) return EINVAL;
     const char *policy = unported ? policy_unported : policy_basic;
     size_t policy_bytes = strlen(policy);
-    if (policy_bytes > 0x600) return EINVAL;
+    if (policy_bytes > 0x1000) return EINVAL;
 
     int error = 0, fd = -1;
     int32_t result = 0;
@@ -364,11 +599,15 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         }
     }
     fd = result;
-    if ((error = copyout(policy, scratch+0x200, policy_bytes))) goto done;
-    struct write_args wr = {.fd=fd, .cbuf=scratch+0x200, .nbyte=policy_bytes};
-    user_ssize_t written = 0;
-    if ((error = write(p, &wr, &written))) goto done;
-    if (written != (user_ssize_t)(policy_bytes)) { error=EIO; goto done; }
+    for (size_t sent = 0; sent < policy_bytes;) {
+        size_t piece = (policy_bytes - sent) < 0x1f0 ? (policy_bytes - sent) : 0x1f0;
+        if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
+        struct write_args wr = {.fd=fd, .cbuf=scratch+0x200, .nbyte=piece};
+        user_ssize_t written = 0;
+        if ((error = write(p, &wr, &written))) goto done;
+        if (written != (user_ssize_t)(piece)) { error=EIO; goto done; }
+        sent += piece;
+    }
     struct fchown_args owner = {.fd=fd, .uid=0, .gid=0};
     if ((error = fchown(p, &owner, &result))) goto done;
     struct fchmod_args mode = {.fd=fd, .mode=0644};
@@ -454,23 +693,23 @@ done:
     printf("ELDEN_BOOT timezone=Asia/Hong_Kong ok=%d err=%d zi_err=%d def_ok=%d\n",
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
     elden_poster_snap_clean_w28k(p, scratch);
-    /* Wave 29r: Stop writing MDM Managed Preferences; one-time clean (marker=w29r)
-     * unlinking the 3 MDM plists (+ .GlobalPreferences.plist if present) and 4 dirty
-     * user preference plists so iPadOS runs on a clean factory-like baseline matching
-     * UniXNU-sheng / UniXNU-gts7xlwifi. Pure-scalar, zero FP/SIMD. */
+    /* Wave 29u: Zero MDM Managed Preferences; one-time clean (marker=w29v) of stale
+     * MDM + user keyboard/InputModePreferences/Accessibility plists. Pure scalar, 0 FP/SIMD. */
     {
-        static const char mp_kbd[] = "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist";
-        static const char mp_pref[] = "/private/var/Managed Preferences/mobile/com.apple.Preferences.plist";
-        static const char mp_ti[] = "/private/var/Managed Preferences/mobile/com.apple.TextInput.preferences.plist";
-        static const char mp_gp[] = "/private/var/Managed Preferences/mobile/.GlobalPreferences.plist";
-        static const char usr_kbd[] = "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist";
-        static const char usr_pref[] = "/private/var/mobile/Library/Preferences/com.apple.Preferences.plist";
-        static const char usr_ti[] = "/private/var/mobile/Library/Preferences/com.apple.TextInput.preferences.plist";
-        static const char usr_uikit[] = "/private/var/mobile/Library/Preferences/com.apple.UIKit.plist";
-        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w29r";
-        int mp_kbd_ul = -1, mp_pref_ul = -1, mp_ti_ul = -1, mp_gp_ul = -1;
-        int usr_kbd_ul = -1, usr_pref_ul = -1, usr_ti_ul = -1, usr_uikit_ul = -1;
-        int kbd_clean = 0;
+        static const char *const kCleanPaths[] = {
+            "/private/var/Managed Preferences/mobile/com.apple.keyboard.preferences.plist",
+            "/private/var/Managed Preferences/mobile/com.apple.Preferences.plist",
+            "/private/var/Managed Preferences/mobile/com.apple.TextInput.preferences.plist",
+            "/private/var/Managed Preferences/mobile/.GlobalPreferences.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.Preferences.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.TextInput.preferences.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.UIKit.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.InputModePreferences.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.Accessibility.plist",
+        };
+        static const char kbd_marker[] = "/private/var/mobile/Library/Caches/.elden_kbd_prefs_clean_w29v";
+        int kbd_clean = 0, unlinked = 0;
         int32_t kres = 0;
         int marker_exists = 0;
         if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
@@ -483,37 +722,14 @@ done:
         }
         if (!marker_exists) {
             kbd_clean = 1;
-            if (copyout(mp_kbd, scratch, sizeof(mp_kbd)) == 0) {
-                struct unlink_args ul = {.path = scratch};
-                mp_kbd_ul = unlink(p, &ul, &kres);
-            }
-            if (copyout(mp_pref, scratch, sizeof(mp_pref)) == 0) {
-                struct unlink_args ul = {.path = scratch};
-                mp_pref_ul = unlink(p, &ul, &kres);
-            }
-            if (copyout(mp_ti, scratch, sizeof(mp_ti)) == 0) {
-                struct unlink_args ul = {.path = scratch};
-                mp_ti_ul = unlink(p, &ul, &kres);
-            }
-            if (copyout(mp_gp, scratch, sizeof(mp_gp)) == 0) {
-                struct unlink_args ul = {.path = scratch};
-                mp_gp_ul = unlink(p, &ul, &kres);
-            }
-            if (copyout(usr_kbd, scratch, sizeof(usr_kbd)) == 0) {
-                struct unlink_args kul = {.path = scratch};
-                usr_kbd_ul = unlink(p, &kul, &kres);
-            }
-            if (copyout(usr_pref, scratch, sizeof(usr_pref)) == 0) {
-                struct unlink_args pul = {.path = scratch};
-                usr_pref_ul = unlink(p, &pul, &kres);
-            }
-            if (copyout(usr_ti, scratch, sizeof(usr_ti)) == 0) {
-                struct unlink_args tul = {.path = scratch};
-                usr_ti_ul = unlink(p, &tul, &kres);
-            }
-            if (copyout(usr_uikit, scratch, sizeof(usr_uikit)) == 0) {
-                struct unlink_args uul = {.path = scratch};
-                usr_uikit_ul = unlink(p, &uul, &kres);
+            for (unsigned ci = 0; ci < sizeof(kCleanPaths) / sizeof(kCleanPaths[0]); ++ci) {
+                const char *cp = kCleanPaths[ci];
+                size_t clen = 0;
+                while (cp[clen]) ++clen;
+                if (copyout(cp, scratch, clen + 1) == 0) {
+                    struct unlink_args ul = {.path = scratch};
+                    if (unlink(p, &ul, &kres) == 0) ++unlinked;
+                }
             }
             if (copyout(kbd_marker, scratch, sizeof(kbd_marker)) == 0) {
                 struct open_args km = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_NOFOLLOW, .mode = 0644};
@@ -526,11 +742,117 @@ done:
                 }
             }
         }
-        printf("ELDEN_KBD_PREFS clean=%d marker=w29r mp_ul=%d/%d/%d/%d usr_ul=%d/%d/%d/%d\n",
-               kbd_clean, mp_kbd_ul, mp_pref_ul, mp_ti_ul, mp_gp_ul,
-               usr_kbd_ul, usr_pref_ul, usr_ti_ul, usr_uikit_ul);
+        printf("ELDEN_KBD_PREFS clean=%d marker=w29v unlinked=%d\n", kbd_clean, unlinked);
+    }
+
+    /* Wave 29x8: One-time cleanup of stale Bluetooth-OFF prefs saved during Wave 29z hands-on test */
+    {
+        static const char bt_marker[] = "/private/var/mobile/Library/Caches/.elden_bt_on_reset_w29x8";
+        static const char *const bt_plists[] = {
+            "/private/var/preferences/SystemConfiguration/com.apple.radios.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.BTServer.plist",
+            "/private/var/root/Library/Preferences/com.apple.BTServer.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.devices.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.ledevices.plist",
+            "/private/var/Library/Preferences/com.apple.bluetooth.plist",
+            "/private/var/root/Library/Preferences/com.apple.bluetooth.plist",
+            "/private/var/mobile/Library/Preferences/com.apple.Bluetooth.plist",
+            "/private/var/Library/Database/com.apple.bluetooth-restoration-v1.plist",
+        };
+        int bt_clean = 0;
+        int bt_ul = 0;
+        if (copyout(bt_marker, scratch, sizeof(bt_marker)) == 0) {
+            struct open_args om = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            int32_t mfd = -1;
+            if (open(p, &om, &mfd) == 0) {
+                struct close_args cm = {.fd = mfd};
+                int32_t cr = 0;
+                (void)sys_close(p, &cm, &cr);
+            } else {
+                bt_clean = 1;
+                for (unsigned bi = 0; bi < 10u; bi++) {
+                    size_t blen = strlen(bt_plists[bi]) + 1;
+                    if (copyout(bt_plists[bi], scratch, blen) == 0) {
+                        struct unlink_args ua = {.path = scratch};
+                        int32_t ur = 0;
+                        if (unlink(p, &ua, &ur) == 0) bt_ul++;
+                    }
+                }
+                if (copyout(bt_marker, scratch, sizeof(bt_marker)) == 0) {
+                    struct open_args oc = {.path = scratch, .flags = O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                    int32_t cfd = -1;
+                    if (open(p, &oc, &cfd) == 0) {
+                        struct close_args cc = {.fd = cfd};
+                        int32_t cr = 0;
+                        (void)sys_close(p, &cc, &cr);
+                    }
+                }
+            }
+        }
+        printf("ELDEN_BT_PREFS_RESET clean=%d marker=w29x7 unlinked=%d\n", bt_clean, bt_ul);
+    }
+    /* Wave 29x16: Clear any stale SpringBoard orientation lock on ephemeral boot */
+    {
+        static const char sb_plist[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+        int sb_ul = 0;
+        if (copyout(sb_plist, scratch, sizeof(sb_plist)) == 0) {
+            struct unlink_args ua = {.path = scratch};
+            int32_t ur = 0;
+            if (unlink(p, &ua, &ur) == 0) sb_ul = 1;
+        }
+        printf("ELDEN_ROT_PREFS_RESET sb_unlinked=%d\n", sb_ul);
+    }
+    /* Wave 29x30: Enable com.apple.locationd.Motion Debug/Persist logging (from gts7xlwifi) */
+    {
+        static const char *const mdirs[] = {
+            "/private/var/preferences",
+            "/private/var/preferences/Logging",
+            "/private/var/preferences/Logging/Subsystems",
+        };
+        static const char mpath[] = "/private/var/preferences/Logging/Subsystems/com.apple.locationd.Motion.plist";
+        static const char mbody[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>DEFAULT-OPTIONS</key><dict><key>Level</key><dict>"
+            "<key>Enable</key><string>Debug</string><key>Persist</key><string>Debug</string></dict></dict></dict></plist>\n";
+        int merr = 0;
+        for (unsigned mi = 0; mi < 3u && !merr; ++mi) {
+            int32_t mr = 0;
+            merr = copyout(mdirs[mi], scratch, strlen(mdirs[mi]) + 1);
+            if (!merr) {
+                struct mkdir_args md = {.path = scratch, .mode = 0755};
+                merr = mkdir(p, &md, &mr);
+                if (merr == EEXIST) merr = 0;
+            }
+        }
+        if (!merr) merr = copyout(mpath, scratch, sizeof(mpath));
+        if (!merr) {
+            int32_t mfd = -1, mcr = 0;
+            struct open_args mop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+            merr = open(p, &mop, &mfd);
+            if (!merr) {
+                merr = copyout(mbody, scratch + 0x200, sizeof(mbody) - 1);
+                if (!merr) {
+                    user_ssize_t mw = 0;
+                    struct write_args mwr = {.fd = mfd, .cbuf = scratch + 0x200, .nbyte = sizeof(mbody) - 1};
+                    merr = write(p, &mwr, &mw);
+                }
+                struct close_args mcl = {.fd = mfd};
+                (void)sys_close(p, &mcl, &mcr);
+            }
+        }
+        printf("ELDEN_MOTION_LOG_PLIST err=%d\n", merr);
+    }
+    w29x32_register_monotonic_clock();
+    {
+        thread_t dth = THREAD_NULL;
+        kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);
+        if (dkr == KERN_SUCCESS && dth != THREAD_NULL) thread_deallocate(dth);
+        printf("ELDEN_DIAG_THREAD_START kr=%d\n", (int)dkr);
     }
     elden_watchdog_policy_status=error;
-    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (nehelper; locationd=disabled)\n",error,reused,unported);
+    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w28t-lean12:guardrails+perfpower+coreduetd+audiomxd=disabled; nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);
     return error;
 }
+
+/* Wave 28t: Board-static kernel-only boot-args + UniXNU-sheng dev-kernel perf disables. */
+char PE_builtin_boot_args[] = "offline-mobile-graphics-load offline-legacy-register offline-legacy-phase=4 offline-legacy-gop offline-legacy-pm offline-legacy-validate offline-legacy-transfer offline-legacy-cpu-present elden-adsp=2 elden-pmic elden-ucsi-init=2 elden-usb-icl=2 elden-charge-control elden-battery elden-key-events elden-key-state=2 elden-hid elden-touch=7 elden-touch-hid elden-touch-helper elden-touch-id-base elden-disable-watchdogd elden-thermal=3 elden-icon-cpu elden-pcie-root elden-wlan-power elden-pcie-full-on elden-wcn-power=4 owner-staged-apps=1 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040";
