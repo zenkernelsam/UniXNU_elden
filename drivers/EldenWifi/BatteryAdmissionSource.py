@@ -66,4 +66,8 @@ def wcn():
     text=replace(text,old,new)
     old='if(!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted)return -11;'
     text=replace(text,old,'if(!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted||!elden_wifi_battery_available())return -11;')
+    old_wait='for(unsigned i=0;i<12000&&!elden_wcn_stop_requested()&&(!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted);i++)IOSleep(10);'
+    text=replace(text,old_wait,'for(unsigned i=0;i<12000&&!elden_wcn_stop_requested()&&(!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted||!elden_wifi_battery_available());i++)IOSleep(10);')
+    old_guard='if(elden_wcn_stop_requested()||!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted)goto done;'
+    text=replace(text,old_guard,'if(elden_wcn_stop_requested()||!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted||!elden_wifi_battery_available())goto done;')
     return text.encode()

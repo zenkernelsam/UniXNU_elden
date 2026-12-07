@@ -17,15 +17,6 @@ def source():
         if text.count(old)!=1:raise ValueError('Ambiguous native anchor: '+old[:90])
         text=text.replace(old,new,1)
     replace('#include "WcnPower.h"','#include "WcnPower.h"\n#include "WcnSharedPower.h"\n#include "WlanPower.h"\n#include "WlanGpio.h"\n#include "EldenWifiResources.h"')
-    replace('Sm8750CmdDb db={};uint32_t vrm[EldenWcnRailCount]={};',
-            'Sm8750CmdDb db={};uint32_t vrm[EldenWcnRailCount]={};uint32_t rfclk_addr=0;bool rfclk_voted=false;')
-    replace('    for(unsigned i=0;i<EldenWcnRailCount;i++)\n        if((rc=Sm8750CmdDbVrm(&c->db,elden_wcn_rail_specs[i].resource,&c->vrm[i])))return rc;',
-            '    for(unsigned i=0;i<EldenWcnRailCount;i++)\n        if((rc=Sm8750CmdDbVrm(&c->db,elden_wcn_rail_specs[i].resource,&c->vrm[i])))return rc;\n'
-            '    /* Wave 39: optional RF_CLK1 (clka1 +4=1) probe from cmd-db; non-fatal if absent on board */\n'
-            '    if(!c->rfclk_addr){uint32_t clk_addr=0;if(Sm8750CmdDbVrm(&c->db,"clka1",&clk_addr)==Sm8750RpmhOk&&clk_addr)c->rfclk_addr=clk_addr;}\n'
-            '    if(c->rfclk_addr&&!c->rfclk_voted&&!c->rsc_uncertain){const Sm8750RpmhCmd clk_cmd={c->rfclk_addr+4u,1u};Sm8750RpmhResult clk_res={};int clk_rc=Sm8750RpmhWriteActive(&c->rpmh,&clk_cmd,1,7,&clk_res);log("\\nELDEN_WCN rf-clk1 addr=%#x rc=%d tcs=%u step=%u\\n",c->rfclk_addr,clk_rc,clk_res.tcs,clk_res.step);if(!clk_rc)c->rfclk_voted=true;}')
-    replace('log("\\nELDEN_WCN survey=%d parent=%u/%u rf-clk1=off apid=%d mode=%u\\n",rc,main,even,c->bt_apid,mode);',
-            'log("\\nELDEN_WCN survey=%d parent=%u/%u rf-clk1=%s apid=%d mode=%u\\n",rc,main,even,c->rfclk_voted?"on":(c->rfclk_addr?"present":"absent"),c->bt_apid,mode);')
     replace('EldenWcnPower power={};EldenWcnStartup startup={};EldenWcnHci hci={};',
             'EldenWcnSharedPower shared={};EldenWcnPower &power=shared.supply;\n    EldenWlanGpio wlan_gpio={};uint64_t bt_epoch=0;unsigned bt_state=EldenWcnPowerIdle;\n    EldenWcnStartup startup={};EldenWcnHci hci={};')
     marker='static void publish(Context *c){'

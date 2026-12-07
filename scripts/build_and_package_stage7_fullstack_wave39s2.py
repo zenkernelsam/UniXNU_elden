@@ -113,11 +113,11 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave33_wifi_bt_hardenin
     build_wifi_net17_late,
 )
 
-WORK = Path("/root/elden-r86-work/stage7-fullstack-wave39s2")
-OUT_WIN = EDL_WORK / "stage7-fullstack-wave39s2"
-IMG_NAME = "boot-signed-fullstack-wave39s2.img"
-AUDIT_NAME = "audit-stage7-fullstack-wave39s2.json"
-TITLE = "FullStack-Wave39s2 (BT-Host-Guard+UfsDsc2)"
+WORK = Path("/root/elden-r86-work/stage7-fullstack-wave39s2-r2")
+OUT_WIN = EDL_WORK / "stage7-fullstack-wave39s2-r2"
+IMG_NAME = "boot-signed-fullstack-wave39s2-r2.img"
+AUDIT_NAME = "audit-stage7-fullstack-wave39s2-r2.json"
+TITLE = "FullStack-Wave39s2-r2 (WCN-Shared-Fix+BT-Live)"
 BLUETOOL_PATH = Path("/root/elden-r86-inputs/bluetool/BlueTool")
 
 
@@ -303,7 +303,7 @@ def main() -> None:
     print(f"[OK] Step 1: libEldenPcie.a rebuilt (sta={new_sta_sha[:12]}, l45={new_l45_sha[:12]}, net17={new_net17_sha[:12]}, 0 FP/SIMD)")
 
     # ------------------------------------------------------------------
-    # Step 2: Rebuild WcnPowerNative.o -> libEldenBluetooth.a (Patch 04: clka1 + rf-clk1=%s)
+    # Step 2: Rebuild WcnPowerNative.o -> libEldenBluetooth.a (revert clka1 + fix worker battery wait & platform_init_state==1 race)
     # ------------------------------------------------------------------
     for sub in ("drivers/EldenWifi", "drivers/EldenPcie", "drivers/EldenSmmu", "drivers/EldenBluetooth"):
         p_str = str(WORKTREE / sub)
@@ -311,7 +311,8 @@ def main() -> None:
             sys.path.insert(0, p_str)
     import SidebandSource as wcn_sideband
     wcn_bytes = wcn_sideband.source(True)
-    assert b"clka1" in wcn_bytes and b"rf-clk1=%s" in wcn_bytes, "Missing clka1/rf-clk1 in WcnPowerNative.cpp"
+    assert b"clka1" not in wcn_bytes, "Stale clka1 vote still present in WcnPowerNative.cpp"
+    assert b"!elden_wifi_battery_available());i++)IOSleep(10);" in wcn_bytes, "Missing worker battery wait in WcnPowerNative.cpp"
     wcn_cpp = OUT / "WcnPowerNative.cpp"
     wcn_cpp.write_bytes(wcn_bytes)
 
@@ -362,7 +363,7 @@ def main() -> None:
     bt_members = sorted(p.name for p in bt_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
     new_bt_ar = bt_ar_dir / "libEldenBluetooth.a"
     run([LLVM_AR, "--format=darwin", "rcs", new_bt_ar, *bt_members], "bt-ar-w39s1", OUT, cwd=bt_ar_dir)
-    print(f"[OK] Step 2: libEldenBluetooth.a rebuilt (WcnPowerNative clka1+rf-clk1={new_wcn_sha[:12]}, 0 FP/SIMD)")
+    print(f"[OK] Step 2: libEldenBluetooth.a rebuilt (WcnPowerNative shared-fix={new_wcn_sha[:12]}, 0 FP/SIMD)")
 
     # ------------------------------------------------------------------
     # Step 3: Rebuild ShengUfs.o -> libShengUfs.a (gEldenDataWriteLock + kBounces=8)
@@ -901,8 +902,8 @@ def main() -> None:
     out_sha = sha_file(win_img)
 
     audit = {
-        "wave": "wave39s2",
-        "baseline_wave": "wave39s1 (35c9acb)",
+        "wave": "wave39s2-r2",
+        "baseline_wave": "wave39s2 (c84370c)",
         "title": TITLE,
         "session": session,
         "image": str(win_img),
