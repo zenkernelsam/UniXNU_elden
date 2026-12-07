@@ -93,6 +93,10 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
 
 static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static volatile uint32_t gSpiIpiConfigLock = 0;
+static volatile uint32_t gSpiIpiLevelMask = 0;
+
+static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);
 
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
@@ -109,14 +113,29 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
-  const uint32_t id = kIpiSpiBase + core;
-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+  const uint32_t id = kIpiSpiBase + (core & 7);
+  const uint32_t word = (id / 32) * 4;
+  const uint32_t bit = 1U << (id % 32);
+  const uint32_t cfgOffset = 0xc00 + (id / 16) * 4;
+  const uint32_t edgeBit = 2U << ((id % 16) * 2);
+
+  while (__atomic_exchange_n (&gSpiIpiConfigLock, 1U, __ATOMIC_ACQUIRE) != 0) {
+    __asm__ volatile ("yield" ::: "memory");
+  }
+  write32 (dist, 0x180 + word, bit);
+  (void) waitClear (dist, 0, 1U << 31);
+  write32 (dist, 0x280 + word, bit);
+  write32 (dist, 0x80 + word, read32 (dist, 0x80 + word) | bit);
+  write32 (dist, cfgOffset, read32 (dist, cfgOffset) | edgeBit);
+  *reinterpret_cast<volatile uint8_t *> (dist + 0x400 + id) = 0x80;
   *reinterpret_cast<volatile uint64_t *>(dist + 0x6000 + 8ULL * id) = aff & 0xff00ffffffULL;
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
+  if ((read32 (dist, cfgOffset) & edgeBit) == 0) {
+    __atomic_fetch_or (&gSpiIpiLevelMask, 1U << (core & 7), __ATOMIC_RELEASE);
+  }
+  write32 (dist, 0x100 + word, bit);
   __asm__ volatile ("dsb sy" ::: "memory");
+  __atomic_store_n (&gSpiIpiConfigLock, 0U, __ATOMIC_RELEASE);
 }
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
@@ -660,6 +679,11 @@ void ArmCpu::interrupt (void)
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
     } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+      const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+      if ((__atomic_load_n (&gSpiIpiLevelMask, __ATOMIC_ACQUIRE) & (1U << (intid - kIpiSpiBase))) != 0) {
+        write32 (gDist, 0x280 + (intid / 32) * 4, 1U << (intid % 32));
+        __asm__ volatile ("dsb sy" ::: "memory");
+      }
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase = 4;
@@ -902,4 +926,20 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
     if (gSpi[slot].id == intid) { return gSpi[slot].count; }
   }
   return 0;
+}
+
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  if (gDist == 0 || intid < 32) { return kIOReturnNotReady; }
+  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+  if (intid >= interrupts) { return kIOReturnNotReady; }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool found = false;
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { found = true; }
+  }
+  if (!found) { return kIOReturnNotFound; }
+  write32 (gDist, (masked ? 0x180 : 0x100) + (intid / 32) * 4, 1U << (intid % 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
 }

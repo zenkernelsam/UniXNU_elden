@@ -283,6 +283,51 @@ def wire_p2_bt_wifi_adt(adt_bytes: bytes) -> tuple[bytes, dict]:
     return out, meta
 
 
+NM_V2_COMPOSITOR_ENV = {
+    "NM_V2_COHERENT_CLIENT_IOSURFACE": "0",
+    "NM_V2_SKIP_WC_IMPORT_MAINT": "1",
+    "NM_V2_GL_ASYNC_COMMIT": "0",
+    "NM_V2_GCD_COMPLETION": "0",
+    "NM_V2_ZERO_FULL_DESC_SLICE": "0",
+}
+
+NM_V2_CLIENT_DEFAULT_ENV = {
+    "NM_V2_COHERENT_CLIENT_IOSURFACE": "1",
+    "NM_V2_SKIP_WC_IMPORT_MAINT": "1",
+    "NM_V2_GL_ASYNC_COMMIT": "0",
+    "NM_V2_GCD_COMPLETION": "0",
+    "NM_V2_ZERO_FULL_DESC_SLICE": "0",
+}
+
+
+def inject_nm_v2_launchd_env(
+    launchd_obj: dict,
+    extra_client_keys: tuple[str, ...] = (),
+) -> list[str]:
+    """Inject PR #353 NM_V2_* EnvironmentVariables into compositor and optional client jobs."""
+    daemons = launchd_obj.get("LaunchDaemons")
+    if not isinstance(daemons, dict):
+        raise ValueError("Invalid launchd.plist: missing LaunchDaemons dict")
+    updated: list[str] = []
+    compositor_keys = (
+        "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+        "/System/Library/LaunchDaemons/com.apple.WindowServer.plist",
+    )
+    for key in compositor_keys:
+        if key in daemons and isinstance(daemons[key], dict):
+            env = dict(daemons[key].get("EnvironmentVariables") or {})
+            env.update(NM_V2_COMPOSITOR_ENV)
+            daemons[key]["EnvironmentVariables"] = env
+            updated.append(key)
+    for key in extra_client_keys:
+        if key in daemons and isinstance(daemons[key], dict):
+            env = dict(daemons[key].get("EnvironmentVariables") or {})
+            env.update(NM_V2_CLIENT_DEFAULT_ENV)
+            daemons[key]["EnvironmentVariables"] = env
+            updated.append(key)
+    return updated
+
+
 def wire_p2_launchd_cache(
     base_launchd_plist: bytes,
     wifi_job_plist: bytes | None = None,
