@@ -849,7 +849,24 @@ def main() -> None:
     icon_txt = icon_inc.read_text(encoding="utf-8")
     assert icon_txt.count(OLD_SUPPLICANT_CDHASH_C) == 1, "Expected 1 old supplicant CDHash in EldenIconCpuCommon.inc"
     icon_inc.write_text(icon_txt.replace(OLD_SUPPLICANT_CDHASH_C, supplicant_cdhash_c, 1), encoding="utf-8")
-    print(f"[OK] Step 4b-0: Synced unixnu-wpa_supplicant ({len(supplicant_bytes)} B, cdhash={supplicant_cdhash}) into EldenWifiServiceAssets.h & EldenIconCpuCommon.inc")
+    # Wave 40-Sprint 3-r2: When UFS M4 dsc=2 persistent Data volume already has an older
+    # unixnu-wpa_supplicant on disk, EEXIST must verify bytes and atomically overwrite if changed.
+    bt_rt_inc = OUT / "EldenBtRuntime.inc"
+    bt_rt_txt = bt_rt_inc.read_text(encoding="utf-8")
+    old_eexist = "if(error==EEXIST){extern volatile uint32_t native_data_persist_state;if(native_data_persist_state==2)return 0;}"
+    new_eexist = (
+        "if(error==EEXIST){extern volatile uint32_t native_data_persist_state;"
+        "if(native_data_persist_state==2){"
+        "error=vnode_open(path,O_NOFOLLOW|FREAD|FWRITE,0600,0,&vp,ctx);"
+        "if(error)return error;"
+        "if(native_gpu_addon_equal(vp,bytes,length,mode,ctx)){vnode_close(vp,FREAD|FWRITE,ctx);return 0;}"
+        "struct vnode_attr tr;VATTR_INIT(&tr);VATTR_SET(&tr,va_data_size,0);"
+        "if((error=vnode_setattr(vp,&tr,ctx)))goto done;"
+        "}}"
+    )
+    assert bt_rt_txt.count(old_eexist) == 1, f"Expected 1 EEXIST guard in EldenBtRuntime.inc, got {bt_rt_txt.count(old_eexist)}"
+    bt_rt_inc.write_text(bt_rt_txt.replace(old_eexist, new_eexist, 1), encoding="utf-8")
+    print(f"[OK] Step 4b-0: Synced unixnu-wpa_supplicant ({len(supplicant_bytes)} B, cdhash={supplicant_cdhash}) into EldenWifiServiceAssets.h, EldenIconCpuCommon.inc & EldenBtRuntime.inc (dsc=2 overwrite)")
     ke_ov = json.loads((WAVE38S1_WORK / "kernel/kern_exec.overlay.json").read_text())
     def patch_ke_ov(nodes):
         for n in nodes:
