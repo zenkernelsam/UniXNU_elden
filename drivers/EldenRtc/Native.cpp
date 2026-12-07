@@ -11,6 +11,7 @@
 #include "EldenCameraCciRdi.c"
 #include "EldenHapticsSafetyGate.c"
 #include "EldenAudioSafetyGate.c"
+#include "AudioPcm.h"
 #include "EldenCompatInject.c"
 #include "EldenAksCompat.c"
 #include "Spmi.h"
@@ -665,6 +666,7 @@ static int prepare(){
               (unsigned)audioLockedGate.policy.effective_pa_atten_half_db,
               aDcOk,aKillOk,audioLockedGate.policy.hw_pa_ready?1u:0u);
         agAudioReady=agAudioOk;
+        (void)elden_audio_boot_init(nullptr);
     }
     if(!ag5Ready){
         /* Wave 34a-Prep / AG-5: Pure-Scalar DMCA Clean-Room Apple ID / Activation / AKS Dormant Self-Test

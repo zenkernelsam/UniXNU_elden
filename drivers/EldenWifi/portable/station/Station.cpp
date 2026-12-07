@@ -37,7 +37,7 @@ static uint64_t key_wait;
 static uint32_t key_sent_index;
 static KeyComplete key_answer;
 static bool key_answered,live,told_up;
-static bool group_completed;
+static bool group_completed,bad_key;
 static uint32_t authorize_seq,leave_seq;
 static uint16_t leave_reason;
 static uint8_t key_output[768];
@@ -143,7 +143,7 @@ static void follow(uint64_t now){
         told_up=false;network_notified=0;
     }
     if(current&&sta.authorized&&!told_up){
-        told_up=true;publish_snapshot();
+        bad_key=false;told_up=true;publish_snapshot();
         if(callbacks.connect_done)callbacks.connect_done(NW_RES_OK);
         query_pending=true;notice(801,"WPA2 keys installed; controlled port opened");
     }
@@ -182,6 +182,14 @@ static void key_turn(uint64_t now){
     }
     uint32_t seq=0;const auto *next=netKeysNext(keys,&seq);
     if(next){
+        if(next->index>=4||next->group>=2){
+            /* IEEE 802.11w / ath12k/mac.c:6166: IGTK (index 4/5) is Host-only; never send to WMI. */
+            netKeysSent(keys,next->group!=0,now);
+            (void)netKeysDone(keys,true);
+            push_reply(seq,PIANO_WIFI_8021X_KEY,0,0);
+            notice(802,"IGTK accepted in host software (skipped WMI)");
+            unlock();return;
+        }
         KeyInstall k;k.vdevId=0;k.index=next->index;k.group=next->group!=0;
         k.cipher=next->cipher==kRsnCipherTkip?kWmiCipherTkip:kWmiCipherCcmp;
         for(unsigned i=0;i<6;i++)k.peer[i]=sta.bssid[i];
@@ -319,7 +327,7 @@ extern "C" int elden_wifi_station_port_receive(uint64_t session,const uint8_t *m
             wipe(eapol_frame,sizeof(eapol_frame));break;}
         case kNetReqKey:if(snapshot.state<NW_STA_KEYS)error=-107;else if(!netKeysOffer(keys,request.key,request.seq))error=-16;break;
         case kNetReqAuthorize:if(snapshot.state<NW_STA_KEYS)error=-107;else if(authorize_pending)error=-16;else{authorize_pending=true;authorize_seq=request.seq;}break;
-        case kNetReqLeave:leave_pending=true;leave_seq=request.seq;leave_reason=request.reason;break;
+        case kNetReqLeave:leave_pending=true;leave_seq=request.seq;leave_reason=request.reason;if(request.reason==14||request.reason==23)bad_key=true;break;
         default:error=-22;break;
     }
     if(error)push_reply(request.seq,request.type,-error);
@@ -344,7 +352,7 @@ extern "C" int elden_wifi_station_profile(const EldenStationProfile *value){
     }
     profile=*value;profile_set=true;profile_pending=true;profile_sent=false;profile_revision++;
     generation++;if(!generation)generation++;
-    authorize_pending=false;netKeysReset(keys);group_completed=false;unlock();return 0;
+    authorize_pending=false;netKeysReset(keys);group_completed=false;bad_key=false;unlock();return 0;
 }
 extern "C" int elden_wifi_station_connect(const uint8_t *ssid,size_t bytes,const uint8_t *bssid,const char *psk,size_t key_bytes){
     if(!ssid||bytes<1||bytes>32||key_bytes>64||(!psk&&key_bytes)||(bssid&&!wmiMacUsable(bssid)))return -22;

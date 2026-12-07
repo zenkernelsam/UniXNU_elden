@@ -86,6 +86,12 @@ inline uint8_t dot11RateForFirmware(uint8_t rate)
 
 // ------------------------------------------------------------------------------------------------- the authentication
 // Open System: the algorithm 0, the transaction sequence 1, the status 0. Returns the frame's length.
+constexpr uint8_t kDot11Action = 0xd0;
+constexpr uint8_t kDot11Fc1Protected = 0x40;
+constexpr uint16_t kDot11AuthSae = 3;
+constexpr uint32_t kDot11CcmpHdrBytes = 8;
+constexpr uint8_t kDot11ActionCatSaQuery = 8, kDot11SaQueryReq = 0, kDot11SaQueryResp = 1;
+
 inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq)
 {
   using namespace dot11detail;
@@ -99,6 +105,24 @@ inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own
   return bytes;
 }
 
+// SAE (Dragonfly) authentication frame: algorithm 3, seq 1 (Commit) or 2 (Confirm),
+// status 0 (H&P / Confirm) or 126 (H2E), followed by opaque SAE payload from user space.
+inline uint32_t dot11BuildAuthSae(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                  uint16_t authSeq, uint16_t status, const uint8_t *saeBody, uint32_t saeBodyLen)
+{
+  using namespace dot11detail;
+  if (!f || !own || !bssid || (saeBodyLen && !saeBody)) return 0;
+  if (saeBodyLen > capacity || capacity - saeBodyLen < kDot11HeaderBytes + kDot11AuthBodyBytes) return 0;
+  const uint32_t bytes = kDot11HeaderBytes + kDot11AuthBodyBytes + saeBodyLen;
+  header(f, kDot11Auth, bssid, own, bssid, seq);
+  uint8_t *body = f + kDot11HeaderBytes;
+  put16(body, kDot11AuthSae);
+  put16(body + 2, authSeq);
+  put16(body + 4, status);
+  for (uint32_t i = 0; i < saeBodyLen; ++i) body[kDot11AuthBodyBytes + i] = saeBody[i];
+  return bytes;
+}
+
 // ----------------------------------------------------------------------------------------- the association request
 struct AssocRequest {
   const uint8_t *own = nullptr, *bssid = nullptr;
@@ -108,8 +132,12 @@ struct AssocRequest {
   uint16_t seq = 0;
   uint16_t listenInterval = kStaListenInterval;
   const ScanEntry *net = nullptr;   // the network's capability, rates and RSN element decide what is offered
-  bool rsn = false;                 // WPA2: an RSN element of our choice goes in
+  bool rsn = false;                 // WPA2/WPA3: an RSN element of our choice goes in
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
+  bool pmf = false, mfpRequired = false, rsnxeH2e = false;
+  uint8_t groupMgmtCipher = 0;
+  bool hasPmkid = false;
+  uint8_t pmkid[16] = {};
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
@@ -138,8 +166,10 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const uint32_t rateCount = dot11OfferRates(*r.net, r.band5, rates, sizeof rates);
   const uint32_t supported = rateCount > 8 ? 8 : rateCount, extended = rateCount - supported;
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
+  const uint32_t rsnBodyLen = r.rsn ? (r.pmf ? (20u + 2u + (r.hasPmkid ? 16u : 0u) + 4u) : 20u) : 0u;
+  const uint32_t rsnxeLen = (r.rsn && r.pmf && r.rsnxeH2e) ? 3u : 0u;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
-                   (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                   (r.rsn ? 2 + rsnBodyLen : 0) + rsnxeLen + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
@@ -170,10 +200,10 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // version 1, the group suite, one pairwise suite, one key-management suite, no capabilities (no management frame
-    // protection in the first version)
+    // WPA2-PSK (!r.pmf): exact 22-byte RSN element with rsnCaps=0 (zero regression).
+    // WPA3-SAE / PMF (r.pmf): MFPC [| MFPR], optional PMKID, Group Mgmt Cipher (BIP-CMAC-128), and optional RSNXE.
     f[at++] = kDot11ElementRsn;
-    f[at++] = 20;
+    f[at++] = uint8_t(rsnBodyLen);
     put16(f + at, 1);
     at += 2;
     const uint8_t oui[3] = {0x00, 0x0f, 0xac};
@@ -188,8 +218,22 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     put16(f + at, 1);
     at += 2;
     suite(r.akm);
-    put16(f + at, 0);
+    const uint16_t caps = r.pmf ? uint16_t(kRsnCapMfpCapable | (r.mfpRequired ? kRsnCapMfpRequired : 0u)) : 0u;
+    put16(f + at, caps);
     at += 2;
+    if (r.pmf) {
+      put16(f + at, r.hasPmkid ? 1u : 0u);
+      at += 2;
+      if (r.hasPmkid) {
+        for (unsigned i = 0; i < 16; ++i) f[at++] = r.pmkid[i];
+      }
+      suite(r.groupMgmtCipher ? r.groupMgmtCipher : kRsnCipherBipCmac128);
+      if (r.rsnxeH2e) {
+        f[at++] = uint8_t(kDot11ElementRsnxe);
+        f[at++] = 1;
+        f[at++] = kRsnxeCapH2e;
+      }
+    }
   }
   // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
   if (r.ht) {
@@ -225,16 +269,20 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
 
 // ------------------------------------------------------------------------------------------ what comes back from the air
 enum Dot11FrameKind : uint32_t {
-  kDot11AnsNone = 0, kDot11AnsAuth, kDot11AnsAssoc, kDot11AnsDeauth, kDot11AnsDisassoc, kDot11AnsOther
+  kDot11AnsNone = 0, kDot11AnsAuth, kDot11AnsAssoc, kDot11AnsDeauth, kDot11AnsDisassoc, kDot11AnsSaQueryReq,
+  kDot11AnsOther
 };
 
 struct Dot11Answer {
   uint32_t kind = kDot11AnsNone;
   uint16_t status = 0, reason = 0, aid = 0, capability = 0, authSeq = 0, authAlg = 0;
-  bool toUs = false, fromBssid = false, broadcast = false;
+  bool toUs = false, fromBssid = false, broadcast = false, protectedFrame = false;
   uint8_t rates[16] = {};
   uint8_t rateCount = 0;
   bool qos = false;     // the answer carries a WMM element (we never ask for QoS, so this is noted only)
+  const uint8_t *authBody = nullptr;
+  uint32_t authBodyLen = 0;
+  uint8_t saQueryTransId[2] = {};
 };
 
 // A management frame the firmware passed up while a join runs: which of the join's answers it is, if any, and whether it
@@ -254,8 +302,10 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
   a.broadcast = broadcast;
   a.fromBssid = from;
   const uint8_t subtype = f[0] & kDot11FcSubtypeMask;
+  const bool prot = (f[1] & kDot11Fc1Protected) != 0;
+  a.protectedFrame = prot;
   const uint8_t *body = f + kDot11HeaderBytes;
-  const uint32_t bodyBytes = length - kDot11HeaderBytes;
+  uint32_t bodyBytes = length - kDot11HeaderBytes;
   switch (subtype) {
   case kDot11Auth:
     a.kind = kDot11AnsAuth;
@@ -263,6 +313,8 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
     a.authAlg = uint16_t(get16(body));
     a.authSeq = uint16_t(get16(body + 2));
     a.status = uint16_t(get16(body + 4));
+    a.authBody = body + kDot11AuthBodyBytes;
+    a.authBodyLen = bodyBytes - kDot11AuthBodyBytes;
     return a;
   case kDot11AssocResponse:
   case 0x30:   // a reassociation answer has the same body
@@ -284,8 +336,29 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
     return a;
   case kDot11Deauth:
   case kDot11Disassoc:
+    // Firmware decrypts unicast PMF management frames in hardware but preserves FC[1].Protected
+    // and the 8-byte CCMP IV header (ath12k/wmi.c:7255). Strip it before reading the reason code.
+    if (prot) {
+      if (bodyBytes < kDot11CcmpHdrBytes + 2) return Dot11Answer{};
+      body += kDot11CcmpHdrBytes;
+      bodyBytes -= kDot11CcmpHdrBytes;
+    }
     a.kind = subtype == kDot11Deauth ? kDot11AnsDeauth : kDot11AnsDisassoc;
     a.reason = uint16_t(get16(body));
+    return a;
+  case kDot11Action:
+    if (prot) {
+      if (bodyBytes < kDot11CcmpHdrBytes + 4) return Dot11Answer{};
+      body += kDot11CcmpHdrBytes;
+      bodyBytes -= kDot11CcmpHdrBytes;
+    }
+    if (bodyBytes >= 4 && body[0] == kDot11ActionCatSaQuery && body[1] == kDot11SaQueryReq) {
+      a.kind = kDot11AnsSaQueryReq;
+      a.saQueryTransId[0] = body[2];
+      a.saQueryTransId[1] = body[3];
+      return a;
+    }
+    a.kind = kDot11AnsOther;
     return a;
   default:
     a.kind = kDot11AnsOther;
@@ -293,14 +366,33 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
   }
 }
 
+// SA Query Response (IEEE 802.11w, Category=8, Action=1, Transaction ID[2]).
+inline uint32_t dot11BuildSaQueryResp(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid,
+                                      uint16_t seq, const uint8_t transId[2], bool protectedFrame)
+{
+  using namespace dot11detail;
+  const uint32_t bytes = kDot11HeaderBytes + 4;
+  if (!f || capacity < bytes || !own || !bssid || !transId) return 0;
+  header(f, kDot11Action, bssid, own, bssid, seq);
+  if (protectedFrame) f[1] |= kDot11Fc1Protected;
+  uint8_t *body = f + kDot11HeaderBytes;
+  body[0] = kDot11ActionCatSaQuery;
+  body[1] = kDot11SaQueryResp;
+  body[2] = transId[0];
+  body[3] = transId[1];
+  return bytes;
+}
+
 // A deauthentication of ours (the teardown of an association: reason 3, "leaving").
+// When PMF is active and PTK is installed, set protectedFrame=true so firmware encrypts it.
 inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                 uint16_t reason)
+                                 uint16_t reason, bool protectedFrame = false)
 {
   using namespace dot11detail;
   const uint32_t bytes = kDot11HeaderBytes + 2;
   if (!f || capacity < bytes || !own || !bssid) return 0;
   header(f, kDot11Deauth, bssid, own, bssid, seq);
+  if (protectedFrame) f[1] |= kDot11Fc1Protected;
   put16(f + kDot11HeaderBytes, reason);
   return bytes;
 }
@@ -323,6 +415,9 @@ inline const char *dot11StatusName(uint16_t status)
   case 40: return "an invalid element";
   case 43: return "an invalid key-management suite";
   case 45: return "an invalid RSN capability field";
+  case 76: return "anti-clogging token required";
+  case 77: return "unsupported finite cyclic group";
+  case 126: return "SAE hash-to-element";
   default: return "a status of the standard's table";
   }
 }

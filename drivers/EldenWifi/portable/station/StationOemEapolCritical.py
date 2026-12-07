@@ -5,7 +5,7 @@ import hashlib
 from ProfileReadySource import derive
 
 
-READY_SOURCE_SHA = '66585bb02c6a5428a23efbc1ab7de8b29482ebb202d99f500ad8ca741f81c592'
+READY_SOURCE_SHA = 'c0032ca727425057211c906bd5d34053e8ecc37c06d0201d784b65a36a2d440d'
 DP_SOURCE_SHA = '3f04273a5955486cdd9f226a3e721e11ede72b56ff468c5b9251746edec5455c'
 CE_SOURCE_SHA = '8d706d0995947a76d928da31d931219d0cf491372d86f871b97a8ed35d12eb74'
 
@@ -457,7 +457,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '            }\n'
         '        }else{hs_arm_ms=0;}\n'
         '    }else{hs_arm_ms=0;hs_eapol_tx=dp.st.txEapol;}\n'
-        '    if(staFinished(sta)&&!sta.authorized&&!sta.stopAsked&&!stopping&&!disabled&&rejoin_tries<3u){\n'
+        '    if(staFinished(sta)&&!sta.authorized&&!sta.stopAsked&&!sta.badKey&&!bad_key&&!stopping&&!disabled&&rejoin_tries<3u){\n'
         '        if(!rejoin_at){rejoin_at=now+1500ull;}\n'
         '        else if(now>=rejoin_at){\n'
         '            const int32_t cur_cr=(link.endpoint>0&&link.endpoint<int(kHtcEndpoints))?link.htc.ep[link.endpoint].credits:0;\n'
@@ -580,6 +580,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    if(e.rsnElementLength&&e.rsnElementLength<=64){for(unsigned i=0;i<e.rsnElementLength;i++)out->ie[n++]=e.rsnElement[i];}\n'
         '    out->ie_len=(uint16_t)n;unlock();return 0;',
         '    if(e.rsnElementLength&&e.rsnElementLength<=64&&n+e.rsnElementLength<=sizeof(out->ie)){for(unsigned i=0;i<e.rsnElementLength;i++)out->ie[n++]=e.rsnElement[i];}\n'
+        '    if(e.rsnxeLength&&n+e.rsnxeLength<=sizeof(out->ie)){for(unsigned i=0;i<e.rsnxeLength;i++)out->ie[n++]=e.rsnxe[i];}\n'
         '    if(e.vendorIesLength&&n+e.vendorIesLength<=sizeof(out->ie)){for(unsigned i=0;i<e.vendorIesLength;i++)out->ie[n++]=e.vendorIes[i];}\n'
         '    out->ie_len=(uint16_t)n;unlock();return 0;',
     ))

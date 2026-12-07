@@ -7,7 +7,7 @@ ring, bank, clock, timeout, key rule or credential is changed.
 import hashlib
 
 ASSOC_SHA = '6ed5ee4f27ea0550b82ab536f9eec52dc76542cba9b06fae5b67ad5f8a59e788'
-STATION_SHA = '7793538fc078156574e8b5d4c547186eca15b357840b145ff2547a121a86213a'
+STATION_SHA = '093cd96250e40124b8d58c2aa69a4e4792357022ab0c3feab938e70b8affaa05'
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()

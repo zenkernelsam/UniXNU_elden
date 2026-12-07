@@ -20,4 +20,10 @@ def bridge(original):
     if hashlib.sha256(original).hexdigest()!='7fddbf007f66d1055dd463432358708c5db4c8f743bab5a4985e2b88d86dd571':raise ValueError('Bridge source differs')
     line=b'    if (!status && f[1] == PbEvtCommandComplete && opcode == PbOpErroneousData) stack_ready(b, now);'
     if original.count(line)!=1:raise ValueError('Readiness heuristic differs')
-    return original.replace(line,b'    /* Native init completion now decides ready; optional0c5b may be absent. */')
+    replacement=(
+        b'    /* Native init completion or BLE/LE-ext scan completion (QcaBTType0) sets ready. */\n'
+        b'    if (!status && f[1] == PbEvtCommandComplete &&\n'
+        b'        (opcode == PbOpErroneousData || opcode == 0x2041u || opcode == 0x2042u ||\n'
+        b'         opcode == 0x200bu || opcode == 0x200cu)) stack_ready(b, now);'
+    )
+    return original.replace(line,replacement)

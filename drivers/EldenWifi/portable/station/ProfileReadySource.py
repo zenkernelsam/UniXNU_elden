@@ -7,7 +7,7 @@ to the existing root-only socket's actual session by the kernel.
 import hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-STATION_SHA='516e1acd649bb4351932ebc678391270dac0a2dfbdb0373a2ff76443c6851781'
+STATION_SHA='749f6532931be5c39600153f6d7fcc16489aa83ebfc6fd9b2d8051d0f57f71b7'
 HELPER_SHA='7fae6d9b36858816c907b47af292561f4248ad569890678dd86a980fd5b0ad31'
 
 def sha(data):return hashlib.sha256(data).hexdigest()

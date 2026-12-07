@@ -225,7 +225,7 @@ struct Sta {
   int step = kStaIdle, error = kStaErrNone, failedStep = 0;
   uint64_t began = 0, deadline = 0, pace = 0, sentAt = 0, stepAt = 0;
   // the profile (the name's bytes are kept only to compare them with the scan list's)
-  bool profileSet = false, bssidGiven = false;
+  bool profileSet = false, bssidGiven = false, keyIsPmk = false;
   uint8_t ssid[kSsidMax] = {}, ssidLength = 0, security = 0, bssidPref[6] = {};
   StaChoice choice;
   StaChoice cand[kStaCandidatesMax];    // every access point of the name, in the order they are tried
@@ -233,8 +233,10 @@ struct Sta {
   int candResult[kStaCandidatesMax] = {};
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
-  bool rsn = false;
-  uint8_t groupCipher = 0, pairwise = 0, akm = 0;
+  bool rsn = false, pmf = false, mfpRequired = false, rsnxeH2e = false;
+  uint8_t groupCipher = 0, pairwise = 0, akm = 0, groupMgmtCipher = 0;
+  bool hasPmkid = false, saeWaiting = false, badKey = false, saQueryPending = false;
+  uint8_t pmkid[16] = {}, saQueryTransId[2] = {};
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -432,19 +434,41 @@ inline bool securityFits(Sta &s)
 {
   const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
+  s.pmf = false;
+  s.mfpRequired = false;
+  s.rsnxeH2e = false;
+  s.groupMgmtCipher = 0;
   if (s.security == 0) {   // open
     s.rsn = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
+  const bool wantSae = s.security == 2 || (s.security == 3 && !s.keyIsPmk && (sec.akm & (1u << kRsnAkmSae)));
+  if (wantSae) {
+    if (!(sec.akm & (1u << kRsnAkmSae))) return false;
+    if (sec.groupCipher != kRsnCipherCcmp) return false;
+    if (!(sec.rsnCaps & kRsnCapMfpCapable)) return false;
+    if (sec.groupMgmtCipher && sec.groupMgmtCipher != kRsnCipherBipCmac128) return false;
+    s.rsn = true;
+    s.groupCipher = kRsnCipherCcmp;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkmSae;
+    s.pmf = true;
+    s.mfpRequired = (sec.rsnCaps & kRsnCapMfpRequired) != 0;
+    s.groupMgmtCipher = sec.groupMgmtCipher ? sec.groupMgmtCipher : kRsnCipherBipCmac128;
+    s.rsnxeH2e = sec.rsnxeH2e;
+    return true;
+  }
+  // WPA2-PSK (security==1, or security==3 with raw PMK / WPA2-only AP): strictly zero regression, pmf stays false.
+  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   if (sec.rsnCaps & kRsnCapMfpRequired) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
   s.rsn = true;
   s.groupCipher = sec.groupCipher;
   s.pairwise = kRsnCipherCcmp;
   s.akm = kRsnAkmPsk;
+  s.pmf = false;
   return true;
 }
 
@@ -491,7 +515,8 @@ inline uint32_t frameCheck(const Sta &s, const StaDma &d, uint32_t length, uint8
     if ((f[0] & kDot11FcTypeMask) == kDot11FcTypeManagement && (f[0] & kDot11FcSubtypeMask) == subtype &&
         (f[0] & 0x03) == 0)
       bits |= kStaChkType;
-    if (f[1] == 0) bits |= kStaChkFlags;
+    const bool pmfProtOk = s.pmf && f[1] == kDot11Fc1Protected && (subtype == kDot11Deauth || subtype == kDot11Action);
+    if (f[1] == 0 || pmfProtOk) bits |= kStaChkFlags;
     if (uint32_t(f[22] | f[23] << 8) == uint32_t(s.seq) << kStaFrameSeqShift) bits |= kStaChkSeq;
   }
   if (s.env.ownMac && wmiMacUsable(s.env.ownMac)) bits |= kStaChkOwnUsable;
@@ -554,6 +579,14 @@ inline bool postAssoc(Sta &s)
   r.groupCipher = s.groupCipher;
   r.pairwise = s.pairwise;
   r.akm = s.akm;
+  r.pmf = s.pmf;
+  r.mfpRequired = s.mfpRequired;
+  r.rsnxeH2e = s.rsnxeH2e;
+  r.groupMgmtCipher = s.groupMgmtCipher;
+  r.hasPmkid = s.hasPmkid;
+  if (s.hasPmkid) {
+    for (unsigned i = 0; i < 16; ++i) r.pmkid[i] = s.pmkid[i];
+  }
   r.maxPowerDbm = int8_t(s.choice.powerDbm);
   // the supported channels of the spectrum-management pair: the 5 GHz sub-band the network is in, four channels of 20 MHz
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
@@ -612,7 +645,7 @@ inline bool postPeerAssoc(Sta &s)
   }
   a.needPtk4Way = s.rsn;
   a.needGtk2Way = false;
-  a.pmf = false;
+  a.pmf = s.pmf;
   a.newAssoc = true;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerAssoc(w, b, c, a); });
 }
@@ -636,7 +669,7 @@ inline bool postVdevStart(Sta &s)
   v.maxPowerDbm = s.choice.powerDbm;
   v.passive = s.choice.passive;
   v.radar = false;   // the radar flag is an access point's business; a station's channel is only passive
-  v.pmf = false;
+  v.pmf = s.pmf;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildVdevStart(w, b, c, v); });
 }
 
@@ -675,6 +708,11 @@ inline void resetJoin(Sta &s)
   s.deauthSent = s.downSent = s.peerDeleteSent = s.peerDeleted = s.stopSent = s.vdevStopped = false;
   s.tdPhase = 0;
   s.teardownWait = 0;
+  s.saeWaiting = false;
+  s.badKey = false;
+  s.hasPmkid = false;
+  s.saQueryPending = false;
+  for (unsigned i = 0; i < 16; ++i) s.pmkid[i] = 0;
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -773,7 +811,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   const bool hadProfile = s.profileSet;
   uint8_t ssid[kSsidMax] = {}, bssid[6] = {};
   const uint8_t ssidLength = s.ssidLength, security = s.security;
-  const bool bssidGiven = s.bssidGiven;
+  const bool bssidGiven = s.bssidGiven, keyIsPmk = s.keyIsPmk;
   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
   renew(s);
@@ -785,6 +823,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
     s.ssidLength = ssidLength;
     s.security = security;
     s.bssidGiven = bssidGiven;
+    s.keyIsPmk = keyIsPmk;
     for (unsigned i = 0; i < kSsidMax; ++i) s.ssid[i] = ssid[i];
     for (unsigned i = 0; i < 6; ++i) s.bssidPref[i] = bssid[i];
   }
@@ -797,13 +836,15 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
 
 // The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK) and, when given, the access point to
 // prefer. The passphrase is not the kernel's business at this level (the four-way handshake is user space's, piece 3).
-inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
+inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid,
+                          bool keyIsPmk = false)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 1) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 3) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;
   s.bssidGiven = bssid != nullptr;
+  s.keyIsPmk = keyIsPmk;
   for (unsigned i = 0; i < 6; ++i) s.bssidPref[i] = bssid ? bssid[i] : 0;
   s.profileSet = true;
   return true;
@@ -927,6 +968,13 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       s.assocCapability = a.capability;
       enter(s, kStaPeerAssoc, nowMs, s.options.stepMs);
       if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
+      return true;
+    }
+    if (a.kind == kDot11AnsSaQueryReq && a.toUs && s.pmf && s.step == kStaAssociated) {
+      ++s.mgmtOurs;
+      s.saQueryTransId[0] = a.saQueryTransId[0];
+      s.saQueryTransId[1] = a.saQueryTransId[1];
+      s.saQueryPending = true;
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
@@ -1213,6 +1261,14 @@ inline int staRun(Sta &s, uint64_t nowMs)
     enter(s, kStaAssociated, nowMs, s.options.holdMs);
     break;
   case kStaAssociated:
+    if (s.saQueryPending && paced && s.env.frame[kStaFrameDeauth].va) {
+      const StaDma &d = s.env.frame[kStaFrameDeauth];
+      const uint32_t length = dot11BuildSaQueryResp(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq,
+                                                    s.saQueryTransId, s.pmf && s.authorized);
+      s.saQueryPending = false;
+      if (length) (void)postFrame(s, kStaFrameDeauth, length, kDot11Action);
+      break;
+    }
     if (s.options.holdMs && nowMs > s.deadline) beginTeardown(s, nowMs);
     break;
   case kStaTeardown: {
@@ -1229,7 +1285,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.tdPhase = 1;
       if (s.vdevUp && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
         const StaDma &d = s.env.frame[kStaFrameDeauth];
-        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
+        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving,
+                                                 s.pmf && s.authorized);
         if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth)) {
           s.deauthSent = true;
           s.teardownWait = nowMs + 150;   // the frame leaves before the station goes down
