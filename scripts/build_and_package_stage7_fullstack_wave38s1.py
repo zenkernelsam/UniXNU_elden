@@ -139,11 +139,11 @@ from build_and_package_stage7_fullstack_13p822g_m2v_pr84_wave30s1_kernel_hygiene
     verify_scalar_no_init,
 )
 
-WORK = Path("/root/elden-r86-work/stage7-fullstack-wave38s1")
-OUT_WIN = EDL_WORK / "stage7-fullstack-wave38s1"
-IMG_NAME = "boot-signed-fullstack-wave38s1.img"
-AUDIT_NAME = "audit-stage7-fullstack-wave38s1.json"
-TITLE = "FullStack-Wave38s1 (M2V-BT-Type0-Sched6p2)"
+WORK = Path("/root/elden-r86-work/stage7-fullstack-wave38s1-r2")
+OUT_WIN = EDL_WORK / "stage7-fullstack-wave38s1-r2"
+IMG_NAME = "boot-signed-fullstack-wave38s1-r2.img"
+AUDIT_NAME = "audit-stage7-fullstack-wave38s1-r2.json"
+TITLE = "FullStack-Wave38s1-r2 (M2V-BT-Type0-Sched6p2)"
 BLUETOOL_PATH = Path("/root/elden-r86-inputs/bluetool/BlueTool")
 
 
@@ -354,6 +354,9 @@ def main() -> None:
     bluetool_bytes = BLUETOOL_PATH.read_bytes()
     type0_bytes = (BT_W38_DIR / "QcaBTType0.dylib").read_bytes()
     btd_bytes = (BT_W38_DIR / "bluetoothd").read_bytes()
+    bluetool_cdhash = macho_cdhash(bluetool_bytes).hex()
+    type0_cdhash = macho_cdhash(type0_bytes).hex()
+    btd_cdhash = macho_cdhash(btd_bytes).hex()
     payload_h = OUT / "EldenBtRuntimePayload.h"
     payload_h.write_text(
         "#include <stdint.h>\n"
@@ -403,13 +406,13 @@ def main() -> None:
         '    if((error=elden_icon_cpu_directory(p,scratch,root,data_mount,true))||\n'
         '       (error=elden_icon_cpu_directory(p,scratch,lib_source,data_mount,true))||\n'
         '       (error=elden_icon_cpu_directory(p,scratch,source,data_mount,true)))goto done;\n'
-        '    if((error=elden_icon_cpu_file(lib_target,elden_bt_type0_payload,sizeof(elden_bt_type0_payload),0755,data_mount)))goto done;\n'
+        '    if((error=elden_icon_cpu_file(lib_target,elden_bt_type0_payload,sizeof(elden_bt_type0_payload),0555,data_mount)))goto done;\n'
         '    native_gpu_addon_mount(p,scratch,0xb00,lib_source,sizeof(lib_source),lib_point,sizeof(lib_point),"/usr/lib/dyld",type0_dylib,&lib_stage,&lib_status);\n'
         '    lib_mounted=lib_stage>=3;error=lib_status;\n'
         '    if(!error&&lib_stage!=5)error=EINVAL;\n'
         '    if(!error)error=elden_icon_cpu_visible(type0_dylib,elden_bt_type0_payload,sizeof(elden_bt_type0_payload));\n'
         '    if(error)goto done;\n'
-        '    if((error=elden_icon_cpu_file(btd_stage,elden_bt_bluetoothd_payload,sizeof(elden_bt_bluetoothd_payload),0755,data_mount)))goto done;\n'
+        '    if((error=elden_icon_cpu_file(btd_stage,elden_bt_bluetoothd_payload,sizeof(elden_bt_bluetoothd_payload),0555,data_mount)))goto done;\n'
         '    if((error=elden_icon_cpu_file(helper,elden_bt_runtime_payload,sizeof(elden_bt_runtime_payload),0555,data_mount)))goto done;\n'
         '    native_gpu_addon_mount(p,scratch,0xb00,source,sizeof(source),point,sizeof(point),original,"/usr/sbin/BlueTool",&stage,&status);\n'
         '    mounted=stage>=3;error=status;\n'
@@ -424,8 +427,32 @@ def main() -> None:
         '    if(error&&lib_mounted){int lb=copyout(lib_point,scratch,sizeof(lib_point));int32_t lr=0;struct unmount_args lreq={.path=scratch,.flags=0};if(!lb)unmount(p,&lreq,&lr);}\n    if(error&&mounted){',
         1,
     )
+    old_rt_log = '    printf("ELDEN_BT_RUNTIME prepared=%u error=%d mount-stage=%d job-cache-required=1\\n",error==0,error,stage);'
+    new_rt_log = '    printf("ELDEN_BT_RUNTIME prepared=%u error=%d lib-stage=%d lib-status=%d mount-stage=%d job-cache-required=1\\n",error==0,error,lib_stage,lib_status,stage);'
+    assert w13_inc.count(old_rt_log) == 1, "EldenBtRuntime.inc log anchor mismatch"
+    w13_inc = w13_inc.replace(old_rt_log, new_rt_log, 1)
     bt_inc_out = OUT / "EldenBtRuntime.inc"
     bt_inc_out.write_text(w13_inc, encoding="utf-8")
+
+    # Sync BlueTool & patched bluetoothd CDHashes in EldenIconCpuCommon.inc
+    def _c_hex20(hex_str: str) -> str:
+        b = bytes.fromhex(hex_str)
+        assert len(b) == 20
+        return ",".join(f"0x{x:02x}" for x in b)
+
+    icon_common_src = Path(
+        "/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28y-textfixup96-bt-kbd/kernel/EldenIconCpuCommon.inc"
+    ).read_text(encoding="utf-8")
+    old_bt_hex = "{0xea,0x00,0x63,0xbd,0x7a,0xea,0x0b,0x3d,0xae,0x47,0xdf,0x4d,0x1b,0xd9,0x49,0x5e,0xba,0x48,0x07,0x85}"
+    new_bt_hex = "{" + _c_hex20(bluetool_cdhash) + "}"
+    assert icon_common_src.count(old_bt_hex) == 2, f"EldenIconCpuCommon.inc BlueTool cdhash count={icon_common_src.count(old_bt_hex)}"
+    icon_common_src = icon_common_src.replace(old_bt_hex, new_bt_hex)
+    old_btd_hex = "{0xfe,0x7b,0xc1,0x82,0x38,0x6a,0x27,0x66,0xc7,0x57,0x4f,0x8b,0x48,0x41,0x2f,0xf9,0xdf,0x11,0x35,0x64}"
+    new_btd_hex = "{" + _c_hex20(btd_cdhash) + "}"
+    assert icon_common_src.count(old_btd_hex) == 4, f"EldenIconCpuCommon.inc bluetoothd cdhash count={icon_common_src.count(old_btd_hex)}"
+    icon_common_src = icon_common_src.replace(old_btd_hex, new_btd_hex)
+    icon_common_out = OUT / "EldenIconCpuCommon.inc"
+    icon_common_out.write_text(icon_common_src, encoding="utf-8")
 
     # Inject NM_V2_* env vars into EldenWifiServiceAssets.h (launchd.plist < 1 MiB + re-sign)
     wsa_text = Path("/root/elden-r86-work/stage7-gpu-p2-ram8g/kernel/EldenWifiServiceAssets.h").read_text(encoding="utf-8")
@@ -465,6 +492,8 @@ def main() -> None:
                     n["external-contents"] = str(bt_inc_out)
                 elif bn == "EldenWifiServiceAssets.h":
                     n["external-contents"] = str(wsa_out)
+                elif bn == "EldenIconCpuCommon.inc":
+                    n["external-contents"] = str(icon_common_out)
             if "contents" in n:
                 patch_ke_ov(n["contents"])
     patch_ke_ov(ke_ov["roots"])
@@ -492,7 +521,10 @@ def main() -> None:
     assert sections(new_ke_obj).get("__DATA/__mod_init_func", 0) == sections(old_ke_obj).get("__DATA/__mod_init_func", 0)
     assert_zero_fp_simd_obj(new_ke_obj, "kern_exec.o")
     check_zero_fp_simd_diff(old_ke_obj, new_ke_obj, "kern_exec.o")
-    assert b"QcaBTType0.dylib" in new_ke_obj.read_bytes()
+    ke_raw = new_ke_obj.read_bytes()
+    assert b"QcaBTType0.dylib" in ke_raw
+    assert bytes.fromhex(btd_cdhash) in ke_raw, "Patched bluetoothd CDHash missing in kern_exec.o"
+    assert bytes.fromhex(bluetool_cdhash) in ke_raw, "BlueTool CDHash missing in kern_exec.o"
     print(f"[OK] Step 3: kern_exec.o rebuilt (QcaBTType0+bluetoothd+NM_V2, launchd={len(new_lc_bytes)}B < 1MiB, 0 FP/SIMD)")
 
     # ------------------------------------------------------------------
@@ -630,9 +662,6 @@ def main() -> None:
     print(f"[OK] Step 5: Prelink 30/30 & entry PASSED: kernel.macho={len(ek_bytes)} B sha={ek_sha[:16]}...")
 
     trust_bytes = w28w_fat.read("EFI/UniXNU/Payloads/kernel.macho.trustcache")
-    bluetool_cdhash = macho_cdhash(bluetool_bytes).hex()
-    type0_cdhash = macho_cdhash(type0_bytes).hex()
-    btd_cdhash = macho_cdhash(btd_bytes).hex()
     rot_trust = json.loads((ROT_W38_DIR / "trust.json").read_text(encoding="utf-8"))
     rot_cdhash = rot_trust["cdhash"]
     bundle_cdhash = macho_cdhash((ROT_W38_DIR / "NativeAdrenoMetal.bundle/NativeAdrenoMetal").read_bytes()).hex()
@@ -641,10 +670,10 @@ def main() -> None:
     bt_manifest = json.loads((BT_W38_DIR / "trustcache-manifest.json").read_text(encoding="utf-8"))
     assert bt_manifest["trustcache_cdhashes"] == [type0_cdhash, btd_cdhash]
 
-    to_append = [h for h in (bluetool_cdhash, type0_cdhash, btd_cdhash, rot_cdhash) if bytes.fromhex(h) not in trust_bytes]
+    to_append = [h for h in (bluetool_cdhash, type0_cdhash, btd_cdhash, rot_cdhash, new_lc_cdhash) if bytes.fromhex(h) not in trust_bytes]
     if to_append:
         trust_bytes = append_cdhashes(trust_bytes, to_append)
-    for h in (bluetool_cdhash, type0_cdhash, btd_cdhash, rot_cdhash):
+    for h in (bluetool_cdhash, type0_cdhash, btd_cdhash, rot_cdhash, new_lc_cdhash):
         assert bytes.fromhex(h) in trust_bytes, f"Missing CDHash {h} in trustcache"
 
     gpuaddon_bytes = replace_bundle_in_ngpuadd2(
@@ -739,7 +768,7 @@ def main() -> None:
     out_sha = sha_file(win_img)
 
     audit = {
-        "wave": "wave38s1",
+        "wave": "wave38s1-r2",
         "baseline_wave": "wave37s1 (449e9e5)",
         "title": TITLE,
         "session": session,
