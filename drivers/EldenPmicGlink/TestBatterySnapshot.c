@@ -74,6 +74,24 @@ int main(void) {
     r.epoch=0;CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryStale);
     r.epoch=1;r.cycle=0;CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryStale);
     CHECK(elden_battery_snapshot(NULL,&c,0,&s)==EldenBatteryArgument);
+    EldenAcDebounce acd;
+    elden_ac_debounce_init(&acd);
+    int eff=-1;
+    CHECK(elden_ac_debounce(&acd,0,0,0,100,&eff)==EldenAcDebounceUnknown && eff==0);
+    CHECK(elden_ac_debounce(&acd,1,1,0,200,&eff)==EldenAcDebounceStable && eff==1);
+    /* Transient 1->0 without UCSI disconnect holds AC=1 for 2 spaced confirmations (>=350ms). */
+    CHECK(elden_ac_debounce(&acd,1,0,0,300,&eff)==EldenAcDebouncePending && eff==1);
+    CHECK(elden_ac_debounce(&acd,1,0,0,500,&eff)==EldenAcDebouncePending && eff==1);
+    CHECK(elden_ac_debounce(&acd,1,0,0,700,&eff)==EldenAcDebouncePending && eff==1);
+    /* Recovery 0->1 clears pending immediately. */
+    CHECK(elden_ac_debounce(&acd,1,1,0,800,&eff)==EldenAcDebounceStable && eff==1);
+    /* Full 2-step confirmation transitions 1->0 cleanly. */
+    CHECK(elden_ac_debounce(&acd,1,0,0,1000,&eff)==EldenAcDebouncePending && eff==1);
+    CHECK(elden_ac_debounce(&acd,1,0,0,1400,&eff)==EldenAcDebouncePending && eff==1);
+    CHECK(elden_ac_debounce(&acd,1,0,0,1800,&eff)==EldenAcDebounceStable && eff==0);
+    /* Explicit UCSI disconnect drops 1->0 immediately without delay. */
+    CHECK(elden_ac_debounce(&acd,1,1,0,2000,&eff)==EldenAcDebounceStable && eff==1);
+    CHECK(elden_ac_debounce(&acd,1,0,1,2050,&eff)==EldenAcDebounceStable && eff==0);
     printf("PASS Elden battery snapshot: %u checks, two-cell and online/net-current cases\n",checks);
     return 0;
 }

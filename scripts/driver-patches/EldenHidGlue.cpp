@@ -100,7 +100,8 @@ constexpr uint8_t kBtnPonPwrBit=1u<<7,kBtnPonResinBit=1u<<6,kBtnGpioValBit=1u<<0
 // Report 2 bits matching NativeHidInput.cpp pure 0x0C/0x01 Consumer Control descriptor.
 constexpr uint32_t kBtnReportPower=1u<<1,kBtnReportVolUp=1u<<2,kBtnReportVolDown=1u<<3;
 constexpr unsigned kBtnSpmiOwnerButtons=4u,kBtnSpmiOwnerRtcFallback=3u;
-constexpr unsigned kBtnPollMs=20u,kBtnDebounceTicks=2u,kBtnMaxConsecErrors=16u,kBtnMaxLogs=32u;
+constexpr unsigned kBtnPollMs=20u,kBtnDebounceTicks=2u,kBtnPowerPressDebounceTicks=3u,kBtnBurstMaxTransitions=20u,kBtnMaxConsecErrors=16u,kBtnMaxLogs=32u;
+constexpr uint64_t kBtnBurstWindowNs=1000000000ULL;
 struct EldenPhysicalButtons {
     IOMemoryMap *coreMap,*cnfgMap,*obsMap;
     volatile uint32_t *core,*cnfg,*obs;
@@ -109,6 +110,8 @@ struct EldenPhysicalButtons {
     int ponApid,volUpApid;
     uint32_t stableMask,candidateMask;
     unsigned candidateTicks,consecErrors,logsEmitted;
+    uint64_t burstWindowNs;
+    unsigned burstCount;
     bool seeded;
 };
 static EldenPhysicalButtons gPhysButtons;
@@ -218,6 +221,8 @@ static void btnPollTick(OSObject *,IOTimerEventSource *sender){
         elden_buttons_stats[6]=elden_buttons_stats[6]+1;
         elden_buttons_stats[7]=rc;
         gPhysButtons.consecErrors=gPhysButtons.consecErrors+1u;
+        gPhysButtons.candidateMask=gPhysButtons.stableMask;
+        gPhysButtons.candidateTicks=0u;
         if(rc==-5||gPhysButtons.consecErrors>=kBtnMaxConsecErrors){
             if(gPhysButtons.stableMask){gPhysButtons.stableMask=0u;btnDispatch(0u);}
             elden_buttons_stats[0]=-6;
@@ -243,7 +248,23 @@ static void btnPollTick(OSObject *,IOTimerEventSource *sender){
         gPhysButtons.candidateTicks=0u;
     }else if(raw==gPhysButtons.candidateMask){
         gPhysButtons.candidateTicks=gPhysButtons.candidateTicks+1u;
-        if(gPhysButtons.candidateTicks>=kBtnDebounceTicks){
+        const bool powerPressEdge=(raw&kBtnReportPower)&&!(gPhysButtons.stableMask&kBtnReportPower);
+        const unsigned neededTicks=powerPressEdge?kBtnPowerPressDebounceTicks:kBtnDebounceTicks;
+        if(gPhysButtons.candidateTicks>=neededTicks){
+            uint64_t nowNs=0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+            if(nowNs<gPhysButtons.burstWindowNs||(nowNs-gPhysButtons.burstWindowNs)>kBtnBurstWindowNs){
+                gPhysButtons.burstWindowNs=nowNs;
+                gPhysButtons.burstCount=0u;
+            }
+            gPhysButtons.burstCount=gPhysButtons.burstCount+1u;
+            if(gPhysButtons.burstCount>kBtnBurstMaxTransitions){
+                if(gPhysButtons.stableMask){gPhysButtons.stableMask=0u;btnDispatch(0u);}
+                elden_buttons_stats[0]=-7;
+                __atomic_store_n(&buttonPollActive,0u,__ATOMIC_RELEASE);
+                char line[128];snprintf(line,sizeof(line),"\nELDEN_BUTTONS disabled chatter=%u\n",gPhysButtons.burstCount);say(line);
+                return;
+            }
             gPhysButtons.stableMask=raw;
             gPhysButtons.candidateTicks=0u;
             elden_buttons_stats[5]=(int32_t)raw;

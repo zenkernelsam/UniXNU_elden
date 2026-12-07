@@ -22,14 +22,34 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void elden_battery_static_init(void) __asm__("__GLOBAL__sub_I_BatteryRuntime.cpp");
 extern "C" void elden_usb_log_putc(char);
-extern "C" {volatile int32_t elden_battery_stats[10];}
+extern "C" {
+volatile int32_t elden_battery_stats[10];
+volatile int32_t elden_battery_ac_connected=-1;
+extern volatile uint32_t elden_ucsi_stats[10] __attribute__((weak_import));
+extern volatile uint32_t elden_ucsi_ports[2][6] __attribute__((weak_import));
+void elden_tsens_probe(void) __attribute__((weak_import));
+void elden_tsens_level_probe(void) __attribute__((weak_import));
+void elden_tsens_level_tick(void) __attribute__((weak_import));
+}
 namespace {
 EldenBatteryContract contract;
 EldenBatteryGate batteryReadiness;
+EldenAcDebounce acDebounce;
 IOSimpleLock *temperatureLock;
 struct {int centi;uint32_t epoch,cycle;uint64_t deadline;} temperatureCache;
 bool configured;
 void report(const char *text) {for(const char *p=text;*p;++p)elden_usb_log_putc(*p);}
+uint64_t nowMs(void) {
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000000ULL;
+}
+bool ucsiExplicitlyDisconnected(void) {
+    if(!&elden_ucsi_stats[0] || !&elden_ucsi_ports[0][0])return false;
+    if(__atomic_load_n(&elden_ucsi_stats[0],__ATOMIC_ACQUIRE)!=2u)return false;
+    return (__atomic_load_n(&elden_ucsi_ports[0][0],__ATOMIC_ACQUIRE)&1u)==0u &&
+           (__atomic_load_n(&elden_ucsi_ports[1][0],__ATOMIC_ACQUIRE)&1u)==0u;
+}
 struct EldenAdapterPower {
     bool valid;
     bool pd;
@@ -118,34 +138,59 @@ class EldenBattery : public IOPMPowerSource {
     }
 public:
     void publish(const EldenBatterySnapshot &s,const EldenChargeRawSnapshot &raw,uint64_t ageMs) {
-        setBatteryInstalled(s.present);setExternalConnected(s.external);
+        EldenBatterySnapshot eff=s;
+        int debouncedExternal=eff.external?1:0;
+        const int debounceState=elden_ac_debounce(
+            &acDebounce,1,eff.external?1:0,ucsiExplicitlyDisconnected()?1:0,nowMs(),&debouncedExternal);
+        const bool acPendingDrop=(debounceState==EldenAcDebouncePending);
+        if(acPendingDrop) {
+            eff.external=(debouncedExternal!=0);
+            if(eff.external) {eff.warn=false;eff.critical=false;}
+        }
+        setBatteryInstalled(eff.present);setExternalConnected(eff.external);
         /* Match UniXNU-sheng PR #147 (e321195): powerd reads AppleRawExternalConnected
          * to decide whether displayed SOC may rise while charging. */
-        flag("AppleRawExternalConnected",s.external);
-        setExternalChargeCapable(s.external_charge_capable);
-        setIsCharging(s.charging);setAtWarnLevel(s.warn);setAtCriticalLevel(s.critical);
+        flag("AppleRawExternalConnected",eff.external);
+        __atomic_store_n(&elden_battery_ac_connected,eff.external?1:0,__ATOMIC_RELEASE);
+        if(!acPendingDrop)setExternalChargeCapable(eff.external_charge_capable);
+        setIsCharging(eff.charging);setAtWarnLevel(eff.warn);setAtCriticalLevel(eff.critical);
         /* Match sheng's percent/100 convention; raw mAh remain separate keys. */
-        setCurrentCapacity((unsigned)s.percent);setMaxCapacity(100);
-        setVoltage((unsigned)s.voltage_mv);setAmperage(s.current_ma);
-        setTimeRemaining(s.optional&EldenBatteryTimeKnown?s.time_remaining_min:0xffff);
-        optional("CycleCount",s.optional&EldenBatteryCyclesKnown,s.cycles);
-        number("Temperature",s.temperature_centi_c);number("InstantAmperage",s.current_ma);
-        optional("AppleRawCurrentCapacity",s.optional&EldenBatteryCounterKnown,s.remaining_mah);
-        optional("AppleRawMaxCapacity",s.optional&EldenBatteryFullKnown,s.full_mah);
-        optional("NominalChargeCapacity",s.optional&EldenBatteryFullKnown,s.full_mah);
-        optional("DesignCapacity",s.optional&EldenBatteryDesignKnown,s.design_mah);
+        setCurrentCapacity((unsigned)eff.percent);setMaxCapacity(100);
+        setVoltage((unsigned)eff.voltage_mv);setAmperage(eff.current_ma);
+        setTimeRemaining(eff.optional&EldenBatteryTimeKnown?eff.time_remaining_min:0xffff);
+        optional("CycleCount",eff.optional&EldenBatteryCyclesKnown,eff.cycles);
+        number("Temperature",eff.temperature_centi_c);number("InstantAmperage",eff.current_ma);
+        optional("AppleRawCurrentCapacity",eff.optional&EldenBatteryCounterKnown,eff.remaining_mah);
+        optional("AppleRawMaxCapacity",eff.optional&EldenBatteryFullKnown,eff.full_mah);
+        optional("NominalChargeCapacity",eff.optional&EldenBatteryFullKnown,eff.full_mah);
+        optional("DesignCapacity",eff.optional&EldenBatteryDesignKnown,eff.design_mah);
         /* Wave 28f read-only battery health: publish MaximumCapacityPercent only
          * (never publish Serial, BatteryData, or AppleAuthCPRelay). */
         int maxCapPct=0;
-        bool maxCapKnown=computeMaxCapacityPercent(s,&maxCapPct);
+        bool maxCapKnown=computeMaxCapacityPercent(eff,&maxCapPct);
         optional("MaximumCapacityPercent",maxCapKnown,maxCapPct);
-        flag("FullyCharged",s.fully_charged);flag("BatteryDataValid",true);
+        number("PermanentFailureStatus",0);
+        if(OSDictionary *cdata=OSDictionary::withCapacity(4)) {
+            const auto putNum=[&](const char *k,uint32_t v) {
+                OSNumber *n=OSNumber::withNumber((unsigned long long)v,32);
+                if(n) {cdata->setObject(k,n);n->release();}
+            };
+            const uint32_t notChargingReason=(!eff.external || eff.charging)?0u:(eff.input_suspended?0x400000u:0x1u);
+            putNum("IsCharging",eff.charging?1u:0u);
+            putNum("NotChargingReason",notChargingReason);
+            putNum("SlowChargingReason",0u);
+            const OSSymbol *ckey=OSSymbol::withCString("ChargerData");
+            if(ckey)setPSProperty(ckey,cdata);
+            OSSafeReleaseNULL(ckey);
+            cdata->release();
+        }
+        flag("FullyCharged",eff.fully_charged);flag("BatteryDataValid",true);
         remove("ErrorCondition");remove("EldenBatteryFailure");remove("EldenBatteryFailedEpoch");
-        number("EldenBatteryEpoch",s.epoch);number("EldenBatteryCycle",s.cycle);
+        number("EldenBatteryEpoch",eff.epoch);number("EldenBatteryCycle",eff.cycle);
         number("EldenBatteryUnitsProfile",contract.profile);
         number("EldenBatterySampleAgeMs",(int64_t)ageMs,64);
         number("EldenBatteryCurrentMultiplier",contract.current_multiplier);
-        EldenAdapterPower ap=validateAdapterPower(raw,s.external);
+        EldenAdapterPower ap=validateAdapterPower(raw,eff.external);
         optional("EldenAdapterType",ap.valid,ap.type);
         optional("EldenAdapterVoltageMv",ap.valid && ap.mv>0,ap.mv);
         optional("EldenAdapterCurrentMa",ap.valid && ap.ma>0,ap.ma);
@@ -192,6 +237,9 @@ extern "C" void elden_battery_runtime_configure(void) {
      * while still allowing explicit boot-args overrides. Headless thermal protection
      * consumes the same gate; enabling UI remains an explicit flag. */
     contract={1,-1,10000};temperatureLock=IOSimpleLockAlloc();
+    elden_ac_debounce_init(&acDebounce);
+    if(elden_tsens_probe)elden_tsens_probe();
+    if(elden_tsens_level_probe)elden_tsens_level_probe();
     if(enable!=1)return;
     if(profile!=1 || multiplier!=-1) {
         elden_battery_stats[0]=-2;report("\nELDEN_BATTERY refused unqualified OEM units/current profile\n");return;
@@ -215,6 +263,7 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
     if(!configured || !raw)return;
     EldenBatterySnapshot s;int rc=elden_battery_gate_update(&batteryReadiness,raw,&contract,age_ms,&s);
     if(rc){
+        if(elden_tsens_level_tick)elden_tsens_level_tick();
         /* Preserve gate progress: link-loss handling below resets it, whereas
          * a first coherent sample needs the following cycle to confirm it. */
         cacheTemperature(nullptr,0);
@@ -224,6 +273,7 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
         report(text);return;
     }
     cacheTemperature(&s,age_ms);
+    if(elden_tsens_level_tick)elden_tsens_level_tick();
     bool firstDataOnly=!battery&&elden_battery_stats[0]!=4;
     if(battery)battery->publish(s,*raw,age_ms);
     elden_battery_stats[0]=battery?2:4;
@@ -244,6 +294,8 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
 }
 extern "C" void elden_battery_runtime_unavailable(uint32_t epoch,int reason) {
     elden_battery_gate_reset(&batteryReadiness);
+    elden_ac_debounce_init(&acDebounce);
+    __atomic_store_n(&elden_battery_ac_connected,-1,__ATOMIC_RELEASE);
     cacheTemperature(nullptr,0);
     if(battery)battery->unavailable(epoch,reason);
     if(battery)elden_battery_stats[0]=3;

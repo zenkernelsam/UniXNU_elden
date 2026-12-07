@@ -53,6 +53,31 @@ void elden_battery_gate_reset(EldenBatteryGate *gate);
  * coherent cycles before publishing. Gauges are never averaged/substituted. */
 int elden_battery_gate_update(EldenBatteryGate *gate,const EldenChargeRawSnapshot *raw,
     const EldenBatteryContract *contract,uint64_t age_ms,EldenBatterySnapshot *out);
+
+/* Read-only AC plug/unplug & transient 1->0 PD dropout debounce (UniXNU-sheng PR #174).
+ * Holds confirmed AC=1 across transient 1->0 dropouts until 2 spaced confirmations
+ * (>= 350 ms apart) unless UCSI explicitly reports port disconnect. Zero PMIC writes. */
+enum {
+    ELDEN_AC_DEBOUNCE_CONFIRMS = 2u,
+    ELDEN_AC_DEBOUNCE_MIN_STEP_MS = 350u,
+    ELDEN_AC_DEBOUNCE_STEP_MS = 500u
+};
+enum {
+    EldenAcDebounceUnknown = 0,
+    EldenAcDebounceStable = 1,
+    EldenAcDebouncePending = 2
+};
+typedef struct {
+    int known;
+    int effective;
+    unsigned confirms;
+    int drop_pending;
+    uint64_t drop_start_ms;
+    uint64_t last_confirm_ms;
+} EldenAcDebounce;
+void elden_ac_debounce_init(EldenAcDebounce *d);
+int elden_ac_debounce(EldenAcDebounce *d,int external_known,int raw_external,
+                      int ucsi_disconnected,uint64_t now_ms,int *effective_out);
 #ifdef __cplusplus
 }
 #endif
