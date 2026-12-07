@@ -51,6 +51,7 @@ typedef struct {
     uint32_t stage,groups,installed,active,retired,route_reserved,route_committed;
     uint32_t selected_banks[3],selected_asids[3],route_slots[10],route_count,reads,writes;
     int error;uint32_t last_offset,last_value,translation_mode;
+    uint32_t adsp_bypass_ok,adsp_bypass_fail_mask;int adsp_bypass_error;
 } EldenSmmuSharedStatus;
 /* Original exclusive EARLY owner configures one exact batch before allocation
  * and any route write. No default group/aperture or automatic startup. */

@@ -377,7 +377,11 @@ static int initialize_w2_shared(Context *c) {
 
     c->stage = 5;
     rc = elden_smmu_shared_commit(w->shared, owner, kW2Epoch);
-    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u\n", rc, (eca == 1) ? 6u : 5u);
+    EldenSmmuNativeStatus ns = {};
+    (void)elden_smmu_native_status(w->native, &ns);
+    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u adsp_bypass=%u/4 fail_mask=0x%x adsp_rc=%d last_off=0x%x last_val=0x%x\n",
+        rc, ns.shared.route_count, ns.shared.adsp_bypass_ok, ns.shared.adsp_bypass_fail_mask,
+        ns.shared.adsp_bypass_error, ns.shared.last_offset, ns.shared.last_value);
     if (rc) { w->error = rc; return rc; }
 
     rc = elden_smmu_peripheral_activate(&w->peripheral, owner, kW2Epoch);
@@ -389,7 +393,6 @@ static int initialize_w2_shared(Context *c) {
 #endif
     if (rc) { w->error = rc; return rc; }
 
-    EldenSmmuNativeStatus ns = {};
     (void)elden_smmu_native_status(w->native, &ns);
     __atomic_store_n(&w->committed, 1u, __ATOMIC_RELEASE);
     c->domain.translation_mode = ns.shared.translation_mode;

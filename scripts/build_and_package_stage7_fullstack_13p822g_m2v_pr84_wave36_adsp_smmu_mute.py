@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Wave 36 Build:
+"""Wave 36r2 Build:
 ADSP AudioReach SMMU Bypass Silent Base (-30 dB hardware lock intact, audio_out=0, attended=0):
 1. drivers/EldenSmmu/:
-   - BootRoute.h: EldenSmmuBootMaxRoutes 6 -> 10.
-   - Shared.h / Shared.c: expand routes[10], route_smr[10], route_s2cr[10], route_slots[10].
-   - Shared.c:select_groups(): allocate 4 free slots for ADSP session=1
-     (0x1001/0x1041/0x1061/0x1081) with smr=0x80000000u|sid, s2cr=0x00010000u
-     (ARM SMMU v2 S2CR.TYPE=0b01 Bypass, CBNDX=0), bank=0, cbar=0, cba2r=0
-     (NO freebanks[], NO ASID, NO CBAR/CBA2R/SCTLR/TTBR writes).
-   - BootRoute.c:group() & valid_set() & route_value(): allow session==1 ADSP bypass
+   - Root-cause fix for rc=-116 on QCOM apps-smmu: QCOM TZ/firmware substitutes FAULT
+     for S2CR.TYPE=BYPASS (0x00010000u). Use S2CR=0u (TYPE=TRANSLATE, CBNDX=0 ->
+     inherited CB0 bypass bank, CBAR=0x1f000, CBA2R=1, SCTLR.M=0) with ZERO CB0 writes.
+   - Cascading isolation: reserve & commit core 5/6 routes (Wi-Fi/Camera/Sensor) first;
+     run ADSP session=1 (0x1001/0x1041/0x1061/0x1081) bypass as isolated best-effort
+     post-core step so partial or total ADSP bypass failure NEVER poisons Wi-Fi, Motion,
+     or Touch-DMA.
+   - BootRoute.c:group() & valid_set() & route_value(): allow 0..4 session==1 ADSP bypass
      routes alongside Wi-Fi(1) + Camera(1) + Sensor(4) = 10 routes max.
-   - Shared.c:elden_smmu_shared_commit() & layout_observe() & SharedNativeMethods.inc:
-     write/verify SMR+S2CR only for bypass routes; never invoke ProgramDisabledContext.
+   - W2SharedBridge.inc: log actual route_count and adsp_bypass=ok/4 + fail_mask/adsp_rc.
 2. Host unit tests (TestBootRoute.c + TestSharedBypass.c with ASan+UBSan) + AG-26 scan.
 3. Pure-scalar ARM64 rebuild of smmu_BootRoute.o, smmu_Shared.o, smmu_Peripheral.o,
    smmu_SharedNative.o, smmu_Native.o -> libEldenPcie.a -> native.macho -> Prelink 30/30.
@@ -126,7 +126,7 @@ WORK = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-
 OUT_WIN = EDL_WORK / "stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute-20261207"
 IMG_NAME = "boot-signed-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute.img"
 AUDIT_NAME = "audit-stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute.json"
-TITLE = "FullStack-13.822G-M2V-PR84-Wave36 (AdspSmmuBypassMute)"
+TITLE = "FullStack-13.822G-M2V-PR84-Wave36r2 (AdspSmmuBypassCb0Isolated)"
 BLUETOOL_PATH = Path("/root/elden-r86-inputs/bluetool/BlueTool")
 
 
@@ -453,7 +453,7 @@ def main() -> None:
     out_sha = sha_file(win_img)
 
     audit = {
-        "wave": "wave36-adsp-smmu-mute",
+        "wave": "wave36r2-adsp-smmu-mute",
         "baseline_wave": "wave31s3-touch-fast (7b9d319)",
         "title": TITLE,
         "session": session,
@@ -474,11 +474,12 @@ def main() -> None:
         "adsp_smmu_bypass": {
             "session": 1,
             "sids": ["0x1001", "0x1041", "0x1061", "0x1081"],
-            "s2cr": "0x00010000",
+            "s2cr": "0x00000000",
             "bank": 0,
             "cbar": 0,
             "cba2r": 0,
             "max_routes": 10,
+            "isolated_non_cascading": True,
         },
         "ag26_guardrails": ag26_data,
         "avb": {"rollback_index": checked.index, "footer_location": checked.location, "bytes": checked.bytes},
@@ -493,7 +494,7 @@ def main() -> None:
         "hardware_tested": False,
     }
     (OUT_WIN / AUDIT_NAME).write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
-    print(f"[PASS] Wave 36 image built & verified: {win_img}")
+    print(f"[PASS] Wave 36r2 image built & verified: {win_img}")
     print(
         f"       SESSION={session} SHA256={out_sha} "
         f"kernel={len(ek_bytes)}B (delta_w31s3={len(ek_bytes)-int(w31s3_audit['kernel_macho_bytes']):+d}B, "
