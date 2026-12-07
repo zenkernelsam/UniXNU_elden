@@ -15,6 +15,10 @@
 #define EP_BUFFER_BYTES 4096u
 #define TX_BYTES DWC3_TX_BYTES
 #define COMMAND_POLLS 10000u
+#define IN_RING_SLOTS 8u
+#define IN_RING_SLOT_BYTES 512u
+#define IN_RING_TRBS (IN_RING_SLOTS + 1u)
+#define IN_RING_TRB_OFFSET (TRB_OFFSET + EP_COUNT * 64u)
 #define CONFIG_ACTION_MODIFY (2u << 30)
 
 enum control_state {
@@ -38,6 +42,9 @@ struct dwc3 {
     uint8_t control_state, control_three_stage, configured, dtr;
     uint8_t zlp_pending, running, initialized, full_speed, usb31;
     int failed;
+    uint8_t in_ring_enabled, in_ring_started;
+    uint8_t in_ring_prod, in_ring_cons, in_ring_inflight;
+    uint16_t in_ring_len[IN_RING_SLOTS];
     uint32_t events, commands, last_event;
     uint64_t dropped;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64];
@@ -119,6 +126,14 @@ static struct dwc3_trb *trb(struct dwc3 *d, unsigned ep)
 {
     return (struct dwc3_trb *)(void *)(d->dma_cpu + TRB_OFFSET + ep * 64u);
 }
+static struct dwc3_trb *in_ring_trb(struct dwc3 *d, unsigned slot)
+{
+    return (struct dwc3_trb *)(void *)(d->dma_cpu + IN_RING_TRB_OFFSET + slot * 16u);
+}
+static uint8_t *in_ring_buf(struct dwc3 *d, unsigned slot)
+{
+    return buffer(d, EP_IN) + slot * IN_RING_SLOT_BYTES;
+}
 static void rx_reset(struct dwc3 *d)
 {
     zero(d->rx, sizeof(d->rx));
@@ -194,6 +209,7 @@ static int end_noncontrol(struct dwc3 *d)
     unsigned ep;
     for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) if (end_transfer(d, ep)) return -4;
     d->zlp_pending = 0;
+    d->in_ring_started = d->in_ring_prod = d->in_ring_cons = d->in_ring_inflight = 0;
     return 0;
 }
 static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
@@ -377,6 +393,52 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
     default: return stall(d);
     }
 }
+static int pump_in_ring(struct dwc3 *d)
+{
+    uint32_t queued_any = 0;
+    while (d->in_ring_inflight < IN_RING_SLOTS) {
+        uint32_t n = d->tx_used < IN_RING_SLOT_BYTES ? d->tx_used : IN_RING_SLOT_BYTES;
+        if (!n && !d->zlp_pending) break;
+        unsigned slot = d->in_ring_prod;
+        uint8_t *dst = in_ring_buf(d, slot);
+        for (uint32_t i = 0; i < n; i++)
+            dst[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
+        d->tx_tail = (d->tx_tail + n) % TX_BYTES;
+        d->tx_used -= n;
+        d->zlp_pending = (n != 0 && (n % d->packet_size) == 0 && d->tx_used == 0);
+        d->in_ring_len[slot] = (uint16_t)n;
+        uint64_t data_dma = d->dma_device + BUFFER_OFFSET + EP_IN * EP_BUFFER_BYTES +
+                            slot * IN_RING_SLOT_BYTES;
+        struct dwc3_trb *t = in_ring_trb(d, slot);
+        t->bpl = (uint32_t)data_dma;
+        t->bph = (uint32_t)(data_dma >> 32);
+        t->size = n;
+        t->ctrl = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_IOC;
+        sync(d, dst, IN_RING_SLOT_BYTES, DWC3_TO_DEVICE);
+        sync(d, t, 16u, DWC3_TO_DEVICE);
+        d->in_ring_prod = (uint8_t)((slot + 1u) % IN_RING_SLOTS);
+        d->in_ring_inflight++;
+        queued_any = 1u;
+    }
+    if (!queued_any) return 0;
+    if (!d->in_ring_started) {
+        uint64_t ring_dma = d->dma_device + IN_RING_TRB_OFFSET;
+        struct dwc3_trb *link = in_ring_trb(d, IN_RING_SLOTS);
+        link->bpl = (uint32_t)ring_dma;
+        link->bph = (uint32_t)(ring_dma >> 32);
+        link->size = 0;
+        link->ctrl = DWC3_TRBCTL_LINK_TRB | DWC3_TRB_CTRL_HWO;
+        sync(d, link, 16u, DWC3_TO_DEVICE);
+        if (ep_command(d, EP_IN, DWC3_DEPCMD_STARTTRANSFER,
+                       (uint32_t)(ring_dma >> 32), (uint32_t)ring_dma, 0)) return -4;
+        d->active[EP_IN] = 1;
+        d->in_ring_started = 1;
+    } else {
+        if (ep_command(d, EP_IN, DWC3_DEPCMD_UPDATETRANSFER |
+                       DWC3_DEPCMD_PARAM(d->resource[EP_IN]), 0, 0, 0)) return -4;
+    }
+    return 0;
+}
 static int pump(struct dwc3 *d)
 {
     uint32_t n, i;
@@ -384,7 +446,9 @@ static int pump(struct dwc3 *d)
     /* Keep one bulk-OUT transfer armed. Completed bytes are copied into the
      * finite RX ring by handle_event before this function rearms it. */
     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
-    if (!d->dtr || d->active[EP_IN]) return 0;
+    if (!d->dtr) return 0;
+    if (d->in_ring_enabled) return pump_in_ring(d);
+    if (d->active[EP_IN]) return 0;
     n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
     if (!n && !d->zlp_pending) return 0;
     for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
@@ -439,6 +503,22 @@ static int handle_event(struct dwc3 *d, uint32_t event)
     status = (event >> 12) & 15u;
     if (ep >= EP_COUNT || ep == 2) {
         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
+    }
+    if (ep == EP_IN && d->in_ring_enabled &&
+        (type == DWC3_DEPEVT_XFERINPROGRESS || type == DWC3_DEPEVT_XFERCOMPLETE)) {
+        if (status & DEPEVT_STATUS_BUSERR) return -8;
+        while (d->in_ring_inflight > 0) {
+            struct dwc3_trb *t = in_ring_trb(d, d->in_ring_cons);
+            sync(d, t, 16u, DWC3_FROM_DEVICE);
+            if (t->ctrl & DWC3_TRB_CTRL_HWO) break;
+            d->in_ring_cons = (uint8_t)((d->in_ring_cons + 1u) % IN_RING_SLOTS);
+            d->in_ring_inflight--;
+        }
+        if (type == DWC3_DEPEVT_XFERCOMPLETE) {
+            d->active[EP_IN] = 0;
+            d->in_ring_started = 0;
+        }
+        return 0;
     }
     if (type == DWC3_DEPEVT_XFERCOMPLETE) {
         if (!d->active[ep]) return 0;
@@ -558,6 +638,11 @@ int dwc3_start(struct dwc3 *d)
     if (!d || !d->initialized || d->failed) return -1;
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
     d->running = 1; return 0;
+}
+void dwc3_set_in_ring(struct dwc3 *d, int enable)
+{
+    if (!d || !d->initialized || d->running) return;
+    d->in_ring_enabled = enable ? 1u : 0u;
 }
 int dwc3_poll(struct dwc3 *d, unsigned budget)
 {

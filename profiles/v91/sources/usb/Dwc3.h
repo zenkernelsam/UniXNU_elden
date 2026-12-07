@@ -58,6 +58,9 @@ int dwc3_init(void *context, size_t context_bytes,
                   const struct dwc3_identity *identity,
                   void *dma_cpu, uint64_t dma_device, size_t dma_bytes);
 int dwc3_start(struct dwc3 *dev);
+/* Optional T59 S1 8x512B multi-TRB IN ring (default-off, 0 DMA expansion).
+ * Call after dwc3_init() and before dwc3_start(). */
+void dwc3_set_in_ring(struct dwc3 *dev, int enable);
 /* Each poll is bounded to min(budget, 256) events. Call from one CPU only;
  * no interrupts, allocation, scheduler, EFI or platform-library calls occur. */
 int dwc3_poll(struct dwc3 *dev, unsigned int budget);
