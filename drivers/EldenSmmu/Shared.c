@@ -4,11 +4,11 @@
 enum {Id0=0x4c017e84,Id1=0x60000053,Id2=0x5111,Cr0=0x230406,InvalidS2cr=0x0300006e};
 struct shared {
     uint32_t magic,busy;EldenSmmuSharedConfig config;EldenSmmuSharedOps ops;EldenSmmuSharedStatus status;
-    EldenSmmuBootRoute routes[6];EldenSmmuSharedLease leases[3];EldenSmmuSharedMemory memory[3];
+    EldenSmmuBootRoute routes[EldenSmmuBootMaxRoutes];EldenSmmuSharedLease leases[3];EldenSmmuSharedMemory memory[3];
     EldenWifiSmmu4KContextConfig context[3];EldenWifiSmmu4KProgramResult program[3];
     uint8_t visited[3][68];uint32_t attempted,irq_attempted,irq_drained,cb0;
     uint32_t normal_groups;int admission_error;
-    uint32_t route_smr[6],route_s2cr[6],bank_cbar[3],bank_cba2r[3],bank_sctlr[3];
+    uint32_t route_smr[EldenSmmuBootMaxRoutes],route_s2cr[EldenSmmuBootMaxRoutes],bank_cbar[3],bank_cba2r[3],bank_sctlr[3];
     unsigned write_group,write_mode;
 };
 _Static_assert(sizeof(struct shared)<=sizeof(EldenSmmuShared),"sharedSMMU storage");
@@ -29,7 +29,9 @@ static int enter(EldenSmmuShared *s){
     for(unsigned tries=0;tries<50000000u;tries++){
         uint32_t zero=0;
         if(__atomic_compare_exchange_n(&core(s)->busy,&zero,1u,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return 0;
+#ifdef __aarch64__
         __asm__ volatile("yield" ::: "memory");
+#endif
     }
     return -16;
 }
@@ -59,7 +61,7 @@ static int program_write32(void *p,size_t off,uint32_t value){struct shared *s=p
     uint32_t bank=s->leases[s->write_group].bank,cb=0x80000+4096*bank;int allowed=0;
     if(s->write_mode==1){
         allowed=off==0x1000+4*bank||off==0x1800+4*bank||off==cb||off==cb+0x10||off==cb+0x30||off==cb+0x38||off==cb+0x3c||off==cb+0x58||off==cb+0x610||off==cb+0x618||off==cb+0x7f0;
-        for(unsigned i=0;i<s->status.route_count;i++)if(s->routes[i].bank==bank&&(off==0x800+4*s->routes[i].slot||off==0xc00+4*s->routes[i].slot))allowed=1;
+        for(unsigned i=0;i<s->status.route_count;i++)if((s->routes[i].bank==bank||(s->routes[i].s2cr==0x00010000u&&s->write_group==EldenSmmuSharedSensor))&&(off==0x800+4*s->routes[i].slot||off==0xc00+4*s->routes[i].slot))allowed=1;
     }else if(s->write_mode==2)allowed=(off==cb&&!value)||off==cb+0x610||off==cb+0x7f0;
     if(!allowed)return -13;
     int rc=write_guard(s);if(rc)return rc;s->status.writes++;rc=result(s->ops.io.write32(s->ops.io.cookie,off,value));
@@ -109,6 +111,12 @@ static int select_groups(struct shared *s){
         const unsigned sensor_sids[]={0x1000,0x1040,0x1060,0x1080};
         for(unsigned i=0;i<count;i++){unsigned sid=group==0?0x1401:group==1?0x1c00:sensor_sids[i]+s->config.sensor_session;
             unsigned index=s->status.route_count++;s->routes[index]=(EldenSmmuBootRoute){slot,bank,0x80000000u|sid,bank,0x1f300,1};s->route_s2cr[index]=InvalidS2cr;s->status.route_slots[index]=slot++;}
+        if(group==2){
+            for(unsigned i=0;i<4;i++){unsigned sid=sensor_sids[i]+1u;
+                unsigned index=s->status.route_count++;s->routes[index]=(EldenSmmuBootRoute){slot,0u,0x80000000u|sid,0x00010000u,0u,0u};
+                s->route_s2cr[index]=InvalidS2cr;s->status.route_slots[index]=slot++;
+            }
+        }
     }
     return 0;
 }
@@ -267,7 +275,8 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
         rc=prepared_observe(s,group);if(rc)return leave(s,failed(s,rc));}
     s->status.stage=6;rc=layout_observe(s,0);if(rc)return leave(s,failed(s,rc));
     for(unsigned i=0;i<s->status.route_count;i++){const EldenSmmuBootRoute *r=&s->routes[i];
-        for(unsigned group=0;group<3;group++)if(enabled_group(s,group)&&s->leases[group].bank==r->bank)s->write_group=group;
+        if(r->s2cr==0x00010000u)s->write_group=EldenSmmuSharedSensor;
+        else for(unsigned group=0;group<3;group++)if(enabled_group(s,group)&&s->leases[group].bank==r->bank)s->write_group=group;
         s->write_mode=1;
         if((rc=equal(s,0x800+4*r->slot,0))||(rc=equal(s,0xc00+4*r->slot,InvalidS2cr))||
            (rc=put(s,0xc00+4*r->slot,r->s2cr))||(rc=put(s,0x800+4*r->slot,r->smr))){s->write_mode=0;return leave(s,failed(s,rc));}}
@@ -280,9 +289,9 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
         rc=result(s->ops.quiesced(s->ops.context,owner,epoch,group));
         if(!rc)rc=prepared_observe(s,group);if(rc)return leave(s,failed(s,rc));
     }
-    EldenSmmuBootRoute observed[6];for(unsigned i=0;i<s->status.route_count;i++){observed[i]=s->routes[i];EldenSmmuBootRoute *r=&observed[i];
+    EldenSmmuBootRoute observed[EldenSmmuBootMaxRoutes];for(unsigned i=0;i<s->status.route_count;i++){observed[i]=s->routes[i];EldenSmmuBootRoute *r=&observed[i];
         if((rc=rd(s,0x800+4*r->slot,&r->smr))||(rc=rd(s,0xc00+4*r->slot,&r->s2cr))||
-           (rc=rd(s,0x1000+4*r->bank,&r->cbar))||(rc=rd(s,0x1800+4*r->bank,&r->cba2r)))return leave(s,failed(s,rc));}
+           (r->s2cr!=0x00010000u&&((rc=rd(s,0x1000+4*r->bank,&r->cbar))||(rc=rd(s,0x1800+4*r->bank,&r->cba2r)))))return leave(s,failed(s,rc));}
     rc=early(s);if(!rc)rc=elden_smmu_boot_routes_commit(s->ops.context,epoch,observed,s->status.route_count);if(rc)return leave(s,failed(s,rc));
     s->status.route_committed=1;s->status.stage=7;rc=routes_observe(s);
     if(!rc)__atomic_store_n(&s->normal_groups,s->status.active,__ATOMIC_RELEASE);return leave(s,rc?failed(s,rc):0);

@@ -49,7 +49,7 @@ typedef struct {
 typedef union {uint64_t alignment;uint8_t bytes[32768];} EldenSmmuShared;
 typedef struct {
     uint32_t stage,groups,installed,active,retired,route_reserved,route_committed;
-    uint32_t selected_banks[3],selected_asids[3],route_slots[6],route_count,reads,writes;
+    uint32_t selected_banks[3],selected_asids[3],route_slots[10],route_count,reads,writes;
     int error;uint32_t last_offset,last_value,translation_mode;
 } EldenSmmuSharedStatus;
 /* Original exclusive EARLY owner configures one exact batch before allocation

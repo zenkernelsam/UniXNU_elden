@@ -18,25 +18,29 @@ static int valid(const EldenSmmuBootRoute *r){
         r->smr==0x80001401u&&r->s2cr==r->bank&&r->cbar==0x0001f300u&&r->cba2r==1;
 }
 static int group(const EldenSmmuBootRoute *r){
-    if(!r||r->slot<8||r->slot>=132||r->bank<7||r->bank>=83||r->s2cr!=r->bank||r->cbar!=0x1f300||r->cba2r!=1||
-       (r->smr&0xffff0000u)!=0x80000000u)return -1;
-    unsigned sid=r->smr&0xffffu;if(sid==0x1401)return 0;if(sid==0x1c00)return 1;
-    unsigned session=sid&15u,base=sid&~15u;
+    if(!r||r->slot<8||r->slot>=132||(r->smr&0xffff0000u)!=0x80000000u)return -1;
+    unsigned sid=r->smr&0xffffu,session=sid&15u,base=sid&~15u;
+    if(session==1u&&(base==0x1000u||base==0x1040u||base==0x1060u||base==0x1080u))
+        return r->bank==0&&r->s2cr==0x00010000u&&r->cbar==0&&r->cba2r==0?3:-1;
+    if(r->bank<7||r->bank>=83||r->s2cr!=r->bank||r->cbar!=0x1f300||r->cba2r!=1)return -1;
+    if(sid==0x1401)return 0;if(sid==0x1c00)return 1;
     return session>=3&&session<=8&&(base==0x1000||base==0x1040||base==0x1060||base==0x1080)?2:-1;
 }
 static int valid_set(const EldenSmmuBootRoute *r,unsigned count){
-    if(!r||!count||count>EldenSmmuBootMaxRoutes)return 0;unsigned sensor=0,session=0;
+    if(!r||!count||count>EldenSmmuBootMaxRoutes)return 0;unsigned sensor=0,session=0,bypass=0;
     for(unsigned i=0;i<count;i++){
         int g=group(&r[i]);if(g<0)return 0;
         if(g==2){unsigned s=r[i].smr&15u;if(session&&s!=session)return 0;session=s;sensor++;}
+        if(g==3)bypass++;
         for(unsigned j=0;j<i;j++){
             if(r[i].slot==r[j].slot||r[i].smr==r[j].smr)return 0;
             int prior=group(&r[j]);
+            if(g==3&&prior==3)continue;
             if(g==2&&prior==2){if(r[i].bank!=r[j].bank||r[i].cbar!=r[j].cbar||r[i].cba2r!=r[j].cba2r)return 0;}
             else if(r[i].bank==r[j].bank)return 0;
         }
     }
-    return !sensor||sensor==4;
+    return (!sensor||sensor==4)&&(!bypass||bypass==4);
 }
 unsigned elden_smmu_boot_route_state(void){return __atomic_load_n(&state,__ATOMIC_ACQUIRE);}
 int elden_smmu_boot_route_reserve(const void *provider,const EldenSmmuBootRoute *plan){
@@ -73,7 +77,7 @@ int elden_smmu_boot_routes_early(const void *provider,uint64_t epoch){
 }
 static uint32_t route_value(const EldenSmmuBootRoute *r,uint32_t offset,uint32_t value){
     if(offset==0x800+4*r->slot)return r->smr;if(offset==0xc00+4*r->slot)return r->s2cr;
-    if(offset==0x1000+4*r->bank)return r->cbar;if(offset==0x1800+4*r->bank)return r->cba2r;return value;
+    if(r->s2cr!=0x00010000u){if(offset==0x1000+4*r->bank)return r->cbar;if(offset==0x1800+4*r->bank)return r->cba2r;}return value;
 }
 int elden_smmu_boot_routes_peek(const void *provider,uint64_t epoch,uint32_t offset,uint32_t baseline,uint32_t *expected){
     if(!expected)return -22;unsigned current=elden_smmu_boot_route_state();
