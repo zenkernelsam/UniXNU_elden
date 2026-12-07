@@ -130,6 +130,7 @@ static uint32_t bar_rd(void *, uint32_t off)
 static void bar_wr(void *, uint32_t off, uint32_t value)
 {
     if (!g_bar_va || (off & 3u) || off + 4u > g_bar_bytes) return;
+    dsb_sy();
     *reinterpret_cast<volatile uint32_t *>(g_bar_va + off) = value;
     dsb_sy();
 }
@@ -269,16 +270,30 @@ static unsigned pump_mhi(bool &stop)
 
 static bool start_ipcr_channel(uint32_t channel)
 {
+    using namespace ipcrdetail;
     const MhiIo io = mhi_io();
-    if (!ipcrStart(g_ipcr, io, channel)) return false;
+    if (!ipcrStart(g_ipcr, io, channel)) {
+        l45_log(3, "ELDEN_PIANO_L45 ipcrStart(%u) refused err=%s", channel, g_ipcr.error ? g_ipcr.error : "none");
+        return false;
+    }
     const uint64_t began = now_ms(), deadline = began + kMhiCommandTimeoutMs;
     unsigned rerings = 0;
     while (now_ms() < deadline) {
         bool stop = false;
         pump_mhi(stop);
-        if (stop) return false;
+        if (stop) {
+            l45_log(3, "ELDEN_PIANO_L45 ipcr(%u) chip-dead ee=%#x state=%#x", channel, mhiEeRead(g_boot), mhiStateRead(g_boot));
+            return false;
+        }
         const unsigned slot = (channel == kChanIpcrOut) ? 0u : 1u;
-        if (g_ipcr.started[slot]) return true;
+        if (g_ipcr.started[slot]) {
+            l45_log(4, "ELDEN_PIANO_L45 ipcr(%u) started ms=%llu rerings=%u", channel, (unsigned long long)(now_ms() - began), rerings);
+            return true;
+        }
+        if (g_ipcr.commandErrors) {
+            l45_log(3, "ELDEN_PIANO_L45 ipcr(%u) cmdErr code=%#x", channel, g_ipcr.lastCode);
+            return false;
+        }
         const uint64_t dt = now_ms() - began;
         if ((rerings == 0 && dt >= 250) || (rerings == 1 && dt >= 1000)) {
             ipcrRingAll(g_ipcr, g_contexts, io);
@@ -286,6 +301,14 @@ static bool start_ipcr_channel(uint32_t channel)
         }
         sleep_ms(2);
     }
+    uint8_t *ev = mhiEventCtx(g_contexts, 0);
+    l45_log(3, "ELDEN_PIANO_L45 ipcr(%u) timeout st=%#x ee=%#x cmdRp=%#llx cmdWp=%#llx pend=%#llx evRp=%#llx evWp=%#llx",
+            channel, mhiStateRead(g_boot), mhiEeRead(g_boot),
+            (unsigned long long)get64(g_ipcr.cmd.ctx + kChanRp),
+            (unsigned long long)get64(g_ipcr.cmd.ctx + kChanWp),
+            (unsigned long long)g_ipcr.cmdPending,
+            (unsigned long long)(ev ? get64(ev + 28) : 0),
+            (unsigned long long)(ev ? get64(ev + 36) : 0));
     return false;
 }
 
