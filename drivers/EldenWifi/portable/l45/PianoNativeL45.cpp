@@ -108,6 +108,7 @@ uint64_t g_last_report_ms;
 struct EldenPortableStatus g_port_status;
 struct nw_wifi_events g_saved_events;
 bool g_has_saved_events;
+bool g_profile_loaded;
 
 static inline void dsb_sy() { __asm__ volatile("dsb sy" ::: "memory"); }
 
@@ -825,6 +826,7 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     g_sta_cpu = nullptr; g_sta_bus = 0;
     g_rddm_armed = false; g_rddm_dumped = false;
     g_wlfw_extra_count = 0;
+    g_profile_loaded = false;
     g_m0_events = g_m1_answers = g_qrtr_unrouted = 0;
     g_last_report_ms = 0;
     g_wlfw_instance = kWlfwInstanceWord;
@@ -919,7 +921,19 @@ int nw_wifi_step(void)
     const unsigned mhi_ev = pump_mhi(stop);
     const uint64_t t = now_ms();
     const int busy = elden_wifi_portable_tick(&g_consumer_tag, t, &g_port_status);
-    if (g_port_status.step == 629) nw_wifi_stats.stage = 4;
+    struct nw_wifi_status station = {};
+    elden_wifi_station_status(&station);
+    if (g_port_status.step == 629 && station.channels) nw_wifi_stats.stage = 4;
+    if (nw_wifi_stats.stage == 4 && !g_profile_loaded && g_plat && g_plat->fw_get) {
+        const uint8_t *pdata = nullptr;
+        size_t pbytes = 0;
+        if (g_plat->fw_get("elden-station-profile.bin", &pdata, &pbytes) == 0 &&
+            pdata && pbytes == sizeof(struct EldenStationProfile)) {
+            if (elden_wifi_station_profile(reinterpret_cast<const struct EldenStationProfile *>(pdata)) == 0) {
+                g_profile_loaded = true;
+            }
+        }
+    }
     nw_wifi_stats.bss_seen = g_port_status.bss;
     nw_wifi_stats.last_err = g_port_status.error;
     if (t - g_last_report_ms >= 1000u) {
