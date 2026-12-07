@@ -44,6 +44,7 @@ int elden_wifi_runtime_enable_master(void);
 #include "upstream/WifiHw.h"
 #include "upstream/WifiMhi.h"
 #include "upstream/WifiPbl.h"
+#include "upstream/WifiRddm.h"
 #include "upstream/WifiChannels.h"
 #include "upstream/WifiQrtr.h"
 #include "upstream/WifiQmi.h"
@@ -85,12 +86,22 @@ alignas(MhiBoot) uint8_t g_boot_raw[sizeof(MhiBoot)];
 alignas(MhiContexts) uint8_t g_contexts_raw[sizeof(MhiContexts)];
 alignas(Ipcr) uint8_t g_ipcr_raw[sizeof(Ipcr)];
 alignas(WlfwClient) uint8_t g_client_raw[sizeof(WlfwClient)];
+alignas(Rddm) uint8_t g_rddm_raw[sizeof(Rddm)];
+alignas(RddmReport) uint8_t g_rddm_report_raw[sizeof(RddmReport)];
+uint8_t g_rddm_scratch[kRddmScratchBytes];
+bool g_rddm_armed;
+bool g_rddm_dumped;
 QcomQrtr g_router;
-#define g_arena    (*reinterpret_cast<Arena *>(g_arena_raw))
-#define g_boot     (*reinterpret_cast<MhiBoot *>(g_boot_raw))
-#define g_contexts (*reinterpret_cast<MhiContexts *>(g_contexts_raw))
-#define g_ipcr     (*reinterpret_cast<Ipcr *>(g_ipcr_raw))
-#define g_client   (*reinterpret_cast<WlfwClient *>(g_client_raw))
+#define g_arena       (*reinterpret_cast<Arena *>(g_arena_raw))
+#define g_boot        (*reinterpret_cast<MhiBoot *>(g_boot_raw))
+#define g_contexts    (*reinterpret_cast<MhiContexts *>(g_contexts_raw))
+#define g_ipcr        (*reinterpret_cast<Ipcr *>(g_ipcr_raw))
+#define g_client      (*reinterpret_cast<WlfwClient *>(g_client_raw))
+#define g_rddm        (*reinterpret_cast<Rddm *>(g_rddm_raw))
+#define g_rddm_report (*reinterpret_cast<RddmReport *>(g_rddm_report_raw))
+struct WlfwExtraAlloc { void *cpu; uint64_t bus; uint32_t bytes; };
+WlfwExtraAlloc g_wlfw_extra[64];
+unsigned g_wlfw_extra_count;
 uint32_t g_wlfw_instance;
 uint32_t g_m0_events, g_m1_answers, g_qrtr_unrouted;
 uint64_t g_last_report_ms;
@@ -268,6 +279,69 @@ static unsigned pump_mhi(bool &stop)
     return seen;
 }
 
+static void dump_rddm_crash(const char *when)
+{
+    if (g_rddm_dumped) return;
+    g_rddm_dumped = true;
+    const MhiIo io = mhi_io();
+    MhiHealth h = mhiHealth(io, g_boot.bhi);
+    l45_log(3, "ELDEN_PIANO_RDDM %s status=%#x state=%#x ee=%#x err=%#x dbg=%#x/%#x/%#x rxst=%#x",
+            when ? when : "", h.status, h.state, h.ee,
+            bar_rd(nullptr, g_boot.bhi + kBhiErrCode),
+            bar_rd(nullptr, g_boot.bhi + kBhiErrDbg1),
+            bar_rd(nullptr, g_boot.bhi + kBhiErrDbg2),
+            bar_rd(nullptr, g_boot.bhi + kBhiErrDbg3),
+            bar_rd(nullptr, g_boot.bhie + kBhieRxVecStatus));
+    const uint64_t start = now_ms();
+    while (!h.rddm && !h.gone && now_ms() - start < 1000u) {
+        sleep_ms(5);
+        h = mhiHealth(io, g_boot.bhi);
+    }
+    if (!g_rddm_armed) {
+        l45_log(3, "ELDEN_PIANO_RDDM not armed");
+        return;
+    }
+    uint32_t poll = kRddmWaiting;
+    bool rearmed = false;
+    while (now_ms() - start < 4000u) {
+        poll = rddmPoll(g_rddm, io, g_boot.bhie);
+        if (poll != kRddmWaiting) break;
+        if (!rearmed && h.rddm && now_ms() - start >= 1500u) {
+            bool touched = false;
+            if (g_rddm.segments && g_rddm.seg[0]) {
+                for (uint32_t i = 0; i < 4096u; i += 8u) {
+                    if (*reinterpret_cast<volatile uint64_t *>(g_rddm.seg[0] + i)) { touched = true; break; }
+                }
+            }
+            if (!touched) {
+                rddmArm(g_rddm, io, g_boot.bhie, g_rddm.seq + 0x101u);
+                rearmed = true;
+            }
+        }
+        sleep_ms(5);
+    }
+    l45_log(3, "ELDEN_PIANO_RDDM poll=%s ms=%llu rxst=%#x match=%u rearmed=%u",
+            rddmPollName(poll), (unsigned long long)(now_ms() - start), g_rddm.status,
+            (unsigned)rddmSessionMatches(g_rddm), (unsigned)rearmed);
+    const uint32_t serial = bar_rd(nullptr, g_boot.bhi + kBhiSerialNumber);
+    rddmDecode(g_rddm, g_rddm_scratch, [](uint8_t *to, const uint8_t *from, uint32_t n) { memcpy(to, from, n); },
+               serial, g_rddm_report);
+    l45_log(3, "ELDEN_PIANO_RDDM segs=%u/%u dataEnd=%#llx hdr=%u files=%u",
+            g_rddm_report.segmentsWithData, g_rddm.segments, (unsigned long long)g_rddm_report.dataEnd,
+            (unsigned)g_rddm_report.header, g_rddm_report.files);
+    if (g_rddm_report.reason[0]) {
+        l45_log(3, "ELDEN_PIANO_RDDM SFR(%s): %s",
+                g_rddm_report.reasonFile >= 0 ? g_rddm_report.file[g_rddm_report.reasonFile].name : "?",
+                g_rddm_report.reason);
+    } else if (g_rddm_report.why) {
+        l45_log(3, "ELDEN_PIANO_RDDM why=%s w0=%#x w1=%#x", g_rddm_report.why, g_rddm_report.word0, g_rddm_report.word1);
+    }
+    for (unsigned i = 0; i < g_rddm_report.strings; ++i) {
+        l45_log(3, "ELDEN_PIANO_RDDM str[%u] +%#llx: %s", i,
+                (unsigned long long)g_rddm_report.string[i].at, g_rddm_report.string[i].text);
+    }
+}
+
 static bool start_ipcr_channel(uint32_t channel)
 {
     using namespace ipcrdetail;
@@ -283,6 +357,7 @@ static bool start_ipcr_channel(uint32_t channel)
         pump_mhi(stop);
         if (stop) {
             l45_log(3, "ELDEN_PIANO_L45 ipcr(%u) chip-dead ee=%#x state=%#x", channel, mhiEeRead(g_boot), mhiStateRead(g_boot));
+            dump_rddm_crash("ipcr-start");
             return false;
         }
         const unsigned slot = (channel == kChanIpcrOut) ? 0u : 1u;
@@ -369,6 +444,13 @@ static uint64_t wlfw_memory_cb(void *, uint32_t bytes, uint8_t **va)
 {
     uint64_t bus = 0;
     uint8_t *p = arenaAlloc(g_arena, bytes, &bus);
+    if (!p && g_plat && g_plat->dma_alloc && g_wlfw_extra_count < 64u) {
+        void *cpu = g_plat->dma_alloc(bytes, &bus);
+        if (cpu && bus) {
+            g_wlfw_extra[g_wlfw_extra_count++] = WlfwExtraAlloc{cpu, bus, bytes};
+            p = static_cast<uint8_t *>(cpu);
+        }
+    }
     if (!p) return 0;
     if (va) *va = p;
     return bus;
@@ -427,11 +509,30 @@ static int run_level4_and_level5()
     const uint32_t table_entries = bhieTable(table, 4096u / sizeof(BhieEntry), seg_bus, layout.imageBytes, kMhiSegBytes);
     if (!table_entries) return -12;
 
-    /* 4. Open MHI registers, enable MSI + Bus Master, run chipPowerOnReset */
+    /* 4. Open MHI registers, plan contexts, run chipPowerOnReset + clear RX vectors + arm RDDM, then enable MSI + Bus Master (exact PianoWifi order) */
     if (!mhiOpen(g_boot, mio, g_bar_bytes)) {
         l45_log(3, "ELDEN_PIANO_L45 mhiOpen failed err=%d", (int)g_boot.error);
         return -5;
     }
+    uint64_t ctx_bus = 0;
+    uint8_t *ctx_va = arenaAlloc(g_arena, kMhiContextBytes, &ctx_bus);
+    if (!ctx_va || !mhiContextsPlan(g_contexts, ctx_va, ctx_bus, kMhiContextBytes)) return -12;
+
+    ChipReset cr;
+    chipPowerOnReset(cio, sleep_ms, g_boot.bhi, cr);
+    const unsigned rx_cleared = mhiClearRxVectors(g_boot);
+    l45_log(4, "ELDEN_PIANO_L45 chipReset ee=%#x mhi=%#x->%#x linkLost=%u rxClr=%u l45Bus=%#llx",
+            cr.ee, cr.mhiStatusBefore, cr.mhiStatusAfter, (unsigned)cr.linkLost, rx_cleared,
+            (unsigned long long)g_l45_bus);
+    if (cr.linkLost) return -5;
+
+    if (rddmPlan(g_rddm, g_arena, kRddmBytes)) {
+        rddmArm(g_rddm, mio, g_boot.bhie, (uint32_t)(now_ms() * 2654435761u) | 1u);
+        g_rddm_armed = true;
+        l45_log(4, "ELDEN_PIANO_L45 rddm armed segs=%u table=%#llx seq=%#x",
+                g_rddm.segments, (unsigned long long)g_rddm.tableBus, g_rddm.seq);
+    }
+
     int rc = enable_msi();
     if (rc) {
         l45_log(3, "ELDEN_PIANO_L45 enable_msi failed rc=%d", rc);
@@ -443,16 +544,7 @@ static int run_level4_and_level5()
         return rc;
     }
 
-    ChipReset cr;
-    chipPowerOnReset(cio, sleep_ms, g_boot.bhi, cr);
-    l45_log(4, "ELDEN_PIANO_L45 chipReset ee=%#x mhi=%#x->%#x linkLost=%u",
-            cr.ee, cr.mhiStatusBefore, cr.mhiStatusAfter, (unsigned)cr.linkLost);
-    if (cr.linkLost) return -5;
-
-    /* 5. Plan MHI contexts + IPCR channels 20/21 before doorbell */
-    uint64_t ctx_bus = 0;
-    uint8_t *ctx_va = arenaAlloc(g_arena, kMhiContextBytes, &ctx_bus);
-    if (!ctx_va || !mhiContextsPlan(g_contexts, ctx_va, ctx_bus, kMhiContextBytes)) return -12;
+    /* 5. Plan IPCR channels 20/21 before doorbell */
     if (!ipcrPlan(g_ipcr, g_arena, g_contexts)) return -12;
     dsb_sy();
 
@@ -490,6 +582,7 @@ static int run_level4_and_level5()
         l45_log(3, "ELDEN_PIANO_L45 level4 FAILED phase=%s err=%s code=%#x dbg=%#x/%#x/%#x",
                 mhiPhaseName(g_boot.failedPhase), mhiFailName(g_boot.error),
                 g_boot.errcode, g_boot.errdbg[0], g_boot.errdbg[1], g_boot.errdbg[2]);
+        if (g_boot.error == kMhiErrRddm || g_boot.error == kMhiErrSysErr) dump_rddm_crash("level4");
         return -110;
     }
 
@@ -497,7 +590,10 @@ static int run_level4_and_level5()
     g_wake_asserted = mhiDevWake(mio, g_boot.reglen, true);
     l45_log(4, "ELDEN_PIANO_L45 mission-mode ms=%llu devWake=%u",
             (unsigned long long)(now_ms() - l4_start), (unsigned)g_wake_asserted);
-    if (mhiHealth(mio, g_boot.bhi).dead()) return -5;
+    if (mhiHealth(mio, g_boot.bhi).dead()) {
+        dump_rddm_crash("after-mission-mode");
+        return -5;
+    }
 
     /* 8. Level 5: IPCR channels 20/21 + QRTR + QMI WLFW (mode=1, shadow=0!) */
     if (!ipcrOpen(g_ipcr, mio, g_boot.reglen)) return -5;
@@ -533,6 +629,7 @@ static int run_level4_and_level5()
     if (died || !wlfw_find(&node, &port)) {
         l45_log(3, "ELDEN_PIANO_L45 WLFW service not announced died=%u hello=%u",
                 (unsigned)died, (unsigned)g_router.hello_received);
+        if (died) dump_rddm_crash("qrtr-wait");
         return -110;
     }
 
@@ -571,6 +668,7 @@ static int run_level4_and_level5()
     if (g_client.step != kWlfwStepDone) {
         l45_log(3, "ELDEN_PIANO_L45 WLFW failed step=%d err=%s result=%u/%#x",
                 g_client.step, wlfwErrorName(g_client.error), g_client.result, g_client.resultError);
+        if (g_chip_dead) dump_rddm_crash("wlfw");
         return -110;
     }
     l45_log(4, "ELDEN_PIANO_L45 WLFW DONE chip=%#x board=%#x fw=%#x arenaUsed=%u/%u m1=%u",
@@ -685,6 +783,14 @@ void nw_wifi_stop(void)
         mhiDevWake(mhi_io(), g_boot.reglen, false);
         g_wake_asserted = false;
     }
+    if (g_plat && g_plat->dma_free) {
+        for (unsigned i = 0; i < g_wlfw_extra_count; ++i) {
+            if (g_wlfw_extra[i].cpu) {
+                g_plat->dma_free(g_wlfw_extra[i].bytes, g_wlfw_extra[i].cpu, g_wlfw_extra[i].bus);
+            }
+        }
+    }
+    g_wlfw_extra_count = 0;
     if (g_sta_cpu && g_plat && g_plat->dma_free) {
         g_plat->dma_free(kStaArenaBytes, g_sta_cpu, g_sta_bus);
         g_sta_cpu = nullptr;
@@ -717,6 +823,8 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     g_wake_asserted = false;
     g_l45_cpu = nullptr; g_l45_bus = 0;
     g_sta_cpu = nullptr; g_sta_bus = 0;
+    g_rddm_armed = false; g_rddm_dumped = false;
+    g_wlfw_extra_count = 0;
     g_m0_events = g_m1_answers = g_qrtr_unrouted = 0;
     g_last_report_ms = 0;
     g_wlfw_instance = kWlfwInstanceWord;
@@ -727,6 +835,7 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     renew(g_contexts);
     renew(g_ipcr);
     renew(g_client);
+    renew(g_rddm);
 
     int rc = elden_wifi_runtime_bind(&g_consumer_tag);
     if (rc) {
