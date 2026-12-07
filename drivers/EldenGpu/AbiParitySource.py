@@ -528,6 +528,28 @@ def vm_cpp(text):
         '}\n'
         'IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const\n',
         'vm_cpp scoped and targets')
+    # NativeAdreno PR #34 (8afde5b): O(S+N) span cursor in peekWords() for unmapped BOs
+    # so snapshot() IB scanning never rescans all spans per dword and avoids elden-early-wdt.
+    text = once(text,
+        '        if(!m.memory->mapping()) {\n'
+        '            for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k)\n'
+        '                if(!dramWord(*m.memory,offset+4*k,&out[k]))return kIOReturnUnsupported;\n'
+        '            return kIOReturnSuccess;\n'
+        '        }\n',
+        '        if(!m.memory->mapping()) {\n'
+        '            if(!native_adreno_dram_read32)return kIOReturnUnsupported;\n'
+        '            const auto *spans=m.memory->spans();\n'
+        '            const size_t nspans=m.memory->spanCount();\n'
+        '            size_t sj=0;\n'
+        '            for(size_t k=0;k<count && offset+4*k+4<=m.memory->bytes();++k) {\n'
+        '                const size_t pos=offset+4*k;\n'
+        '                while(sj<nspans && pos>=spans[sj].offset+spans[sj].bytes)++sj;\n'
+        '                if(sj>=nspans || pos<spans[sj].offset)return kIOReturnUnsupported;\n'
+        '                if(native_adreno_dram_read32(spans[sj].physical+(pos-spans[sj].offset),&out[k]))return kIOReturnUnsupported;\n'
+        '            }\n'
+        '            return kIOReturnSuccess;\n'
+        '        }\n',
+        'vm_cpp peekWords O(S+N) span cursor (PR #34)')
     return text
 
 
@@ -1202,6 +1224,16 @@ def publish_cpp(text):
         '#include <IOKit/IOUserClient.h>\n'
         '#include <libkern/c++/OSData.h>\n',
         'publish_cpp OSData include')
+    # NativeAdreno PR #35 (6ef4b94): Fix 100% IOMemoryMap* leak in AGXDeviceUserClient::dropViews().
+    # IOUserClient::removeMappingForDescriptor(view) returns a +1 retained IOMemoryMap* that
+    # MUST be released unconditionally so user vm_map/pmap/ASID references are torn down.
+    text = once(text,
+        '        while(removeMappingForDescriptor(view))native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;\n',
+        '        while(IOMemoryMap *map=removeMappingForDescriptor(view)) {\n'
+        '            map->release();\n'
+        '            native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;\n'
+        '        }\n',
+        'publish_cpp dropViews IOMemoryMap release (PR #35)')
     text = once(text,
         'volatile bool gPollerStarted=false;\n'
         '}\n',

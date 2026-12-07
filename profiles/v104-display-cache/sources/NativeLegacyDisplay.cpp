@@ -81,6 +81,17 @@ extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_imp
 extern "C" int elden_gpu_rotate_present(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
     uint32_t srcWidth,uint32_t srcHeight,uint64_t dstPhysical,uint64_t dstBytes,uint64_t dstStride,
     uint32_t dstWidth,uint32_t dstHeight,unsigned rotateMode) __attribute__((weak_import));
+// Wave 31-Sprint 1: Non-blocking A2D present submit + GPU IRQ retirement poll (zero IOWorkLoop spin).
+extern "C" int elden_gpu_rotate_present_submit(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
+    uint32_t srcWidth,uint32_t srcHeight,uint64_t dstPhysical,uint64_t dstBytes,uint64_t dstStride,
+    uint32_t dstWidth,uint32_t dstHeight,unsigned rotateMode,uint32_t *outFence,uint32_t *outDrainFence) __attribute__((weak_import));
+extern "C" int elden_gpu_rotate_present_poll(uint32_t fence,bool forceRetire) __attribute__((weak_import));
+// Wave 31-Sprint 1: GopFramebuffer-official@d0848aa relbufinfo callback hook.
+// Weak default returns kIOReturnUnsupported on iOS 17.7 (21H461, where IOMobileFramebufferLegacy
+// has no relbufinfo_notify_dispatch symbol); overridden automatically if a strong board binding exists.
+extern "C" __attribute__((weak)) IOReturn native_legacy_relbufinfo_notify_dispatch(void *,uint32_t,uint64_t,uint64_t) {
+    return kIOReturnUnsupported;
+}
 
 // 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows
 // either way (no compression is implemented), so the bytes are the same.
@@ -193,6 +204,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool gopLatch2Stage=true;
     bool gopSurfaceFence=true;
     bool gopFenceIrq=true;
+    bool gopAsyncPresent=true;
+    // Wave 31-Sprint 1: Async A2D Present state (eliminates 200 ms IODelay(10) spin in IOWorkLoop).
+    const OriginalLegacySwapRequest *presentPendingReq=nullptr;
+    uint64_t presentPendingLength=0;
+    uint64_t presentStartTicks=0;
+    uint64_t presentSinceAbs=0;
+    uint32_t presentFence=0;
+    bool presentDrainWaiting=false;
+    uint32_t presentDrainFence=0;
+    uint64_t presentDrainSinceAbs=0;
+    uint64_t presentAsyncSubmitted=0,presentAsyncIrqDone=0,presentAsyncTimerDone=0,presentAsyncTimeouts=0,presentDrainDefers=0;
+    // Wave 31-Sprint 1: relbufinfo completion telemetry (GopFramebuffer-official@d0848aa).
+    uint64_t pendingSwapAbsTime=0;
+    uint64_t relbufCompletionCalls=0,relbufDispatched=0;
+    static bool legacyRelbufInfoEnabled() {
+        static int cached=-1;
+        if(cached<0) {
+            // Default off on iOS 17.7 21H461 (no strong relbufinfo_notify_dispatch in KC); opt-in via legacy-relbuf-info=1.
+            unsigned v=0;PE_parse_boot_argn("legacy-relbuf-info",&v,sizeof v);
+            cached=(v!=0)?1:0;
+        }
+        return cached!=0;
+    }
     // Adaptive 2-stage PLL-aware latch timer state (Wave 3 R3-1 / 14894a4).
     IOTimerEventSource *latchTimer=nullptr;
     const OriginalLegacySwapRequest *latchRequest=nullptr;
@@ -479,6 +513,60 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
     void fenceTick(bool fromIrq) {
+        if(presentPendingReq) {
+            if(fromIrq) {
+                if(fenceTimer)fenceTimer->cancelTimeout();
+                fenceWatchArmed=false;
+                ++fenceIrqWakes;
+            } else if(fenceWatchArmed) {
+                fenceWatchArmed=false;
+                if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+                ++fenceTimerFallbacks;
+            }
+            uint64_t elapsedNs=0;
+            if(presentSinceAbs)absolutetime_to_nanoseconds(mach_absolute_time()-presentSinceAbs,&elapsedNs);
+            const bool timedOut=(elapsedNs>=200000000ull);
+            const int prc=(&elden_gpu_rotate_present_poll)?elden_gpu_rotate_present_poll(presentFence,timedOut):0;
+            if(prc==kIOReturnBusy && !timedOut) {
+                if(fenceTimer) {
+                    if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                        fenceWatchArmed=true;
+                        native_adreno_arm_display_watch(0,0,presentFence,false);
+                        fenceTimer->setTimeoutUS(2000);
+                    } else {
+                        fenceTimer->setTimeoutUS(250);
+                    }
+                }
+                return;
+            }
+            const OriginalLegacySwapRequest *req=presentPendingReq;
+            const uint64_t len=presentPendingLength;
+            const uint64_t startT=presentStartTicks;
+            presentPendingReq=nullptr;presentPendingLength=0;presentStartTicks=0;presentSinceAbs=0;presentFence=0;
+            if(prc!=0) {
+                ++presentAsyncTimeouts;
+                IOLog("\nELDEN_DISPLAY_ASYNC_PRESENT timeout/fallback rc=0x%x timeouts=%llu submitted=%llu irq=%llu timer=%llu\n",
+                    (unsigned)prc,presentAsyncTimeouts,presentAsyncSubmitted,presentAsyncIrqDone,presentAsyncTimerDone);
+                transferred=false;gpuBypass=true;kickSwapQueue();
+                return;
+            }
+            if(fromIrq)++presentAsyncIrqDone; else ++presentAsyncTimerDone;
+            completeGpuPresent(req,len,startT);
+            return;
+        }
+        if(presentDrainWaiting) {
+            if(fromIrq) {
+                if(fenceTimer)fenceTimer->cancelTimeout();
+                fenceWatchArmed=false;
+                ++fenceIrqWakes;
+            } else if(fenceWatchArmed) {
+                fenceWatchArmed=false;
+                if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();
+                ++fenceTimerFallbacks;
+            }
+            if(!transferred && !latchRequest)kickSwapQueue();
+            return;
+        }
         if(!fenceFor)return;
         if(fromIrq) {
             if(fenceTimer)fenceTimer->cancelTimeout();
@@ -555,6 +643,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
         e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;e1Flags=0;
         latchRequest=nullptr;vsyncPllAnchor=0;latchCoarseWake=false;
+        presentPendingReq=nullptr;presentPendingLength=0;presentStartTicks=0;presentSinceAbs=0;presentFence=0;
+        presentDrainWaiting=false;presentDrainFence=0;presentDrainSinceAbs=0;
     }
     bool gpuWrote(const OriginalLegacySwapRequest *request,IOMemoryDescriptor *memory,uint64_t allocation) {
         if(!gopSurfaceFence && !gopFenceIrq)return true;
@@ -700,6 +790,8 @@ public:
         gopSurfaceFence=(sfMode!=0);
         unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
         gopFenceIrq=(irqMode!=0);
+        unsigned asyncPresent=1;PE_parse_boot_argn("gop-async-present",&asyncPresent,sizeof(asyncPresent));
+        gopAsyncPresent=(asyncPresent!=0);
         mdpLineWaiter.start();
         startPllAndFence();
         startVsync();return true;
@@ -759,6 +851,7 @@ public:
                 setProperty("IOMFBNumLayers",layers);
             }
             OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
+            if(legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);
         }
         IOService::registerService(options);native_legacy_registration_observed(this);
     }
@@ -794,6 +887,38 @@ public:
             gpuBypass=false;
         } while(rekick && !transferred);
         kicking=false;
+    }
+    void completeGpuPresent(const OriginalLegacySwapRequest *request,uint64_t length,uint64_t rotStart) {
+        uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
+        ++gpuOfferAccepted;
+        if(gpuOfferAccepted==1 || gpuOfferAccepted==4 || gpuOfferAccepted==8 || gpuOfferAccepted==16 || gpuOfferAccepted==32 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
+            IOLog("\nELDEN_DISPLAY gpu_present accepted=%llu declined=%llu early_retires=%llu early_fail=%llu async=%llu irq=%llu timer=%llu drain=%llu\n",
+                gpuOfferAccepted,gpuOfferDeclined,native_legacy_early_retires,native_legacy_early_failures,
+                presentAsyncSubmitted,presentAsyncIrqDone,presentAsyncTimerDone,presentDrainDefers);
+        if(gpuOfferAccepted<=8 || (gpuOfferAccepted%64)==0)
+            IOLog("\nELDEN_DISPLAY GPU copy bytes=%llu ticks=%llu status=0\n",length,rotEnd-rotStart);
+        shadowValid=false;
+        const uint64_t doneAbs=mach_absolute_time();
+        if(dispPacingReady) {
+            uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
+            dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
+            (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
+            if(gpuOfferAccepted==1 || gpuOfferAccepted==16 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
+                logPacingStats("present");
+        }
+        transferred=true;
+        native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+        if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
+           vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
+            latchRequest=request;
+            latchStart=doneAbs;
+            latchTarget=vsyncNext;
+            armLatchTimer(true);
+        } else {
+            if(gopVsyncPll && !vsyncPllAnchor)vsyncPllAnchor=doneAbs;
+            ++latchDirectRetires;
+            finishTransfer(request);
+        }
     }
     void kickOnce() {
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
@@ -858,39 +983,71 @@ public:
             if(!gpuWrote(request,memory,allocation))return;
             if(!tearReady(request))return;
             uint64_t rotStart=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotStart));
-            int rotRc=elden_gpu_rotate_present(memory,allocation,sourceStride,width,height,
-                video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn);
-            if(rotRc==0) {
-                uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
-                ++gpuOfferAccepted;
-                if(gpuOfferAccepted==1 || gpuOfferAccepted==4 || gpuOfferAccepted==8 || gpuOfferAccepted==16 || gpuOfferAccepted==32 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
-                    IOLog("\nELDEN_DISPLAY gpu_present accepted=%llu declined=%llu early_retires=%llu early_fail=%llu\n",
-                        gpuOfferAccepted,gpuOfferDeclined,native_legacy_early_retires,native_legacy_early_failures);
-                if(gpuOfferAccepted<=8 || (gpuOfferAccepted%64)==0)
-                    IOLog("\nELDEN_DISPLAY GPU copy bytes=%llu ticks=%llu status=0\n",length,rotEnd-rotStart);
-                shadowValid=false;
-                const uint64_t doneAbs=mach_absolute_time();
-                if(dispPacingReady) {
-                    uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
-                    dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
-                    (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
-                    if(gpuOfferAccepted==1 || gpuOfferAccepted==16 || gpuOfferAccepted==64 || gpuOfferAccepted==128)
-                        logPacingStats("present");
+            if(gopAsyncPresent && &elden_gpu_rotate_present_submit && &elden_gpu_rotate_present_poll && fenceTimer) {
+                if(presentDrainWaiting) {
+                    uint64_t drainNs=0;
+                    if(presentDrainSinceAbs)absolutetime_to_nanoseconds(mach_absolute_time()-presentDrainSinceAbs,&drainNs);
+                    const bool drainTimeout=(drainNs>=200000000ull);
+                    const int drc=elden_gpu_rotate_present_poll(presentDrainFence,drainTimeout);
+                    if(drc==kIOReturnBusy && !drainTimeout) {
+                        if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                            fenceWatchArmed=true;
+                            native_adreno_arm_display_watch(0,0,presentDrainFence,false);
+                            fenceTimer->setTimeoutUS(2000);
+                        } else {
+                            fenceTimer->setTimeoutUS(250);
+                        }
+                        return;
+                    }
+                    presentDrainWaiting=false;presentDrainFence=0;presentDrainSinceAbs=0;
                 }
-                transferred=true;
-                native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-                if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
-                   vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
-                    latchRequest=request;
-                    latchStart=doneAbs;
-                    latchTarget=vsyncNext;
-                    armLatchTimer(true);
-                } else {
-                    if(gopVsyncPll && !vsyncPllAnchor)vsyncPllAnchor=doneAbs;
-                    ++latchDirectRetires;
-                    finishTransfer(request);
+                uint32_t outFence=0,outDrainFence=0;
+                int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
+                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
+                    &outFence,&outDrainFence);
+                if(subRc==kIOReturnBusy && outDrainFence!=0) {
+                    presentDrainWaiting=true;
+                    presentDrainFence=outDrainFence;
+                    presentDrainSinceAbs=mach_absolute_time();
+                    ++presentDrainDefers;
+                    if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                        fenceWatchArmed=true;
+                        native_adreno_arm_display_watch(0,0,outDrainFence,false);
+                        fenceTimer->setTimeoutUS(2000);
+                    } else {
+                        fenceTimer->setTimeoutUS(250);
+                    }
+                    return;
                 }
-                return;
+                if(subRc==0) {
+                    ++presentAsyncSubmitted;
+                    if(elden_gpu_rotate_present_poll(outFence,false)==0) {
+                        ++presentAsyncIrqDone;
+                        completeGpuPresent(request,length,rotStart);
+                        return;
+                    }
+                    transferred=true;
+                    presentPendingReq=request;
+                    presentPendingLength=length;
+                    presentStartTicks=rotStart;
+                    presentSinceAbs=mach_absolute_time();
+                    presentFence=outFence;
+                    if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                        fenceWatchArmed=true;
+                        native_adreno_arm_display_watch(0,0,outFence,false);
+                        fenceTimer->setTimeoutUS(2000);
+                    } else {
+                        fenceTimer->setTimeoutUS(250);
+                    }
+                    return;
+                }
+            } else {
+                int rotRc=elden_gpu_rotate_present(memory,allocation,sourceStride,width,height,
+                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn);
+                if(rotRc==0) {
+                    completeGpuPresent(request,length,rotStart);
+                    return;
+                }
             }
         }
         if(!gpuBypass && !turn && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
@@ -1055,6 +1212,7 @@ public:
         if(!(retire==1 || cpuPresent==1 || force))return false;
         if(!activateOnlyPendingSwap(request))return false;
         removeValidated(request);
+        pendingSwapAbsTime=mach_absolute_time();
         IOMobileFramebufferLegacy::completeCurrentSwap();
         native_legacy_retirement_observed(this);
         return true;
@@ -1069,9 +1227,18 @@ public:
         transferred=false;
         kickSwapQueue();
     }
-    IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
-        // The original completion helper passes null optional outputs and
-        // ignores this IOReturn. GOP exposes no hardware completion telemetry.
+    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *count,uint32_t) override {
+        // Wave 31-Sprint 1 (GopFramebuffer-official@d0848aa): dispatch native relbufinfo
+        // when supported by the host IOMobileFramebufferLegacy (weak default on iOS 17.7
+        // 21H461 where completeCurrentSwap passes (3, null, null, 0)).
+        ++relbufCompletionCalls;
+        const uint64_t absTs=pendingSwapAbsTime?pendingSwapAbsTime:mach_absolute_time();
+        if(swapID && legacyRelbufInfoEnabled()) {
+            const IOReturn rc=native_legacy_relbufinfo_notify_dispatch(this,swapID,absTs,absTs);
+            if(rc==kIOReturnSuccess)++relbufDispatched;
+            if(count)*count=0;
+            return rc;
+        }
         if(count)*count=0;
         return kIOReturnUnsupported;
     }

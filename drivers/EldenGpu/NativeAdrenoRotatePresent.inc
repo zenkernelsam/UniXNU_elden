@@ -492,3 +492,139 @@ extern "C" int elden_gpu_rotate_present(
     }
     return kIOReturnSuccess;
 }
+
+/* Wave 31-Sprint 1: Non-blocking A2D Present submit + GPU IRQ retirement poll.
+ * Eliminates both 200 ms IODelay(10) CPU busy-spins inside Display IOWorkLoop:
+ *  1. If table_mode_==1 and a prior VM is still outstanding, returns kIOReturnBusy with
+ *     *outDrainFence set so NativeLegacyDisplay can arm native_adreno_arm_display_watch()
+ *     and yield the IOWorkLoop until the GPU retirement IRQ arrives.
+ *  2. After submitting the A2D blit IB, returns kIOReturnSuccess with *outFence set
+ *     immediately without spinning; completion is checked via elden_gpu_rotate_present_poll().
+ */
+extern "C" int elden_gpu_rotate_present_submit(
+    IOMemoryDescriptor *srcMemory, uint64_t srcAllocation, uint64_t srcStride,
+    uint32_t srcWidth, uint32_t srcHeight,
+    uint64_t dstPhysical, uint64_t dstBytes, uint64_t dstStride,
+    uint32_t dstWidth, uint32_t dstHeight,
+    unsigned rotateMode, uint32_t *outFence, uint32_t *outDrainFence) {
+    if (outFence) *outFence = 0;
+    if (outDrainFence) *outDrainFence = 0;
+    EldenGpuCallLease lease(&eldenGate);
+    if (!lease) return kIOReturnNotReady;
+    if (!g.published || !g.lock || !g.context || !g.submit || !g.clock.now_us) return kIOReturnNotReady;
+    if (!srcMemory || !srcWidth || !srcHeight || !dstWidth || !dstHeight || !outFence) return kIOReturnBadArgument;
+    if (rotateMode != 0 && rotateMode != 1 && rotateMode != 3) return kIOReturnBadArgument;
+    if (rotateMode == 0) {
+        if (srcWidth != dstWidth || srcHeight != dstHeight) return kIOReturnBadArgument;
+    } else {
+        if (srcWidth != dstHeight || srcHeight != dstWidth) return kIOReturnBadArgument;
+    }
+    if (srcWidth > 16384 || srcHeight > 16384 || dstWidth > 16384 || dstHeight > 16384) return kIOReturnBadArgument;
+    if ((srcStride & 63) || srcStride < uint64_t(srcWidth) * 4) return kIOReturnBadArgument;
+    if ((dstStride & 63) || dstStride < uint64_t(dstWidth) * 4) return kIOReturnBadArgument;
+    if ((dstPhysical & 4095) || !dstBytes) return kIOReturnBadArgument;
+
+    const size_t srcMapBytes = size_t((srcAllocation + 4095ULL) & ~4095ULL);
+    const size_t dstMapBytes = size_t((dstBytes + 4095ULL) & ~4095ULL);
+    if (srcMapBytes < size_t(srcStride * srcHeight) || dstMapBytes < size_t(dstStride * dstHeight))
+        return kIOReturnBadArgument;
+    if (srcMapBytes > (64ULL << 20) || dstMapBytes > (64ULL << 20))
+        return kIOReturnBadArgument;
+
+    const uint32_t a2dRotate = (rotateMode == 0) ? 0u : ((rotateMode == 1) ? 3u : 1u);
+    uint32_t fence = 0;
+    uint32_t drainFence = 0;
+    uint64_t srcIova = 0;
+    unsigned srcSlot = EldenGpuRotatePresentState::kSrcSlots;
+    bool mapMiss = false;
+    bool mapEvict = false;
+    unsigned deferredMemIdx = EldenGpuRotatePresentState::kSrcSlots + 1u;
+    IOMemoryDescriptor *deferredDesc = nullptr;
+    IOReturn rc = kIOReturnSuccess;
+
+    IOLockLock(g.lock);
+    if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnNotReady;
+    }
+    rc = eldenRotatePresentEnsureInitLocked(dstPhysical, dstMapBytes);
+    if (!rc) rc = eldenRotatePresentMapSrcLocked(
+        srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
+        &deferredMemIdx, &deferredDesc);
+    if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
+        (void)g.submit->retireCompleted();
+        if (g.submit->outstanding()) {
+            drainFence = g.ring->lastSubmitted();
+            rc = kIOReturnBusy;
+        }
+    }
+    if (!rc) {
+        uint32_t *ibWords = static_cast<uint32_t *>(gRotatePresent.ibMem.mapping());
+        const size_t wordCount = eldenBuildA830RotateBlitIb(
+            ibWords, srcIova, srcStride, srcWidth, srcHeight,
+            EldenGpuRotatePresentState::kDstIova, dstStride, dstWidth, dstHeight, a2dRotate);
+        __asm__ volatile("dsb sy" ::: "memory");
+        NativeAdrenoSubmitBuffer ib{gRotatePresent.ibHandle, EldenGpuRotatePresentState::kIbIova, wordCount * 4};
+        g.submit->nextPriority(0);
+        rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
+        g.submit->nextPriority(-1);
+        if (!rc) {
+            gEldenLastSubmitVm = gRotatePresent.vm->vm();
+            if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
+                gRotatePresent.slots[srcSlot].lastFence = fence;
+        }
+    }
+    IOLockUnlock(g.lock);
+
+    if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
+        (void)gRotatePresent.memPool[deferredMemIdx].release();
+        if (deferredDesc) deferredDesc->release();
+        IOLockLock(g.lock);
+        gRotatePresent.importBusy = false;
+        IOLockUnlock(g.lock);
+    }
+
+    if (rc == kIOReturnBusy && drainFence != 0) {
+        if (outDrainFence) *outDrainFence = drainFence;
+        return kIOReturnBusy;
+    }
+    if (rc) {
+        ++gRotatePresent.failedCount;
+        if (gRotatePresent.failedCount <= 4)
+            IOLog("ELDEN_GPU_PRESENT async submit fail mode=%u a2d_rot=%u rc=0x%x\n", rotateMode, a2dRotate, (unsigned)rc);
+        return rc;
+    }
+
+    *outFence = fence;
+    ++gRotatePresent.submittedCount;
+    if (!gRotatePresent.loggedInit) {
+        gRotatePresent.loggedInit = true;
+        IOLog("\nELDEN_GPU_PRESENT async ok rotate_mode=%u a2d_rot=%u src=%ux%u(stride=%llu) dst=%ux%u(stride=%llu) pa=0x%llx fence=%u\n",
+            rotateMode, a2dRotate, srcWidth, srcHeight, (unsigned long long)srcStride,
+            dstWidth, dstHeight, (unsigned long long)dstStride, (unsigned long long)dstPhysical, fence);
+    }
+    return kIOReturnSuccess;
+}
+
+extern "C" int elden_gpu_rotate_present_poll(uint32_t fence, bool forceRetire) {
+    EldenGpuCallLease lease(&eldenGate);
+    if (!lease) return kIOReturnNotReady;
+    if (!g.published || !g.lock || !g.submit || !g.ring) return kIOReturnNotReady;
+    if (!forceRetire && eldenRingFencePending(fence))
+        return kIOReturnBusy;
+    IOReturn rc = kIOReturnSuccess;
+    if (forceRetire || g.ring->poisoned()) {
+        IOLockLock(g.lock);
+        rc = g.submit->wait(fence, &g.clock, 0);
+        IOLockUnlock(g.lock);
+        if (rc) {
+            ++gRotatePresent.failedCount;
+            if (gRotatePresent.failedCount <= 4)
+                IOLog("ELDEN_GPU_PRESENT async timeout fence=%u rc=0x%x\n", fence, (unsigned)rc);
+        }
+    } else if (IOLockTryLock(g.lock)) {
+        rc = g.submit->wait(fence, &g.clock, 0);
+        IOLockUnlock(g.lock);
+    }
+    return rc;
+}
