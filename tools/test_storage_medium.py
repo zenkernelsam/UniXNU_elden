@@ -23,22 +23,24 @@ struct OSDictionary:OSObject{
 #define OSDynamicCast(t,p) dynamic_cast<t*>(p)
 static int *gIOServicePlane;
 struct IORegistryEntry{
- OSObject*own=nullptr;IORegistryEntry*parent=nullptr;
- ~IORegistryEntry(){if(own)own->release();}
- OSObject*copyProperty(const char*,int*){OSObject*p=own;if(!p&&parent)p=parent->own;if(p)p->retain();return p;}
- OSObject*copyProperty(const char*){if(own)own->retain();return own;}
- bool setProperty(const char*,OSObject*p){if(propertyFail)return false;if(discardWrite)return true;p->retain();if(own)own->release();own=p;return true;}
+ std::map<std::string,OSObject*>props;IORegistryEntry*parent=nullptr;
+ ~IORegistryEntry(){for(auto&kv:props)kv.second->release();}
+ OSObject*own(const char*k){auto it=props.find(k);return it==props.end()?nullptr:it->second;}
+ OSObject*copyProperty(const char*k,int*){OSObject*p=own(k);if(!p&&parent)p=parent->own(k);if(p)p->retain();return p;}
+ OSObject*copyProperty(const char*k){OSObject*p=own(k);if(p)p->retain();return p;}
+ bool setProperty(const char*k,OSObject*p){if(propertyFail)return false;if(discardWrite)return true;p->retain();auto&slot=props[k];if(slot)slot->release();slot=p;return true;}
 };
 #include "EldenStorageMedium.h"
 static void reset(){assert(live==0);dictFail=stringFail=objectFail=propertyFail=discardWrite=false;}
-static void seed(IORegistryEntry&d){auto*p=new OSDictionary;auto*v=new OSString("Lenovo");assert(p->setObject("Vendor Name",v));v->release();v=new OSString("Rotational");assert(p->setObject("Medium Type",v));v->release();d.own=p;}
-static bool solid(IORegistryEntry&d){auto*p=dynamic_cast<OSDictionary*>(d.own);auto*s=p?dynamic_cast<OSString*>(p->getObject("Medium Type")):nullptr;return s&&s->isEqualTo("Solid State");}
+static void seed(IORegistryEntry&d){auto*p=new OSDictionary;auto*v=new OSString("Lenovo");assert(p->setObject("Vendor Name",v));v->release();v=new OSString("Rotational");assert(p->setObject("Medium Type",v));v->release();d.props["Device Characteristics"]=p;}
+static bool solid(IORegistryEntry&d){auto*p=dynamic_cast<OSDictionary*>(d.own("Device Characteristics"));auto*s=p?dynamic_cast<OSString*>(p->getObject("Medium Type")):nullptr;return s&&s->isEqualTo("Solid State");}
+static bool internal_virtual(IORegistryEntry&d){auto*p=dynamic_cast<OSDictionary*>(d.own("Protocol Characteristics"));auto*l=p?dynamic_cast<OSString*>(p->getObject("Physical Interconnect Location")):nullptr;auto*i=p?dynamic_cast<OSString*>(p->getObject("Physical Interconnect")):nullptr;return l&&l->isEqualTo("Internal")&&i&&i->isEqualTo("Virtual");}
 int main(){unsigned cases=0;reset();assert(!elden_storage_solid_state(nullptr));cases++;
- {IORegistryEntry d;assert(elden_storage_solid_state(&d)&&solid(d));assert(elden_storage_solid_state(&d)&&solid(d));cases++;}reset();
- {IORegistryEntry d;seed(d);assert(elden_storage_solid_state(&d)&&solid(d));auto*p=dynamic_cast<OSDictionary*>(d.own);assert(dynamic_cast<OSString*>(p->getObject("Vendor Name"))->isEqualTo("Lenovo"));cases++;}reset();
- {IORegistryEntry parent,child;seed(parent);child.parent=&parent;assert(elden_storage_solid_state(&child)&&solid(child)&&!solid(parent));auto*p=dynamic_cast<OSDictionary*>(child.own);assert(p->getObject("Vendor Name"));cases++;}reset();
- {IORegistryEntry d;d.own=new OSString("invalid dictionary");auto*old=d.own;assert(!elden_storage_solid_state(&d)&&d.own==old);cases++;}reset();
- for(unsigned failure=0;failure<5;failure++){IORegistryEntry d;seed(d);auto*old=d.own;if(failure==0)dictFail=true;if(failure==1)stringFail=true;if(failure==2)objectFail=true;if(failure==3)propertyFail=true;if(failure==4)discardWrite=true;assert(!elden_storage_solid_state(&d)&&d.own==old&&!solid(d));cases++;dictFail=stringFail=objectFail=propertyFail=discardWrite=false;}reset();
+ {IORegistryEntry d;assert(elden_storage_solid_state(&d)&&solid(d)&&internal_virtual(d));assert(elden_storage_solid_state(&d)&&solid(d)&&internal_virtual(d));cases++;}reset();
+ {IORegistryEntry d;seed(d);assert(elden_storage_solid_state(&d)&&solid(d)&&internal_virtual(d));auto*p=dynamic_cast<OSDictionary*>(d.own("Device Characteristics"));assert(dynamic_cast<OSString*>(p->getObject("Vendor Name"))->isEqualTo("Lenovo"));cases++;}reset();
+ {IORegistryEntry parent,child;seed(parent);child.parent=&parent;assert(elden_storage_solid_state(&child)&&solid(child)&&internal_virtual(child)&&!solid(parent)&&!internal_virtual(parent));auto*p=dynamic_cast<OSDictionary*>(child.own("Device Characteristics"));assert(p->getObject("Vendor Name"));cases++;}reset();
+ {IORegistryEntry d;d.props["Device Characteristics"]=new OSString("invalid dictionary");auto*old=d.own("Device Characteristics");assert(!elden_storage_solid_state(&d)&&d.own("Device Characteristics")==old);cases++;}reset();
+ for(unsigned failure=0;failure<5;failure++){IORegistryEntry d;seed(d);auto*old=d.own("Device Characteristics");if(failure==0)dictFail=true;if(failure==1)stringFail=true;if(failure==2)objectFail=true;if(failure==3)propertyFail=true;if(failure==4)discardWrite=true;assert(!elden_storage_solid_state(&d)&&d.own("Device Characteristics")==old&&!solid(d));cases++;dictFail=stringFail=objectFail=propertyFail=discardWrite=false;}reset();
  printf("PASS %u medium publication/ownership cases\n",cases);
 }
 '''
