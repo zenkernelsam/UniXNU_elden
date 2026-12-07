@@ -29,6 +29,7 @@ typedef struct {
 int elden_touch_route_attach(EldenTouchDmaRouteOwner *,const EldenTouchRouteIo *,
                             uint64_t epoch,uint64_t tx,uint64_t rx,size_t bytes);
 int elden_touch_route_observe(EldenTouchDmaRouteOwner *,uint64_t epoch);
+int elden_touch_route_observe_fast(EldenTouchDmaRouteOwner *,uint64_t epoch);
 /* Invalidates only the owned SMR. Leaves safe S2CR bank0 behind that invalid
  * entry; the firmware's opaque reset readout must never be written back. */
 int elden_touch_route_detach(EldenTouchDmaRouteOwner *,uint64_t epoch);

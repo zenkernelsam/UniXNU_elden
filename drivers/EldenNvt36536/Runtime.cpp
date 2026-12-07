@@ -68,7 +68,7 @@ struct Context {
     Region region[5];EldenTouchPlatform platform={};EldenNvtDevice device={};
     Region dma_global,dma_cb0;EldenTouchDmaRouteOwner route={};
     EldenTouchDmaTransfer dma_transfer={};EldenTouchDmaBuffer *dma_memory=nullptr;
-    bool dma_mode=false,streaming=false;
+    bool dma_mode=false,streaming=false,fast_mode=false;
     uint8_t tx[ELDEN_NVT_FW_CHUNK+1]={},rx[110]={};
     elden_nvt_frame previous={};unsigned reports=0,invalid=0,errors=0,frames=0,hidWaits=0;
     bool map(){
@@ -103,6 +103,9 @@ static int dma_idle(void *p){
 static int dma_check(void *p,EldenTouchDmaCheck,uint64_t epoch,unsigned sid,uint64_t tx,uint64_t rx,size_t bytes){
     Context *c=static_cast<Context *>(p);
     if(sid!=ELDEN_TOUCH_SE_DMA_SID||tx!=c->route.tx||rx!=c->route.rx||bytes!=c->route.bytes)return -22;
+    if(c->fast_mode&&c->streaming&&(c->dma_transfer.completed&63u)!=0u){
+        return elden_touch_route_observe_fast(&c->route,epoch);
+    }
     return elden_touch_route_observe(&c->route,epoch);
 }
 static int dma_release_proof(void *p,uint64_t epoch){
@@ -212,6 +215,9 @@ static void run(unsigned mode){
     if(!c){__atomic_store_n(&lease,0u,__ATOMIC_RELEASE);log("\nELDEN_TOUCH refused allocation\n");return;}
     if(!c->map()){delete c;__atomic_store_n(&lease,0u,__ATOMIC_RELEASE);log("\nELDEN_TOUCH refused mapping\n");return;}
     c->dma_mode=mode>=5;
+    unsigned fast_arg=0;PE_parse_boot_argn("elden-touch-fast",&fast_arg,sizeof(fast_arg));
+    c->fast_mode=(fast_arg==1);
+    c->device.fast_page=c->fast_mode;
     c->platform.io={c,read,write,delay};c->platform.survey_only=mode>=4;
     error=elden_touch_platform_acquire(&c->platform);
     log("\nELDEN_TOUCH platform=%d stage=%u protocol=%u fifo-disabled=%u width=%u depth=%u mode=%u dma=0 source=TCXO spi-max=9600000\n",
@@ -247,8 +253,10 @@ static void run(unsigned mode){
     unsigned fb_rot=0;
     if(!PE_parse_boot_argn("sheng-fb-rotate",&fb_rot,sizeof(fb_rot)))PE_parse_boot_argn("sfr",&fb_rot,sizeof(fb_rot));
     if(fb_rot!=1&&fb_rot!=3)fb_rot=0;
-    log("\nELDEN_TOUCH real-input start gpio-irq=162 poll-ms=8 raw-max=19040,30400 normalized-max=32767 rotate=%u no-panel-reset=1\n",fb_rot);
+    log("\nELDEN_TOUCH real-input start gpio-irq=162 poll-ms=%u fast=%u raw-max=19040,30400 normalized-max=32767 rotate=%u no-panel-reset=1\n",
+        c->fast_mode?1u:8u,(unsigned)c->fast_mode,fb_rot);
     c->streaming=true;
+    uint32_t idle_polls=0,last_irq=c->region[EldenTouchIrq].read(4)&1u;
     while(elden_touch_run_state(&run_control)==EldenTouchRunning){
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);
@@ -294,7 +302,19 @@ static void run(unsigned mode){
         }
         // Periodic report reads also cover short IRQ pulses. No missing IRQ
         // is treated as a lift; a valid empty frame or explicit error releases.
-        IOSleep(8);
+        if(c->fast_mode){
+            uint32_t irq=c->region[EldenTouchIrq].read(4)&1u;
+            if(frame.count>0||irq==0u||irq!=last_irq){
+                idle_polls=0;IOSleep(1);
+            }else{
+                if(idle_polls<4u){idle_polls++;IOSleep(2);}
+                else if(idle_polls<12u){idle_polls++;IOSleep(4);}
+                else{IOSleep(8);}
+            }
+            last_irq=irq;
+        }else{
+            IOSleep(8);
+        }
     }
     log("\nELDEN_TOUCH stopping frames=%u reports=%u\n",c->frames,c->reports);
     finish(c,0);

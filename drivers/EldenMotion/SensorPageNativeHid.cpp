@@ -552,6 +552,9 @@ public:
         unsigned cl = countDriverClients(drv);
         __atomic_store_n(&gStats[kind].bound, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gStats[kind].clients, cl, __ATOMIC_RELEASE);
+        if (kind == ELDEN_SENSOR_HID_ORIENT && cl > 0u && __atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
+            requestOrientReplay();
+        }
         hlog("\nELDEN_MOTION_HID driver-bound kind=%u(%s) clients=%u hooked=%u\n",
              kind, kindName(kind), cl, (unsigned)hooked);
         return true;

@@ -71,6 +71,21 @@ int elden_touch_route_observe(EldenTouchDmaRouteOwner *p,uint64_t epoch){
     if(!p||!p->claimed||!p->attached||p->poisoned||epoch!=p->epoch)return -16;
     int rc=snapshot(p,true);return rc?reject(p,rc):0;
 }
+int elden_touch_route_observe_fast(EldenTouchDmaRouteOwner *p,uint64_t epoch){
+    if(!p||!p->claimed||!p->attached||p->poisoned||epoch!=p->epoch)return -16;
+    const EldenTouchRouteIo *io=&p->io;
+    if(!elden_smmu_cr0_valid(io->read(io->context,0))||io->read(io->context,0x48)||
+       io->read(io->context,SLOT_SMR)!=NEW_SMR||io->read(io->context,SLOT_S2CR)!=ELDEN_TOUCH_DMA_BANK){
+        return elden_touch_route_observe(p,epoch);
+    }
+    uint32_t sctlr=io->read(io->context,ELDEN_TOUCH_DMA_CB0_OFFSET);
+    if(sctlr==UINT32_MAX||(sctlr&1)||(p->cb0_seen&&sctlr!=p->cb0_sctlr)){
+        return elden_touch_route_observe(p,epoch);
+    }
+    p->cb0_sctlr=sctlr;p->cb0_seen=true;
+    int rc=io->idle(io->context);
+    return rc?elden_touch_route_observe(p,epoch):0;
+}
 int elden_touch_route_detach(EldenTouchDmaRouteOwner *p,uint64_t epoch){
     int rc=elden_touch_route_observe(p,epoch);if(rc)return rc;
     p->stage=6;rc=put(p,SLOT_SMR,0);if(rc)return rc;

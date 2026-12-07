@@ -67,12 +67,17 @@ static int transfer(EldenNvtDevice *d,size_t bytes,bool receive){
     if(!valid(d)||bytes>d->tx_bytes||(receive&&bytes>d->rx_bytes))return EldenNvtArgument;
     if(d->poisoned)return EldenNvtBus;
     int error=d->transfer(d->context,d->tx,receive?d->rx:NULL,bytes);
-    if(error){d->poisoned=true;d->ready=false;d->error=error;return error;}
+    if(error){d->poisoned=true;d->ready=false;d->last_page=UINT32_MAX;d->error=error;return error;}
     return 0;
 }
 static int page(EldenNvtDevice *d,uint32_t address){
     if(!valid(d)||address>0x7fffff)return EldenNvtArgument;
-    d->tx[0]=0xff;d->tx[1]=(uint8_t)(address>>15);d->tx[2]=(uint8_t)(address>>7);return transfer(d,3,false);
+    uint32_t pg=address>>7;
+    if(d->fast_page&&d->ready&&d->last_page==pg)return 0;
+    d->tx[0]=0xff;d->tx[1]=(uint8_t)(address>>15);d->tx[2]=(uint8_t)(address>>7);
+    int error=transfer(d,3,false);
+    d->last_page=error?UINT32_MAX:pg;
+    return error;
 }
 static int write(EldenNvtDevice *d,uint32_t address,const uint8_t *data,size_t bytes){
     if(!data||!bytes||bytes>ELDEN_NVT_FW_CHUNK||address>0x7fffff||bytes-1>0x7fffff-address)return EldenNvtArgument;
@@ -91,12 +96,14 @@ int elden_nvt_read(EldenNvtDevice *d,uint32_t address,uint8_t *out,size_t bytes)
     return error;
 }
 static int bootloader(EldenNvtDevice *d){
+    d->last_page=UINT32_MAX;
     int error=byte(d,SW_RESET,0x69);if(!error)d->delay_us(d->context,5000);return error;
 }
 int elden_nvt_identify(EldenNvtDevice *d,bool reset){
     if(!valid(d))return EldenNvtArgument;
     int error=0;
     if(reset){
+        d->last_page=UINT32_MAX;
         error=byte(d,ENG_RESET,0x5a);if(error)return error;
         d->delay_us(d->context,11000);error=bootloader(d);if(error)return error;
         uint8_t zeros[6]={0};error=write(d,TRIM,zeros,6);if(error)return error;
@@ -115,7 +122,7 @@ int elden_nvt_firmware_info(EldenNvtDevice *d){
 int elden_nvt_upload(EldenNvtDevice *d,const EldenNvtImage *supplied){
     if(!valid(d)||!supplied)return EldenNvtArgument;
     EldenNvtImage image;int error=elden_nvt_image(&image,supplied->data,supplied->bytes);if(error)return error;
-    d->ready=false;d->stage=1;
+    d->ready=false;d->last_page=UINT32_MAX;d->stage=1;
     if(!d->identified&&(error=elden_nvt_identify(d,true)))return error;
     if((error=bootloader(d)))return error;
     d->stage=2;

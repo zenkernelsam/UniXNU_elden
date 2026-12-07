@@ -19,10 +19,11 @@ typedef struct {
     int (*transfer)(void *,const uint8_t *,uint8_t *,size_t);
     void (*delay_us)(void *,unsigned);
     uint8_t *tx,*rx;size_t tx_bytes,rx_bytes;
-    bool poisoned,identified,ready,cascade;
+    bool poisoned,identified,ready,cascade,fast_page;
     uint8_t trim[6],firmware_version,reset_state;
     uint16_t pid;
     unsigned stage,polls;int error;
+    uint32_t last_page;
 } EldenNvtDevice;
 enum {EldenNvtSuccess=0,EldenNvtArgument=-22,EldenNvtFirmware=-8,
       EldenNvtChip=-19,EldenNvtBus=-5,EldenNvtTimeout=-110,EldenNvtUnsupported=-95};
