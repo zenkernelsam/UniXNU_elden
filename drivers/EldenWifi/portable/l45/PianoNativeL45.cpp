@@ -862,8 +862,31 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     uint8_t mac[6] = {0x02, 0x70, 0x00, 0x00, 0x78, 0x61};
     const uint8_t *mac_data = nullptr;
     size_t mac_bytes = 0;
-    if (g_plat->fw_get && g_plat->fw_get("wlan_mac.bin", &mac_data, &mac_bytes) == 0 && mac_data && mac_bytes >= 6) {
-        memcpy(mac, mac_data, 6);
+    if (g_plat->fw_get && g_plat->fw_get("wlan_mac.bin", &mac_data, &mac_bytes) == 0 && mac_data && mac_bytes >= 12) {
+        auto hex_val = [](uint8_t c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const char *key = "Intf0MacAddress=";
+        const size_t klen = 16;
+        for (size_t i = 0; i + klen + 12 <= mac_bytes; ++i) {
+            if (memcmp(mac_data + i, key, klen) == 0) {
+                uint8_t parsed[6] = {};
+                bool ok = true;
+                for (unsigned b = 0; b < 6; ++b) {
+                    int hi = hex_val(mac_data[i + klen + 2 * b]);
+                    int lo = hex_val(mac_data[i + klen + 2 * b + 1]);
+                    if (hi < 0 || lo < 0) { ok = false; break; }
+                    parsed[b] = (uint8_t)((hi << 4) | lo);
+                }
+                if (ok && (parsed[0] & 1u) == 0 && (parsed[0] | parsed[1] | parsed[2] | parsed[3] | parsed[4] | parsed[5])) {
+                    memcpy(mac, parsed, 6);
+                }
+                break;
+            }
+        }
     }
     rc = elden_wifi_station_native_start();
     l45_log(4, "ELDEN_PIANO_L45 station_native_start rc=%d (pure PianoWifi L4-L8)", rc);
