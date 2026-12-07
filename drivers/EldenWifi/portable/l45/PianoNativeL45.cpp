@@ -393,7 +393,7 @@ static const char *map_fw_name(const char *name)
     if (!strcmp(name, kRegdbName)) return "regdb.bin";
     if (!strcmp(name, kM3Name)) return "m3.bin";
     if (!strcmp(name, kAuxUcName)) return "aux_ucode.bin";
-    if (!strcmp(name, kQdssName)) return nullptr; /* skip QDSS */
+    if (!strcmp(name, kQdssName)) return "qdss_trace_config.bin";
     return "board.bin";
 }
 
