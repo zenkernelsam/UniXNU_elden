@@ -936,10 +936,15 @@ int nw_wifi_step(void)
         const uint8_t *pdata = nullptr;
         size_t pbytes = 0;
         if (g_plat->fw_get("elden-station-profile.bin", &pdata, &pbytes) == 0 &&
-            pdata && pbytes == sizeof(struct EldenStationProfile)) {
-            if (elden_wifi_station_profile(reinterpret_cast<const struct EldenStationProfile *>(pdata)) == 0) {
+            pdata && (pbytes == sizeof(struct EldenStationProfile) ||
+                      pbytes == offsetof(struct EldenStationProfile, key_is_pmk))) {
+            struct EldenStationProfile prof = {};
+            __builtin_memcpy(&prof, pdata, pbytes);
+            if (elden_wifi_station_profile(&prof) == 0) {
                 g_profile_loaded = true;
             }
+            volatile uint8_t *vp = reinterpret_cast<volatile uint8_t *>(&prof);
+            for (size_t i = 0; i < sizeof(prof); ++i) vp[i] = 0;
         }
     }
     nw_wifi_stats.bss_seen = g_port_status.bss;
