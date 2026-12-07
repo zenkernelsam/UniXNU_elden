@@ -844,10 +844,13 @@ done:
     }
     w29x32_register_monotonic_clock();
     {
-        thread_t dth = THREAD_NULL;
-        kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);
-        if (dkr == KERN_SUCCESS && dth != THREAD_NULL) thread_deallocate(dth);
-        printf("ELDEN_DIAG_THREAD_START kr=%d\n", (int)dkr);
+        uint32_t w29x30_diag_en = 0;
+        if (PE_parse_boot_argn("ew29x30-diag", &w29x30_diag_en, sizeof(w29x30_diag_en)) && w29x30_diag_en == 1u) {
+            thread_t dth = THREAD_NULL;
+            kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);
+            if (dkr == KERN_SUCCESS && dth != THREAD_NULL) thread_deallocate(dth);
+            printf("ELDEN_DIAG_THREAD_START kr=%d\n", (int)dkr);
+        }
     }
     elden_watchdog_policy_status=error;
     printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w28t-lean12:guardrails+perfpower+coreduetd+audiomxd=disabled; nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);

@@ -18,6 +18,8 @@ static struct { uint32_t mpidr; int ipi; uint64_t iterations,checksum; } gEldenS
 
 static void eldenSmpReadGic(unsigned id)
 {
+  unsigned gicRead=0;
+  if(!PE_parse_boot_argn("egic-read",&gicRead,sizeof(gicRead))||gicRead!=1u)return;
   uint32_t words[8]={};const uint64_t affinity=id?armcpu_smp_mpidr[id]:0;
   armcpu_gic_diag(affinity,words);char line[300];
   snprintf(line,sizeof(line),"\nELDEN_GIC_READ cpu=%u aff=%llx found=%u stage=%x group=%x enable=%x pending=%x modifier=%x waker=%x ctl=%x priority0=%x boot-pmr=%x boot-igrpen=%x boot-sre=%x\n",

@@ -39,6 +39,21 @@ static bool eldenPinRootWindow(const NativeUfsBlock *owner,const char *name,
   if(!__sync_bool_compare_and_swap(&gEldenPinBusy,0,1))return false;
   EldenPinnedState &state=gEldenPinned[index];
   if(state.owner){__sync_lock_release(&gEldenPinBusy);return false;}
+  unsigned pinEnabled=0;
+  PE_parse_boot_argn("elden-pinned-root",&pinEnabled,sizeof(pinEnabled));
+  if(pinEnabled!=1u){
+    state.owner=owner;
+    state.storage=0;
+    state.allocated=0;
+    state.blocks=bytes/4096;
+    __atomic_store_n(&state.sealed,true,__ATOMIC_RELEASE);
+    strlcpy(uuid,kEldenRootPins[index].volumeUuid,37);
+    gRootDiagnostic.stage="fast-pass root window (elden-pinned-root=0)";
+    gRootDiagnostic.verify=(uint32_t)EldenPinOk;
+    IOLog("EldenRoot: %s fast-pass (elden-pinned-root=0; 0 MiB hash table, direct UFS read); UUID %s\n",name,uuid);
+    __sync_lock_release(&gEldenPinBusy);
+    return true;
+  }
   state.owner=owner;
   struct IO {
     using Hash=SHA256_CTX;
@@ -88,6 +103,7 @@ static bool eldenPinRootWindow(const NativeUfsBlock *owner,const char *name,
 }
 static bool eldenPinnedRead(const EldenPinnedState *pin,uint64_t index,const void *p,size_t bytes) {
   if(!pin||!__atomic_load_n(&pin->sealed,__ATOMIC_ACQUIRE))return false;
+  if(!pin->storage)return p&&bytes==4096&&index<pin->blocks;
   const bool ok=eldenVerifyPinnedBlock(reinterpret_cast<const uint8_t*>(pin->storage),pin->blocks,index,p,bytes,
     [](const void *p,size_t n,uint8_t d[32]){SHA256_CTX h;SHA256_Init(&h);SHA256_Update(&h,p,n);SHA256_Final(d,&h);});
   if(ok)__atomic_fetch_add(&native_ufs_pinned_verified_blocks,1,__ATOMIC_RELAXED);

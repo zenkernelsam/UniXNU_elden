@@ -18,7 +18,7 @@ extern "C" bool elden_touch_catalogue_add(IOCatalogue *,OSArray *,bool) __asm__(
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
-extern "C" void elden_touch_set_sink_v2(int (*)(void *), void *) __attribute__((weak_import));
+extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
@@ -241,6 +241,7 @@ class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
     IOTimerEventSource *timer=nullptr;
+    IOBufferMemoryDescriptor *touchReportBuffer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
     bool touchEnabled=false;
@@ -263,13 +264,16 @@ class NativeHidInput : public IOHIDDevice {
         if(!self || !self->inputLoop)return kIOReturnNotReady;
         IOReturn result=kIOReturnNotReady;
         // Worker context only. The publisher serializes the snapshot across
-        // all attempts; sleep outside the work-loop gate, at most24ms total.
+        // all attempts; Wave 31s2 short retry outside work-loop gate (3x2ms = 6ms max).
         for(unsigned attempt=0;attempt<4;++attempt){
             result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);
             if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;
-            if(attempt!=3)IOSleep(8);
+            if(attempt!=3)IOSleep(2);
         }
         return result;
+    }
+    static void touchNotifyV1(void *context) {
+        (void)touchNotify(context);
     }
     static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnBadArgument;
@@ -317,9 +321,17 @@ class NativeHidInput : public IOHIDDevice {
         }
         if(!slot){self->lastSeq=before;return kIOReturnSuccess;}
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        IOBufferMemoryDescriptor *buffer=self->touchReportBuffer;
+        bool owned=false;
+        if(buffer && buffer->getCapacity()>=sizeof(report)) {
+            buffer->setLength(sizeof(report));
+            memcpy(buffer->getBytesNoCopy(),report,sizeof(report));
+        } else {
+            buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+            owned=true;
+        }
         IOReturn result=buffer?self->handleReport(buffer,0,0):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buffer);
+        if(owned)OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
         if(result!=kIOReturnSuccess)return result;
@@ -440,25 +452,27 @@ public:
             registerTouchEventDriverPersonality();
         }
         if(!IOHIDDevice::start(provider))return false;
+        if(touchOnly||touchEnabled) {
+            touchReportBuffer=IOBufferMemoryDescriptor::withCapacity(72,kIODirectionNone);
+            if(!touchReportBuffer){IOHIDDevice::stop(provider);return false;}
+        }
         timer=IOTimerEventSource::timerEventSource(this,tick);
         if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
-            OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
+            OSSafeReleaseNULL(timer);OSSafeReleaseNULL(touchReportBuffer);IOHIDDevice::stop(provider);return false;
         }
-        if(touchOnly||touchEnabled) {
-            if(&elden_touch_set_sink_v2)elden_touch_set_sink_v2(&NativeHidInput::touchNotify,this);
-        }
+        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotifyV1,this);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",!touchOnly);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
-        if((touchOnly||touchEnabled) && &elden_touch_set_sink_v2)elden_touch_set_sink_v2(nullptr,nullptr);
+        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
-    void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    void free() override {OSSafeReleaseNULL(touchReportBuffer);OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
