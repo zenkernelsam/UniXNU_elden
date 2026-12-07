@@ -1,5 +1,5 @@
   // The pool protects snapshot ownership, not the duration of the I/O.
-  static constexpr unsigned kBounces=4;
+  static constexpr unsigned kBounces=8;
   uint8_t *bounces[kBounces]={};uint32_t bounceFree=0;
   IOLock *windowLock=nullptr;bool online=false;
   uint8_t *takeBounce(){

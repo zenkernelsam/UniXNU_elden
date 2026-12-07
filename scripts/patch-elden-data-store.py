@@ -243,10 +243,253 @@ extern "C" int native_ufs_store_initialize_allowed(void) __attribute__((weak));
     text=once(text,anchor,new,'reviewed initialization provider')
     p.write_text(text,newline='\n')
     return {'overlay_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'stale_seed_is_refused':True}
+def patch_ramblock(folder):
+    p=folder/'NativeRamBlock.cpp'
+    if not p.is_file():return {}
+    text=p.read_text()
+    text=once(text,'#include "DirectDisk.h"',
+        '#include "DirectDisk.h"\n#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n#include "ConcurrentDirect.h"\n#endif','concurrent header')
+    text=once(text,
+        '                  native_data_persist_present = 0;\n}',
+        '                  native_data_persist_present = 0;\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        'volatile uint32_t native_data_concurrent_mode = 0, native_data_concurrent_depth = 1, native_data_concurrent_peak = 0;\n'
+        'volatile uint64_t native_data_concurrent_waits = 0, native_data_concurrent_bpubs = 0;\n'
+        'int elden_data_set_concurrent(int enable);\n'
+        '#endif\n}',
+        'concurrent telemetry exports')
+    text=once(text,
+        '  bool direct = false, directFailed = false;',
+        '  bool direct = false, directFailed = false;\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  IOLock *commitGate = nullptr;\n'
+        '  uint8_t *stages[DirectAdmission::kDepth] = {};\n'
+        '  DirectAdmission admission;\n'
+        '  DirectCommitQueue commits;\n'
+        '  bool concurrentArmed = false;\n'
+        '  struct DirectEnv {\n'
+        '    NativeRamBlock &disk;\n'
+        '    void lock() { IOLockLock(disk.gate); }\n'
+        '    void unlock() { IOLockUnlock(disk.gate); }\n'
+        '    void wait() { IOLockSleep(disk.gate, &disk.admission, THREAD_UNINT); }\n'
+        '    void wake() { IOLockWakeup(disk.gate, &disk.admission, false); }\n'
+        '    void lockCommit() { IOLockLock(disk.commitGate); }\n'
+        '    void unlockCommit() { IOLockUnlock(disk.commitGate); }\n'
+        '  };\n'
+        '  void configureDirect();\n'
+        '  int setConcurrentMode(int enable);\n'
+        '  friend int elden_data_set_concurrent(int enable);\n'
+        '  IOReturn serveConcurrent(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, IOStorageCompletion *completion);\n'
+        '#endif',
+        'concurrent member fields')
+    text=once(text,
+        '        native_data_persist_gpt_after = native_ufs_store_gpt_check();\n      }\n    }\n    IOLockUnlock(gate);',
+        '        native_data_persist_gpt_after = native_ufs_store_gpt_check();\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '        configureDirect();\n'
+        '#endif\n'
+        '      }\n    }\n    IOLockUnlock(gate);',
+        'configureDirect hook')
+    text=once(text,
+        '  IOReturn doSynchronizeCache() override {\n'
+        '    if (!online) return kIOReturnNotReady;\n'
+        '    // Every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h): nothing to flush.\n'
+        '    return kIOReturnSuccess;\n'
+        '  }',
+        '  IOReturn doSynchronizeCache() override {\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '    if (gate && commitGate) {\n'
+        '      DirectEnv env{*this};\n'
+        '      env.lock();\n'
+        '      if (!admission.beginFence(env)) { env.unlock(); return kIOReturnNotReady; }\n'
+        '      const bool ok = !directFailed;\n'
+        '      admission.endFence(env);\n'
+        '      env.unlock();\n'
+        '      return ok ? kIOReturnSuccess : kIOReturnIOError;\n'
+        '    }\n'
+        '#endif\n'
+        '    if (!online) return kIOReturnNotReady;\n'
+        '    // Every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h): nothing to flush.\n'
+        '    return kIOReturnSuccess;\n'
+        '  }',
+        'concurrent doSynchronizeCache fence')
+    text=once(text,
+        '  IOLockLock(gate);\n  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }',
+        '  IOLockLock(gate);\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if (commitGate) return serveConcurrent(buffer, block * 512, bytes, completion);\n'
+        '#endif\n'
+        '  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }',
+        'doAsyncReadWrite concurrent dispatch')
+    text=once(text,
+        'void NativeRamBlock::stop(IOService *provider)\n{\n  if (gate) { IOLockLock(gate); online = false; IOLockUnlock(gate); }\n  IOBlockStorageDevice::stop(provider);\n}',
+        'void NativeRamBlock::stop(IOService *provider)\n{\n'
+        '  if (gate) {\n'
+        '    IOLockLock(gate);\n'
+        '    online = false;\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '    extern NativeRamBlock *gEldenConcurrentDisk;\n'
+        '    if (gEldenConcurrentDisk == this) gEldenConcurrentDisk = nullptr;\n'
+        '    if (commitGate) { DirectEnv env{*this}; admission.stop(env); }\n'
+        '#endif\n'
+        '    IOLockUnlock(gate);\n'
+        '  }\n'
+        '  IOBlockStorageDevice::stop(provider);\n'
+        '}',
+        'stop concurrent drain')
+    text=once(text,
+        '  if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }',
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  for (unsigned i = 1; i < DirectAdmission::kDepth; ++i) {\n'
+        '    if (stages[i]) { IOFree(stages[i], kStagePages * persist::kBlock); stages[i] = nullptr; }\n'
+        '  }\n'
+        '  stages[0] = nullptr;\n'
+        '  if (commitGate) { IOLockFree(commitGate); commitGate = nullptr; }\n'
+        '#endif\n'
+        '  if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }',
+        'free concurrent stages')
+    impl = (
+        '\n#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        'NativeRamBlock *gEldenConcurrentDisk = nullptr;\n'
+        'void NativeRamBlock::configureDirect()\n'
+        '{\n'
+        '  if (!direct || !stage) return;\n'
+        '  uint32_t requested = 0;\n'
+        '  if (!PE_parse_boot_argn("data-store-concurrent", &requested, sizeof requested))\n'
+        '    PE_parse_boot_argn("dsc", &requested, sizeof requested);\n'
+        '  if (requested != 1 && requested != 2) return;\n'
+        '  IOLock *lock = IOLockAlloc();\n'
+        '  if (!lock) return;\n'
+        '  stages[0] = stage;\n'
+        '  unsigned count = 1;\n'
+        '  for (; count < DirectAdmission::kDepth; ++count) {\n'
+        '    stages[count] = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));\n'
+        '    if (!stages[count]) break;\n'
+        '  }\n'
+        '  const bool startParallel = (requested == 1);\n'
+        '  admission.configure(count, startParallel);\n'
+        '  concurrentArmed = true;\n'
+        '  __atomic_store_n(&commitGate, lock, __ATOMIC_RELEASE);\n'
+        '  gEldenConcurrentDisk = this;\n'
+        '  __atomic_store_n(&native_data_concurrent_mode, startParallel ? 1U : 0U, __ATOMIC_RELEASE);\n'
+        '  __atomic_store_n(&native_data_concurrent_depth, count, __ATOMIC_RELEASE);\n'
+        '  IOLog("ELDEN_DATA_CONCURRENT armed=%u parallel=%u depth=%u\\n", 1U, startParallel ? 1U : 0U, count);\n'
+        '}\n'
+        'int NativeRamBlock::setConcurrentMode(int enable)\n'
+        '{\n'
+        '  if (enable != 0 && enable != 1) return 22;\n'
+        '  DirectEnv env{*this};\n'
+        '  env.lock();\n'
+        '  int err = 0;\n'
+        '  if (!concurrentArmed) err = 45;\n'
+        '  else if (!admission.beginFence(env)) err = 6;\n'
+        '  else {\n'
+        '    const bool degraded = __atomic_load_n(&native_data_persist_state, __ATOMIC_RELAXED) == 5;\n'
+        '    if (directFailed || !admission.modeChangeAllowed(enable != 0, degraded)) err = 5;\n'
+        '    else if (admission.parallel != (enable != 0)) {\n'
+        '      admission.parallel = (enable != 0);\n'
+        '      admission.peak = 0;\n'
+        '      admission.waits = 0;\n'
+        '      __atomic_store_n(&native_data_concurrent_mode, enable ? 1U : 0U, __ATOMIC_RELEASE);\n'
+        '      __atomic_store_n(&native_data_concurrent_peak, 0U, __ATOMIC_RELAXED);\n'
+        '      __atomic_store_n(&native_data_concurrent_waits, 0ULL, __ATOMIC_RELAXED);\n'
+        '      __atomic_store_n(&native_data_concurrent_bpubs, 0ULL, __ATOMIC_RELAXED);\n'
+        '      IOLog("ELDEN_DATA_CONCURRENT switch parallel=%u depth=%u\\n", enable ? 1U : 0U, admission.depth);\n'
+        '    }\n'
+        '    admission.endFence(env);\n'
+        '  }\n'
+        '  env.unlock();\n'
+        '  return err;\n'
+        '}\n'
+        'extern "C" int elden_data_set_concurrent(int enable)\n'
+        '{\n'
+        '  NativeRamBlock *disk = __atomic_load_n(&gEldenConcurrentDisk, __ATOMIC_ACQUIRE);\n'
+        '  return disk ? disk->setConcurrentMode(enable) : 45;\n'
+        '}\n'
+        'IOReturn NativeRamBlock::serveConcurrent(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,\n'
+        '                                         IOStorageCompletion *completion)\n'
+        '{\n'
+        '  DirectEnv env{*this};\n'
+        '  retain();\n'
+        '  buffer->retain();\n'
+        '  const bool write = buffer->getDirection() == kIODirectionOut;\n'
+        '  DirectAdmission::Request request(offset, bytes, write);\n'
+        '  const int slot = admission.take(env, request);\n'
+        '  if (slot == DirectAdmission::kOffline) {\n'
+        '    env.unlock();\n'
+        '    buffer->release();\n'
+        '    release();\n'
+        '    return kIOReturnNotReady;\n'
+        '  }\n'
+        '  const bool serial = (slot == DirectAdmission::kSerial);\n'
+        '  if (slot >= 0) env.unlock();\n'
+        '  struct BufferOps {\n'
+        '    IOMemoryDescriptor *buffer;\n'
+        '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }\n'
+        '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }\n'
+        '  } bops{buffer};\n'
+        '  struct ConcurrentStore {\n'
+        '    bool read(uint64_t b, uint32_t n, void *d) {\n'
+        '      __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED);\n'
+        '      return native_ufs_store_read(b, n, d);\n'
+        '    }\n'
+        '    bool write(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write(b, n, s); }\n'
+        '    void published(uint64_t present) {\n'
+        '      __atomic_store_n(&native_data_persist_present, present, __ATOMIC_RELAXED);\n'
+        '      __atomic_fetch_add(&native_data_concurrent_bpubs, 1ULL, __ATOMIC_RELAXED);\n'
+        '    }\n'
+        '  } store;\n'
+        '  uint64_t actual = 0;\n'
+        '  bool storeError = false;\n'
+        '  const bool failedWrite = __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE);\n'
+        '  if (slot != DirectAdmission::kNoStage && (!write || !failedWrite)) {\n'
+        '    uint8_t *scratch = serial ? stage : stages[slot];\n'
+        '    if (serial) {\n'
+        '      actual = isBig ? directDiskIO(big, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError)\n'
+        '                     : directDiskIO(sparse, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError);\n'
+        '    } else {\n'
+        '      ConcurrentDirect<DirectEnv, ConcurrentStore> path{overlay, commits, env, store, scratch};\n'
+        '      actual = isBig ? directDiskIOWithPolicy(big, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError, path)\n'
+        '                     : directDiskIOWithPolicy(sparse, overlay, store, scratch, kStagePages, write, offset, bytes, bops, &storeError, path);\n'
+        '    }\n'
+        '  }\n'
+        '  if (storeError) {\n'
+        '    if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);\n'
+        '    __atomic_store_n(&native_data_persist_state, 5U, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(&native_data_persist_errors, 1ULL, __ATOMIC_RELAXED);\n'
+        '  }\n'
+        '  if (write && actual) {\n'
+        '    __atomic_fetch_add(&native_data_persist_writes, (actual + 4095) / 4096, __ATOMIC_RELAXED);\n'
+        '    __atomic_fetch_add(&native_data_persist_syncs, 1ULL, __ATOMIC_RELAXED);\n'
+        '    if (serial) __atomic_store_n(&native_data_persist_present, overlay.present, __ATOMIC_RELAXED);\n'
+        '  }\n'
+        '  __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1ULL, __ATOMIC_RELAXED);\n'
+        '  const IOReturn status = (actual == bytes) ? kIOReturnSuccess : kIOReturnIOError;\n'
+        '  if (status) __atomic_fetch_add(&native_ram_block_failures, 1ULL, __ATOMIC_RELAXED);\n'
+        '  if (slot >= 0) {\n'
+        '    env.lock();\n'
+        '    admission.give(env, static_cast<unsigned>(slot), false);\n'
+        '  }\n'
+        '  __atomic_store_n(&native_data_concurrent_peak, admission.peak, __ATOMIC_RELAXED);\n'
+        '  __atomic_store_n(&native_data_concurrent_waits, admission.waits, __ATOMIC_RELAXED);\n'
+        '  env.unlock();\n'
+        '  completion->action(completion->target, completion->parameter, status, actual);\n'
+        '  buffer->release();\n'
+        '  release();\n'
+        '  return kIOReturnSuccess;\n'
+        '}\n'
+        '#endif\n'
+    )
+    text=once(text,'void NativeRamBlock::stop(IOService *provider)',impl+'\nvoid NativeRamBlock::stop(IOService *provider)','concurrent method impls')
+    p.write_text(text,newline='\n')
+    return {'ramblock_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'m4_concurrent_depth':8}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--ufs',type=Path);p.add_argument('--ramblock',type=Path)
     a=p.parse_args();out={}
     if a.ufs:out.update(patch_ufs(a.ufs))
-    if a.ramblock:out.update(patch_overlay(a.ramblock))
+    if a.ramblock:
+        out.update(patch_overlay(a.ramblock))
+        out.update(patch_ramblock(a.ramblock))
     print(json.dumps(out,indent=2))
 if __name__=='__main__':main()

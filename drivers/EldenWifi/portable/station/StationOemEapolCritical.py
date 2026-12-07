@@ -304,6 +304,36 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         '    if(link.step==kLinkHandOff&&!need_rescan){'
     ))
     edits.append((
+        '    out->freq_mhz=e.freq;out->signal_dbm=(int8_t)e.rssi;out->caps=e.capability;out->beacon_int=e.beaconInterval;',
+        '    out->freq_mhz=e.freq;out->signal_dbm=(int8_t)e.rssi;out->caps=e.capability;out->beacon_int=e.beaconInterval;\n'
+        '    {const uint64_t age=(e.lastSeenMs&&rx_now>=e.lastSeenMs)?(rx_now-e.lastSeenMs):0ull;'
+        'out->age_ms=age>0xffffffffull?0xffffffffu:(uint32_t)age;}',
+    ))
+    edits.append((
+        '    lock();const bool cached_scan=scan_pending;scan_pending=false;unlock();\n'
+        '    if(cached_scan&&callbacks.scan_done)callbacks.scan_done();',
+        '    static uint64_t last_hw_scan_ms;\n'
+        '    lock();const bool cached_scan=scan_pending;scan_pending=false;unlock();\n'
+        '    if(cached_scan){\n'
+        '        const uint8_t *keep_bssid=live?sta.bssid:nullptr;\n'
+        '        const uint32_t pruned=scanPruneStale(link.scan,now,180000ull,keep_bssid);\n'
+        '        const bool can_hw_scan=!stopping&&!disabled&&!live&&(!station_began||staFinished(sta))&&'
+        'link.step==kLinkHandOff&&(!last_hw_scan_ms||now>=last_hw_scan_ms+15000ull);\n'
+        '        if(can_hw_scan){\n'
+        '            last_hw_scan_ms=now;\n'
+        '            link.error=kLinkErrNone;link.failedStep=0;\n'
+        '            link.request.scanId+=1u;if(link.request.scanId<kWmiScanId)link.request.scanId=kWmiScanId+16u;\n'
+        '            link.scanStarted=false;link.scanCompleted=false;link.scanTimedOut=false;link.scanReason=0;\n'
+        '            link.round=1;link.rounds[1].ran=true;\n'
+        '            linkdetail::enter(link,kLinkScanStart,now);\n'
+        '            link.pending=kLinkSendScan;\n'
+        '            scan_notice=false;\n'
+        '            const uint32_t sv[]={link.request.scanId,pruned,link.scan.count};\n'
+        '            diag_line("WAKE_RESCAN id/pruned/bss",sv,3);\n'
+        '        }else if(callbacks.scan_done){callbacks.scan_done();}\n'
+        '    }',
+    ))
+    edits.append((
         '    return link.step==kLinkStopped?(link.error?link.error:-5):0;',
         '    return (link.step==kLinkStopped&&!need_rescan)?(link.error?link.error:-5):0;',
     ))
@@ -546,6 +576,13 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
             '}\n'
             'extern "C" void elden_wifi_station_disconnect(void){',
         ))
+    edits.append((
+        '    if(e.rsnElementLength&&e.rsnElementLength<=64){for(unsigned i=0;i<e.rsnElementLength;i++)out->ie[n++]=e.rsnElement[i];}\n'
+        '    out->ie_len=(uint16_t)n;unlock();return 0;',
+        '    if(e.rsnElementLength&&e.rsnElementLength<=64&&n+e.rsnElementLength<=sizeof(out->ie)){for(unsigned i=0;i<e.rsnElementLength;i++)out->ie[n++]=e.rsnElement[i];}\n'
+        '    if(e.vendorIesLength&&n+e.vendorIesLength<=sizeof(out->ie)){for(unsigned i=0;i<e.vendorIesLength;i++)out->ie[n++]=e.vendorIes[i];}\n'
+        '    out->ie_len=(uint16_t)n;unlock();return 0;',
+    ))
     return derive(data, READY_SOURCE_SHA, edits)
 
 

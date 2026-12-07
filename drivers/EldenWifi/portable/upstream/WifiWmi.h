@@ -456,6 +456,7 @@ struct ScanEntry {
   uint8_t channel = 0;
   int32_t rssi = 0;
   uint32_t beacons = 0, probes = 0;
+  uint64_t lastSeenMs = 0;
   uint16_t capability = 0;
   uint32_t heardFreq = 0;           // where the radio was tuned when it heard the frame (a strong neighbour leaks into the
                                     // channels next to its own: boot 10a heard a channel 40 access point while on 5260 MHz)
@@ -473,6 +474,10 @@ struct ScanEntry {
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
+  // Wave 39 (PR #14): retain 0xdd vendor IEs (e.g. Apple Personal Hotspot 00:17:f2, WMM, WPA1)
+  // deduplicated by 4-byte OUI+type across Beacon + Probe Response without overflowing scan_result.
+  uint8_t vendorIes[192] = {};
+  uint8_t vendorIesLength = 0;
 };
 
 struct ScanList {
@@ -570,6 +575,27 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
   if (bytes >= at + 2) out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
 }
 
+// Wave 39 (PR #14): append one 0xdd vendor IE if its 4-byte OUI+type signature is not yet present.
+inline void wmiAppendVendorIe(uint8_t *dst, uint8_t &dstLen, uint32_t cap, const uint8_t *elem, uint32_t elemLen)
+{
+  if (!dst || !elem || elemLen < 6u || elem[0] != kDot11ElementVendor) return;
+  if (uint32_t(elem[1]) + 2u != elemLen) return;
+  uint32_t pos = 0;
+  while (pos + 2u <= dstLen) {
+    const uint32_t el = dst[pos + 1u];
+    if (pos + 2u + el > dstLen) break;
+    if (dst[pos] == kDot11ElementVendor && el >= 4u &&
+        dst[pos + 2u] == elem[2] && dst[pos + 3u] == elem[3] &&
+        dst[pos + 4u] == elem[4] && dst[pos + 5u] == elem[5]) {
+      return;
+    }
+    pos += 2u + el;
+  }
+  if (uint32_t(dstLen) + elemLen > cap) return;
+  for (uint32_t i = 0; i < elemLen; ++i) dst[dstLen + i] = elem[i];
+  dstLen = uint8_t(dstLen + elemLen);
+}
+
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
 {
   if (!frame || length < kDot11HeaderBytes + kDot11BeaconFixedBytes) return false;
@@ -636,6 +662,9 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
                body[3] == 0x02 && body[4] <= 1) {
       out.wmm = true;   // WMM's information (0) or parameter (1) element
     }
+    if (id == kDot11ElementVendor && bytes >= 4) {
+      wmiAppendVendorIe(out.vendorIes, out.vendorIesLength, sizeof out.vendorIes, frame + at, 2u + bytes);
+    }
     at += 2 + bytes;
   }
   return true;
@@ -644,7 +673,7 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
 // A frame into the list: a network already there is updated (the strongest signal and the counters), a new one is added while
 // there is room. Returns the entry, or null when the list is full, the frame did not pass the firmware's own checks, or it is
 // not a scan result.
-inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
+inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t nowMs = 0)
 {
   ++list.frames;
   if (rx.status & kWmiRxStatusBad) {   // a frame whose check failed may carry any bytes at all: nothing of it is believed
@@ -669,6 +698,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
   found.freq = named ? named : rx.freq;
   found.offChannel = named && rx.freq && rx.freq != named;
   found.rssi = rx.signalDbm;
+  found.lastSeenMs = nowMs;
   if (isProbe) ++list.probes;
   else ++list.beacons;
   for (uint32_t i = 0; i < list.count; ++i) {
@@ -677,6 +707,7 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     for (unsigned k = 0; k < 6; ++k) same = same && have.bssid[k] == found.bssid[k];
     if (!same) continue;
     if (found.rssi > have.rssi) have.rssi = found.rssi;
+    if (nowMs) have.lastSeenMs = nowMs;
     if (found.ssidLength && !found.hidden && (!have.ssidLength || have.hidden)) {
       have.ssidLength = found.ssidLength;
       for (unsigned k = 0; k <= kSsidMax; ++k) have.ssid[k] = found.ssid[k];
@@ -720,6 +751,15 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       have.vhtOpSeen = true;
     }
     have.wmm = have.wmm || found.wmm;
+    if (found.vendorIesLength) {
+      uint32_t vp = 0;
+      while (vp + 2u <= found.vendorIesLength) {
+        const uint32_t vl = found.vendorIes[vp + 1u];
+        if (vp + 2u + vl > found.vendorIesLength) break;
+        wmiAppendVendorIe(have.vendorIes, have.vendorIesLength, sizeof have.vendorIes, found.vendorIes + vp, 2u + vl);
+        vp += 2u + vl;
+      }
+    }
     if (isProbe) ++have.probes;
     else ++have.beacons;
     return &have;
@@ -733,6 +773,30 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
   entry.beacons = isProbe ? 0 : 1;
   entry.probes = isProbe ? 1 : 0;
   return &entry;
+}
+
+// Wave 39 (PR #9): prune stale BSS entries across sleep/wake while preserving any currently associated BSSID.
+inline uint32_t scanPruneStale(ScanList &list, uint64_t nowMs, uint64_t maxAgeMs, const uint8_t *keepBssid = nullptr)
+{
+  if (!nowMs || !maxAgeMs) return 0;
+  uint32_t out = 0, removed = 0;
+  for (uint32_t i = 0; i < list.count; ++i) {
+    const ScanEntry &e = list.entries[i];
+    bool keep = false;
+    if (keepBssid) {
+      keep = true;
+      for (unsigned k = 0; k < 6; ++k) keep = keep && (e.bssid[k] == keepBssid[k]);
+    }
+    const bool stale = !keep && e.lastSeenMs && nowMs > e.lastSeenMs && (nowMs - e.lastSeenMs) > maxAgeMs;
+    if (stale) {
+      ++removed;
+      continue;
+    }
+    if (out != i) list.entries[out] = e;
+    ++out;
+  }
+  list.count = out;
+  return removed;
 }
 
 // The address of a network as a line may carry it: masked to its first three bytes unless the owner asked for all of it, so

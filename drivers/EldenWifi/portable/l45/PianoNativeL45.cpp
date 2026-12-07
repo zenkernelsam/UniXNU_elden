@@ -395,6 +395,13 @@ static const char *map_fw_name(const char *name)
     if (!strcmp(name, kM3Name)) return "m3.bin";
     if (!strcmp(name, kAuxUcName)) return "aux_ucode.bin";
     if (!strcmp(name, kQdssName)) return "qdss_trace_config.bin";
+    /* Wave 39 (PR #16): prefer board-specific BDF if present in firmware cache, else fall back to board.bin */
+    if (g_plat && g_plat->fw_get) {
+        const uint8_t *probe = nullptr;
+        size_t probe_bytes = 0;
+        if (g_plat->fw_get(name, &probe, &probe_bytes) == 0 && probe && probe_bytes) return name;
+    }
+    l45_log(4, "ELDEN_PIANO_L45 bdf-fallback req=%s -> board.bin (board=%#x)", name, g_client.boardId);
     return "board.bin";
 }
 
@@ -667,8 +674,9 @@ static int run_level4_and_level5()
         sleep_ms(2);
     }
     if (g_client.step != kWlfwStepDone) {
-        l45_log(3, "ELDEN_PIANO_L45 WLFW failed step=%d err=%s result=%u/%#x",
-                g_client.step, wlfwErrorName(g_client.error), g_client.result, g_client.resultError);
+        l45_log(3, "ELDEN_PIANO_L45 WLFW failed step=%d(%s) err=%s result=%u/%#x board=%#x",
+                g_client.step, wlfwStepName(g_client.step), wlfwErrorName(g_client.error),
+                g_client.result, g_client.resultError, g_client.boardId);
         if (g_chip_dead) dump_rddm_crash("wlfw");
         return -110;
     }

@@ -124,6 +124,10 @@ def link_header(data):
   }"""
     assert text.count(sa_old) == 1
     text = text.replace(sa_old, sa_new, 1)
+    scan_ts_old = '(void)scanAdd(link.scan, rx);'
+    scan_ts_new = '(void)scanAdd(link.scan, rx, nowMs);'
+    assert text.count(scan_ts_old) == 1
+    text = text.replace(scan_ts_old, scan_ts_new, 1)
     return text.encode()
 
 

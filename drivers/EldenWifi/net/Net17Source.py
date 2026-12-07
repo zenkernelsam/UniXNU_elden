@@ -137,7 +137,9 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;',
         '      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;\n      if(ssidLength>32||rq.req_len<20+ssidLength)return EINVAL;')
     text=replace(text,'      if (st.state >= NW_STA_AUTH && nw_wifi_bss_count() > 0) {\n        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);\n        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }',
-        '      if (nw_wifi_bss_count() > 0 && (st.state >= NW_STA_AUTH || ssidLength > 0 || st.state == NW_STA_IDLE)) {\n        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n        static unsigned answered; if (++answered <= 12 || answered % 64 == 0) log(6, "wifi-net: scan %u fast-cache (state=%u ssidLen=%u): answered in %ums", answered, st.state, ssidLength, st.state >= NW_STA_AUTH ? 100u : 50u);\n        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(st.state >= NW_STA_AUTH ? 100u : 50u, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }')
+        '      bool cache_fresh = false;\n'
+        '      { nw_bss_info probe_b; const int bcnt = nw_wifi_bss_count(); for (int bi = 0; bi < bcnt; ++bi) { if (!nw_wifi_bss_get(bi, &probe_b) && probe_b.age_ms < 15000u) { cache_fresh = true; break; } } }\n'
+        '      if (nw_wifi_bss_count() > 0 && (st.state >= NW_STA_AUTH || (cache_fresh && (ssidLength > 0 || st.state == NW_STA_IDLE)))) {\n        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);\n        static unsigned answered; if (++answered <= 12 || answered % 64 == 0) log(6, "wifi-net: scan %u fast-cache (state=%u ssidLen=%u fresh=%u): answered in %ums", answered, st.state, ssidLength, (unsigned)cache_fresh, st.state >= NW_STA_AUTH ? 100u : 50u);\n        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(st.state >= NW_STA_AUTH ? 100u : 50u, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }')
     text=replace(text,'      gScanning = 1; gScanCursor = 0; gResultsShown = 0; nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0); return 0; }',
         '      int result=nw_wifi_scan(ssidLength?ssid:nullptr,ssidLength);\n      if(result)return EBUSY;\n      gScanning = 1; gScanCursor = 0; gResultsShown = 0; sheng_wifi_wake(); return 0; }')
     text=replace(text,'      assoc_request a; if (copy_in(rq, &a, sizeof a)) return EFAULT;\n      if (a.ssid_length > 32) return EINVAL;',
@@ -146,6 +148,10 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'    case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;',
         '    case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); sheng_wifi_wake(); post_link(false); return 0;')
     text=replace(text,'"nativewifi 1" : "WCN7850"','"nativewifi 1" : "Peach HW2.0"')
+    # Wave 39 (PR #16): expose full 2.4 GHz (ch 1-13) and 5 GHz (UNII-1/2/2e/3) channel table
+    text=replace(text,
+        'static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };',
+        'static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472, 5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720, 5745, 5765, 5785, 5805, 5825, 5845 };')
     start=text.index('      char text[200] = "?";');end=text.index('\n    }',start)
     text=text[:start]+'      (void)properties;log(6,"wifi-net: interface naming properties received");'+text[end:]
     # Avoid payload/identity/network-address logging. Counts remain useful.
