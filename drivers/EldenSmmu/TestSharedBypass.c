@@ -177,9 +177,13 @@ static void run_case(uint32_t fault_mask, unsigned exp_routes, unsigned exp_ok, 
 
     CHECK(elden_smmu_shared_status(&storage, &st) == 0);
     CHECK(st.route_count == exp_routes);
-    CHECK(st.adsp_bypass_ok == exp_ok);
-    CHECK(st.adsp_bypass_fail_mask == exp_fail_mask);
-    CHECK(st.adsp_bypass_error == exp_adsp_err);
+    CHECK(sizeof(EldenSmmuSharedStatus) == 104u);
+    EldenSmmuAdspBypassStatus adsp = {0};
+    CHECK(elden_smmu_shared_adsp_status(&storage, &adsp) == 0);
+    CHECK(adsp.total_routes == exp_routes);
+    CHECK(adsp.ok == exp_ok);
+    CHECK(adsp.fail_mask == exp_fail_mask);
+    CHECK(adsp.error == exp_adsp_err);
 
     const uint32_t exp_sids[4] = {0x1001u, 0x1041u, 0x1061u, 0x1081u};
     for (unsigned i = 0; i < 4u; i++) {

@@ -379,9 +379,11 @@ static int initialize_w2_shared(Context *c) {
     rc = elden_smmu_shared_commit(w->shared, owner, kW2Epoch);
     EldenSmmuNativeStatus ns = {};
     (void)elden_smmu_native_status(w->native, &ns);
+    EldenSmmuAdspBypassStatus adsp = {};
+    (void)elden_smmu_shared_adsp_status(w->shared, &adsp);
     log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u adsp_bypass=%u/4 fail_mask=0x%x adsp_rc=%d last_off=0x%x last_val=0x%x\n",
-        rc, ns.shared.route_count, ns.shared.adsp_bypass_ok, ns.shared.adsp_bypass_fail_mask,
-        ns.shared.adsp_bypass_error, ns.shared.last_offset, ns.shared.last_value);
+        rc, ns.shared.route_count, adsp.ok, adsp.fail_mask,
+        adsp.error, ns.shared.last_offset, ns.shared.last_value);
     if (rc) { w->error = rc; return rc; }
 
     rc = elden_smmu_peripheral_activate(&w->peripheral, owner, kW2Epoch);

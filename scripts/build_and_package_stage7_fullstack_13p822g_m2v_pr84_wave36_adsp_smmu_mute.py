@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 36r2 Build:
+"""Wave 36r3 Build:
 ADSP AudioReach SMMU Bypass Silent Base (-30 dB hardware lock intact, audio_out=0, attended=0):
 1. drivers/EldenSmmu/:
    - Root-cause fix for rc=-116 on QCOM apps-smmu: QCOM TZ/firmware substitutes FAULT
@@ -9,6 +9,9 @@ ADSP AudioReach SMMU Bypass Silent Base (-30 dB hardware lock intact, audio_out=
      run ADSP session=1 (0x1001/0x1041/0x1061/0x1081) bypass as isolated best-effort
      post-core step so partial or total ADSP bypass failure NEVER poisons Wi-Fi, Motion,
      or Touch-DMA.
+   - ABI lock (Wave 36r3): keep EldenSmmuSharedStatus byte-for-byte 104 B (route_slots[6])
+     matching Wave 31s3 so W2MotionProbe.o stack layout never drifts; expose ADSP bypass
+     diagnostics via separate elden_smmu_shared_adsp_status().
    - BootRoute.c:group() & valid_set() & route_value(): allow 0..4 session==1 ADSP bypass
      routes alongside Wi-Fi(1) + Camera(1) + Sensor(4) = 10 routes max.
    - W2SharedBridge.inc: log actual route_count and adsp_bypass=ok/4 + fail_mask/adsp_rc.
@@ -126,7 +129,7 @@ WORK = Path("/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-
 OUT_WIN = EDL_WORK / "stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute-20261207"
 IMG_NAME = "boot-signed-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute.img"
 AUDIT_NAME = "audit-stage7-fullstack-13p822g-m2v-pr84-wave36-adsp-smmu-mute.json"
-TITLE = "FullStack-13.822G-M2V-PR84-Wave36r2 (AdspSmmuBypassCb0Isolated)"
+TITLE = "FullStack-13.822G-M2V-PR84-Wave36r3 (AdspSmmuBypassAbiLocked)"
 BLUETOOL_PATH = Path("/root/elden-r86-inputs/bluetool/BlueTool")
 
 
@@ -453,7 +456,7 @@ def main() -> None:
     out_sha = sha_file(win_img)
 
     audit = {
-        "wave": "wave36r2-adsp-smmu-mute",
+        "wave": "wave36r3-adsp-smmu-mute",
         "baseline_wave": "wave31s3-touch-fast (7b9d319)",
         "title": TITLE,
         "session": session,
@@ -480,6 +483,7 @@ def main() -> None:
             "cba2r": 0,
             "max_routes": 10,
             "isolated_non_cascading": True,
+            "shared_status_abi_bytes": 104,
         },
         "ag26_guardrails": ag26_data,
         "avb": {"rollback_index": checked.index, "footer_location": checked.location, "bytes": checked.bytes},
@@ -494,7 +498,7 @@ def main() -> None:
         "hardware_tested": False,
     }
     (OUT_WIN / AUDIT_NAME).write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
-    print(f"[PASS] Wave 36r2 image built & verified: {win_img}")
+    print(f"[PASS] Wave 36r3 image built & verified: {win_img}")
     print(
         f"       SESSION={session} SHA256={out_sha} "
         f"kernel={len(ek_bytes)}B (delta_w31s3={len(ek_bytes)-int(w31s3_audit['kernel_macho_bytes']):+d}B, "

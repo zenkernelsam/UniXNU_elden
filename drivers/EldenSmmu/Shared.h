@@ -49,10 +49,13 @@ typedef struct {
 typedef union {uint64_t alignment;uint8_t bytes[32768];} EldenSmmuShared;
 typedef struct {
     uint32_t stage,groups,installed,active,retired,route_reserved,route_committed;
-    uint32_t selected_banks[3],selected_asids[3],route_slots[10],route_count,reads,writes;
+    uint32_t selected_banks[3],selected_asids[3],route_slots[6],route_count,reads,writes;
     int error;uint32_t last_offset,last_value,translation_mode;
-    uint32_t adsp_bypass_ok,adsp_bypass_fail_mask;int adsp_bypass_error;
 } EldenSmmuSharedStatus;
+typedef struct {
+    uint32_t ok,fail_mask,total_routes,slots[4];
+    int error;
+} EldenSmmuAdspBypassStatus;
 /* Original exclusive EARLY owner configures one exact batch before allocation
  * and any route write. No default group/aperture or automatic startup. */
 int elden_smmu_shared_open(EldenSmmuShared *,const EldenSmmuSharedConfig *,const EldenSmmuSharedOps *);
@@ -68,6 +71,7 @@ int elden_smmu_shared_observe(EldenSmmuShared *,uint64_t,uint64_t,unsigned,int c
 int elden_smmu_shared_retire(EldenSmmuShared *,uint64_t,uint64_t,unsigned);
 int elden_smmu_shared_status(EldenSmmuShared *,EldenSmmuSharedStatus *);
 int elden_smmu_shared_configuration(EldenSmmuShared *,uint64_t,uint64_t,EldenSmmuSharedConfig *);
+int elden_smmu_shared_adsp_status(EldenSmmuShared *,EldenSmmuAdspBypassStatus *);
 /* Actual read-only context/table observation while an early batch has some
  * installed groups and has not committed yet. No DMA readiness follows. */
 int elden_smmu_shared_observe_prepared(EldenSmmuShared *,uint64_t,uint64_t,unsigned);

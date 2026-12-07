@@ -11,8 +11,10 @@ struct shared {
     uint32_t route_smr[EldenSmmuBootMaxRoutes],route_s2cr[EldenSmmuBootMaxRoutes],bank_cbar[3],bank_cba2r[3],bank_sctlr[3];
     unsigned write_group,write_mode;
     unsigned next_free_slot;
+    EldenSmmuAdspBypassStatus adsp_status;
 };
 _Static_assert(sizeof(struct shared)<=sizeof(EldenSmmuShared),"sharedSMMU storage");
+_Static_assert(sizeof(EldenSmmuSharedStatus)==104,"EldenSmmuSharedStatus ABI");
 static struct shared *core(EldenSmmuShared *s){return (struct shared *)(void *)s;}
 static int result(int rc){return rc<=0?rc:-13;}
 static int bit(unsigned group){return 1u<<group;}
@@ -111,7 +113,7 @@ static int select_groups(struct shared *s){
         s->status.selected_banks[group]=bank;s->status.selected_asids[group]=asid;
         const unsigned sensor_sids[]={0x1000,0x1040,0x1060,0x1080};
         for(unsigned i=0;i<count;i++){unsigned sid=group==0?0x1401:group==1?0x1c00:sensor_sids[i]+s->config.sensor_session;
-            unsigned index=s->status.route_count++;s->routes[index]=(EldenSmmuBootRoute){slot,bank,0x80000000u|sid,bank,0x1f300,1};s->route_s2cr[index]=InvalidS2cr;s->status.route_slots[index]=slot++;}
+            unsigned index=s->status.route_count++;s->routes[index]=(EldenSmmuBootRoute){slot,bank,0x80000000u|sid,bank,0x1f300,1};s->route_s2cr[index]=InvalidS2cr;if(index<6u)s->status.route_slots[index]=slot;slot++;}
     }
     s->next_free_slot=slot;
     return 0;
@@ -293,27 +295,30 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
         const unsigned sensor_sids[]={0x1000u,0x1040u,0x1060u,0x1080u};
         for(unsigned i=0;i<4u;i++){
             unsigned slot=s->next_free_slot+i,sid=sensor_sids[i]+1u,idx=s->status.route_count;
-            if(slot>=132u||idx>=EldenSmmuBootMaxRoutes){s->status.adsp_bypass_fail_mask|=(1u<<i);s->status.adsp_bypass_error=-28;continue;}
+            if(slot>=132u||idx>=EldenSmmuBootMaxRoutes){s->adsp_status.fail_mask|=(1u<<i);s->adsp_status.error=-28;continue;}
             uint32_t cur_smr=0,cur_s2cr=0;
             int brc=rd(s,0x800+4*slot,&cur_smr);if(!brc)brc=rd(s,0xc00+4*slot,&cur_s2cr);
-            if(brc||cur_smr!=0u||cur_s2cr!=InvalidS2cr){s->status.adsp_bypass_fail_mask|=(1u<<i);s->status.adsp_bypass_error=brc?brc:-16;continue;}
+            if(brc||cur_smr!=0u||cur_s2cr!=InvalidS2cr){s->adsp_status.fail_mask|=(1u<<i);s->adsp_status.error=brc?brc:-16;continue;}
             s->routes[idx]=(EldenSmmuBootRoute){slot,0u,0x80000000u|sid,0u,0u,0u};
-            s->route_smr[idx]=0u;s->route_s2cr[idx]=InvalidS2cr;s->status.route_slots[idx]=slot;s->status.route_count=idx+1u;
+            s->route_smr[idx]=0u;s->route_s2cr[idx]=InvalidS2cr;if(idx<6u)s->status.route_slots[idx]=slot;
+            s->status.route_count=idx+1u;
             s->write_group=EldenSmmuSharedSensor;s->write_mode=1;
             brc=put(s,0xc00+4*slot,0u);
             if(brc){s->write_mode=0;s->status.writes++;(void)s->ops.io.write32(s->ops.io.cookie,0xc00+4*slot,InvalidS2cr);(void)s->ops.io.barrier(s->ops.io.cookie);
-                s->status.route_count=idx;s->status.route_slots[idx]=0u;s->status.adsp_bypass_fail_mask|=(1u<<i);s->status.adsp_bypass_error=brc;continue;}
+                s->status.route_count=idx;if(idx<6u)s->status.route_slots[idx]=0u;s->adsp_status.fail_mask|=(1u<<i);s->adsp_status.error=brc;continue;}
             brc=put(s,0x800+4*slot,0x80000000u|sid);
             if(brc){s->write_mode=0;s->status.writes++;(void)s->ops.io.write32(s->ops.io.cookie,0xc00+4*slot,InvalidS2cr);(void)s->ops.io.barrier(s->ops.io.cookie);
-                s->status.route_count=idx;s->status.route_slots[idx]=0u;s->status.adsp_bypass_fail_mask|=(1u<<i);s->status.adsp_bypass_error=brc;continue;}
+                s->status.route_count=idx;if(idx<6u)s->status.route_slots[idx]=0u;s->adsp_status.fail_mask|=(1u<<i);s->adsp_status.error=brc;continue;}
             s->write_mode=0;
             observed[idx]=s->routes[idx];
             brc=rd(s,0x800+4*slot,&observed[idx].smr);if(!brc)brc=rd(s,0xc00+4*slot,&observed[idx].s2cr);
             if(brc){s->status.writes++;(void)s->ops.io.write32(s->ops.io.cookie,0xc00+4*slot,InvalidS2cr);(void)s->ops.io.barrier(s->ops.io.cookie);
-                s->status.route_count=idx;s->status.route_slots[idx]=0u;s->status.adsp_bypass_fail_mask|=(1u<<i);s->status.adsp_bypass_error=brc;continue;}
-            s->status.adsp_bypass_ok++;
+                s->status.route_count=idx;if(idx<6u)s->status.route_slots[idx]=0u;s->adsp_status.fail_mask|=(1u<<i);s->adsp_status.error=brc;continue;}
+            s->adsp_status.slots[i]=slot;
+            s->adsp_status.ok++;
         }
     }
+    s->adsp_status.total_routes=s->status.route_count;
     rc=early(s);if(!rc)rc=elden_smmu_boot_routes_commit(s->ops.context,epoch,observed,s->status.route_count);if(rc)return leave(s,failed(s,rc));
     s->status.route_committed=1;s->status.stage=7;rc=routes_observe(s);
     if(!rc)__atomic_store_n(&s->normal_groups,s->status.active,__ATOMIC_RELEASE);return leave(s,rc?failed(s,rc):0);
@@ -354,3 +359,4 @@ int elden_smmu_shared_configuration(EldenSmmuShared *storage,uint64_t owner,uint
     if(!out)return -22;int rc=enter(storage);if(rc)return rc;struct shared *s=core(storage);
     if(identity(s,owner,epoch))return leave(s,-116);*out=s->config;return leave(s,0);
 }
+int elden_smmu_shared_adsp_status(EldenSmmuShared *storage,EldenSmmuAdspBypassStatus *out){if(!out)return -22;int rc=enter(storage);if(rc)return rc;struct shared *s=core(storage);*out=s->adsp_status;return leave(s,0);}
