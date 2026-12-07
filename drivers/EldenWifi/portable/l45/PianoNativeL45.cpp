@@ -865,6 +865,14 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     if (g_plat->fw_get && g_plat->fw_get("wlan_mac.bin", &mac_data, &mac_bytes) == 0 && mac_data && mac_bytes >= 6) {
         memcpy(mac, mac_data, 6);
     }
+    rc = elden_wifi_station_native_start();
+    l45_log(4, "ELDEN_PIANO_L45 station_native_start rc=%d (pure PianoWifi L4-L8)", rc);
+    if (rc) {
+        nw_wifi_stats.last_err = rc;
+        nw_wifi_stop();
+        return rc;
+    }
+    g_station_native_started = true;
     struct EldenPortableIo pio = {&g_consumer_tag, chip_read, chip_write, portable_note};
     rc = elden_wifi_portable_prepare(&pio, g_sta_cpu, g_sta_bus, kStaArenaBytes, mac, now_ms());
     if (rc) {
@@ -874,9 +882,6 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
         return rc;
     }
     g_portable_ready = true;
-    rc = elden_wifi_station_native_start();
-    l45_log(4, "ELDEN_PIANO_L45 station_native_start rc=%d (pure PianoWifi L4-L8)", rc);
-    g_station_native_started = (rc == 0);
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     nw_wifi_stats.stage = 3;
     g_started = true;
