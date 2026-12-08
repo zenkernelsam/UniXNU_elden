@@ -11,7 +11,7 @@ def service():
         nonlocal text
         if text.count(a)!=1:raise ValueError('Ambiguous key-store delta')
         text=text.replace(a,b)
-    replace('extern "C" bool native_aks_state_enabled(void);','extern "C" bool native_aks_state_enabled(void);\nextern "C" bool native_aks_key_operations_enabled(void);')
+    replace('extern "C" bool native_aks_state_enabled(void);','extern "C" bool native_aks_state_enabled(void);\nextern "C" bool native_aks_key_operations_enabled(void);\n#include "EldenAksCompat.h"\nextern "C" bool native_aks_appleid_compat_enabled(void);')
     first=text.index('bool deviceKey(uint8_t key[32]) {');last=text.index('void wrapTag(',first)
     text=text[:first]+'''bool deviceKey(uint8_t key[32]) {
     if (!native_aks_key_operations_enabled()) return false;
@@ -31,22 +31,23 @@ def service():
     replace('case kSelWrapKey: rc = wrapKey(args); break;','case kSelWrapKey: if (native_aks_key_operations_enabled()) rc = wrapKey(args); break;')
     replace('case kSelUnwrapKey: rc = unwrapKey(args); break;','case kSelUnwrapKey: if (native_aks_key_operations_enabled()) rc = unwrapKey(args); break;')
     replace('case kSelBagUuid: rc = bagUuid(args); break;','case kSelBagUuid: if (native_aks_key_operations_enabled()) rc = bagUuid(args); break;')
-    replace('constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;',
-            'constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;\n'
-            'constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;\n'
-            'constexpr uint32_t kSelLockDevice = 8, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelRemotePeerState = 57, kSelBakGetBeacon = 135;')
-    replace('case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:',
-            'case 0: case 4: case 5: case kSelLockDevice: case 9: case 12: case 13: case 26: case 27: case kSelLockDeviceNow: case 55: case 101: case 102: case kSelCacheFlow:')
     replace('case kSelGeneration:\n','case kSelGeneration:\n            if (!native_aks_key_operations_enabled()) break;\n')
     replace('        default: break;',
-            '        case kSelGetConfiguration:\n'
-            '            rc = (args->scalarInputCount == 1 && args->scalarOutputCount == 0) ? kAksNotFound : kIOReturnBadArgument;\n'
-            '            break;\n'
-            '        case kSelRemotePeerState:\n'
-            '        case kSelBakGetBeacon:\n'
-            '            rc = (args->scalarInputCount == 2 && args->scalarOutputCount == 0) ? kAksNotFound : kIOReturnBadArgument;\n'
-            '            break;\n'
-            '        default: break;')
+            '        default:\n'
+            '            if (native_aks_appleid_compat_enabled()) {\n'
+            '                /* Wave 42-05: 21H461 read/bookkeeping selector fallback only;\n'
+            '                 * Passcode/Keybag write selectors remain kAksUnsupported. */\n'
+            '                static uint32_t elden_aks_notify_state = 0U;\n'
+            '                uint32_t out_cnt = args->scalarOutputCount;\n'
+            '                EldenAksDispatchResult dr = elden_aks_dispatch_selector(\n'
+            '                    selector, args->scalarInputCount, &out_cnt,\n'
+            '                    args->scalarOutput, &elden_aks_notify_state);\n'
+            '                if (dr.handled) {\n'
+            '                    args->scalarOutputCount = out_cnt;\n'
+            '                    rc = (IOReturn)dr.result;\n'
+            '                }\n'
+            '            }\n'
+            '            break;')
     replace('!setProperty("KeyOperationsAvailable", true)','!setProperty("KeyOperationsAvailable", native_aks_key_operations_enabled())')
     return text.encode()
 
@@ -63,6 +64,11 @@ def glue():
 static unsigned device_identity_ready;
 extern "C" bool native_aks_key_operations_enabled(void){
     return stateRequested==2 && native_aks_state_enabled() && __atomic_load_n(&device_identity_ready,__ATOMIC_ACQUIRE)==1;
+}
+extern "C" bool native_aks_appleid_compat_enabled(void){
+    unsigned disabled=0;
+    if(PE_parse_boot_argn("elden-no-appleid-fix",&disabled,sizeof(disabled)) && disabled!=0)return false;
+    return native_aks_key_operations_enabled();
 }
 extern "C" size_t native_aks_device_id(uint8_t *out,size_t capacity){
     if(!out || capacity<sizeof(device_identity) || !native_aks_key_operations_enabled())return 0;

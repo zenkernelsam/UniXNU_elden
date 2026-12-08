@@ -83,6 +83,51 @@ static void w29x32_init_oid(struct sysctl_oid *oid, const char *name, int kind,
  * Do NOT also invoke dormant wave30d bind_vfsops elden_rtc_register_monotonic_sysctls(). */
 volatile int elden_monotonic_clock_owner = 0;
 
+/* Wave 42-05: Ensure Keychains/installd/protected/trustd/vm dirs exist and are writable
+ * on persistent LUN0 Data without mutating the 99:99 anonymous data-seed.json fixture.
+ * Default-on with 0 B boot-arg kill-switch: elden-no-appleid-fix=1. Pure scalar, 0 FP/SIMD. */
+static void elden_w42_05_appleid_dir_perms(proc_t p, user_addr_t scratch) {
+    unsigned no_aid = 0;
+    int skip_aid = (PE_parse_boot_argn("elden-no-appleid-fix", &no_aid, sizeof(no_aid)) && no_aid != 0) ? 1 : 0;
+    extern volatile uint32_t native_data_persist_state;
+    uint32_t pstate = native_data_persist_state;
+    int w42_err = 0;
+    unsigned chmod_ok = 0;
+    static const char *const kW42Dirs[5] = {
+        "/private/var/Keychains",
+        "/private/var/installd",
+        "/private/var/protected",
+        "/private/var/protected/trustd",
+        "/private/var/vm",
+    };
+    if (!skip_aid) {
+        for (unsigned di = 0; di < 5u; ++di) {
+            const char *dp = kW42Dirs[di];
+            size_t dlen = strlen(dp) + 1;
+            int32_t dr = 0;
+            int e = copyout(dp, scratch, dlen);
+            if (!e) {
+                struct mkdir_args md = {.path = scratch, .mode = 0775};
+                e = mkdir(p, &md, &dr);
+                if (e == EEXIST) e = 0;
+            }
+            if (!e && pstate == 2u) {
+                struct chmod_args cm = {.path = scratch, .mode = 0775};
+                int ce = chmod(p, &cm, &dr);
+                if (ce == 0) {
+                    ++chmod_ok;
+                } else if (!w42_err) {
+                    w42_err = ce;
+                }
+            } else if (e && !w42_err) {
+                w42_err = e;
+            }
+        }
+    }
+    printf("ELDEN_W42_05_DIR_PERMS ok=%d skipped=%d persist=%u dirs=5 chmod_ok=%u err=%d\n",
+        (skip_aid || w42_err == 0) ? 1 : 0, skip_aid, pstate, chmod_ok, w42_err);
+}
+
 static void w29x32_register_monotonic_clock(void) {
     if (__atomic_exchange_n(&w29x32_mono_registered, 1, __ATOMIC_ACQ_REL)) return;
     clock_sec_t cs = 0;
@@ -1027,6 +1072,7 @@ done:
         }
         printf("ELDEN_TIMED_CACHE keep=%d unlink_err=%d\n", keep_timed, timed_ul_err);
     }
+    elden_w42_05_appleid_dir_perms(p, scratch);
     w29x32_register_monotonic_clock();
     elden_watchdog_policy_status=error;
     __atomic_store_n(&elden_w42_policy_status_cache, error, __ATOMIC_RELAXED);

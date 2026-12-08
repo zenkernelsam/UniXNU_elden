@@ -22,11 +22,11 @@ def main():
     change('    work = Path(directory)', '    work = Path(directory)\n    work.mkdir()')
     change('size_t length = 512;', 'size_t length = 512; bool shortWrite = false;')
     change('return n; }\n};', 'return shortWrite && n ? n-1 : n; }\n};')
-    change('static bool enabled;', 'static bool enabled;\nstatic bool keys = true;\nextern "C" bool native_aks_key_operations_enabled() { return enabled && keys; }')
+    change('static bool enabled;', 'static bool enabled;\nstatic bool keys = true;\nstatic bool appleidCompat = true;\nextern "C" bool native_aks_key_operations_enabled() { return enabled && keys; }\nextern "C" bool native_aks_appleid_compat_enabled() { return enabled && keys && appleidCompat; }')
     change('static bool haveIdentity = true;', 'static bool haveIdentity = true;\nstatic bool oversizedIdentity = false, otherIdentity = false;')
     change('    return 8;\n}', '    if (otherIdentity) out[0] ^= 0x80;\n    return oversizedIdentity ? 33 : 8;\n}')
     change('if (b != 0x81 || i >= n) return false; l = p[i++]; return true; };', 'if (b != 0x81 || i >= n) { return false; } l = p[i++]; return true; };')
-    change('for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {', 'for (uint32_t sel : {1u, 2u, 3u, 6u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {')
+    change('for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {', 'for (uint32_t sel : {1u, 3u, 6u, 15u, 16u, 18u, 36u, 73u, 1000u}) {')
     marker='    assert(client->clientClose() == kIOReturnSuccess'
     extra=r'''
     // Elden mode1 must not advertise/perform key operations. Existing state queries remain.
@@ -62,26 +62,43 @@ def main():
     w.structureOutputDescriptor=nullptr;
     assert(client->externalMethod(10,&w)==(IOReturn)0xe00002c7);
     enabled=true;
-    // Wave 42 read-only / no-op AKS selectors {8, 31, 32, 57, 135}: truthful no-passcode/no-SEP answers.
-    for (uint32_t sel : {8u, 32u}) {
+    // Wave 42-Sprint 2: 21H461 read-only / handshake / notify AKS selectors via EldenAksCompat.
+    for (uint32_t sel : {8u, 32u, 100u, 115u}) {
         uint64_t lout[1] = {99}; IOExternalMethodArguments la{sin, 1, lout, 1, nullptr, 0};
         assert(client->externalMethod(sel, &la) == kIOReturnSuccess && la.scalarOutputCount == 0);
     }
+    for (uint32_t sel : {2u, 43u}) {
+        IOExternalMethodArguments nr{sin, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(sel, &nr) == (IOReturn)0xe00002d8 && nr.scalarOutputCount == 0);
+    }
+    // Read-only queries {31, 57, 135, 139} accept variable scalar input/output counts without returning e00002c2.
+    for (uint32_t sel : {31u, 57u, 135u, 139u}) {
+        for (uint32_t incnt : {0u, 1u, 2u, 3u}) {
+            uint64_t vsin[3] = {1, 2, 3}, vsout[2] = {7, 8};
+            IOExternalMethodArguments q{incnt ? vsin : nullptr, incnt, vsout, 1, nullptr, 0};
+            assert(client->externalMethod(sel, &q) == (IOReturn)0xe00002f0 && q.scalarOutputCount == 0);
+        }
+    }
     {
-        IOExternalMethodArguments cfgOk{sin, 1, nullptr, 0, nullptr, 0};
-        assert(client->externalMethod(31, &cfgOk) == (IOReturn)0xe00002f0);
-        IOExternalMethodArguments cfgBad{sin, 2, nullptr, 0, nullptr, 0};
-        assert(client->externalMethod(31, &cfgBad) == kIOReturnBadArgument);
+        uint64_t nout[1] = {99}; IOExternalMethodArguments na{nullptr, 0, nout, 1, nullptr, 0};
+        assert(client->externalMethod(103, &na) == kIOReturnSuccess && na.scalarOutputCount == 1 && nout[0] == 0);
+        uint64_t rout[1] = {99}; IOExternalMethodArguments ra{nullptr, 0, rout, 1, nullptr, 0};
+        assert(client->externalMethod(107, &ra) == kIOReturnSuccess && ra.scalarOutputCount == 1 && rout[0] == 0);
     }
-    for (uint32_t sel : {57u, 135u}) {
-        IOExternalMethodArguments ok2{sin, 2, nullptr, 0, nullptr, 0};
-        assert(client->externalMethod(sel, &ok2) == (IOReturn)0xe00002f0);
-        IOExternalMethodArguments bad1{sin, 1, nullptr, 0, nullptr, 0};
-        assert(client->externalMethod(sel, &bad1) == kIOReturnBadArgument);
+    // Kill-switch (elden-no-appleid-fix=1) disables fallback cleanly; Passcode selectors remain unsupported.
+    appleidCompat = false;
+    {
+        IOExternalMethodArguments ks{sin, 2, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(57, &ks) == (IOReturn)0xe00002c7);
     }
+    appleidCompat = true;
 '''
     change(marker,extra+marker)
-    change('["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",','["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",')
+    aid_dir = Path(__file__).resolve().parents[1] / "EldenAppleIdCompat"
+    change('["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",',
+           f'["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I{aid_dir.as_posix()}", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",')
+    change('str(work / "test.cpp"),',
+           f'str(work / "test.cpp"), "{(aid_dir / "EldenAksCompat.c").as_posix()}",')
     (out/'NativeKeyStoreEvents.cpp').write_bytes(service())
     (out/'EldenKeyEventsGlue.cpp').write_bytes(glue())
     (out/'test.py').write_text(text)
