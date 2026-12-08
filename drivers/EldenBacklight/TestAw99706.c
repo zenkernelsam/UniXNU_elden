@@ -87,25 +87,36 @@ int main(void){
     /* Host model of BacklightRuntime displayOff/savedLevel gating + restore */
     {
         bool displayOff=false;uint16_t savedLevel=1597;uint16_t logicalLevel=1597;
+        uint16_t fadeTo=1597;
         reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));
         CHECK(!elden_aw99706_set_level(&s,logicalLevel));
         /* Display off -> hwLevel forced to 0, savedLevel preserved */
         displayOff=true;
         unsigned hw=displayOff?0u:logicalLevel;
         CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==1597);
-        /* Delayed fade while displayOff stays 0 in hardware, updates savedLevel if >0 */
-        logicalLevel=800;if(logicalLevel>0)savedLevel=logicalLevel;
+        /* Delayed fade to non-zero target while displayOff updates savedLevel to fade.to */
+        fadeTo=2048;logicalLevel=1800;if(fadeTo>0)savedLevel=fadeTo;
         hw=displayOff?0u:logicalLevel;
-        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==800);
-        /* Delayed fade to 0 while displayOff preserves savedLevel=800 */
-        logicalLevel=0;if(logicalLevel>0)savedLevel=logicalLevel;
-        hw=displayOff?0u:logicalLevel;
-        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==800);
-        /* Display wake when logicalLevel==0 restores savedLevel=800 */
-        displayOff=false;
+        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==2048);
+        /* Wave 41s3: fade-out to 0 (fade.to==0) with non-zero intermediate steps
+         * (2048 -> 1200 -> 300 -> 45 -> 0) MUST NOT overwrite savedLevel */
+        fadeTo=0;
+        const uint16_t fadeOutSteps[]={1200,300,45,0};
+        for(unsigned i=0;i<sizeof(fadeOutSteps)/sizeof(fadeOutSteps[0]);++i){
+            logicalLevel=fadeOutSteps[i];
+            if(fadeTo>0)savedLevel=fadeTo;
+            hw=displayOff?0u:logicalLevel;
+            CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==2048);
+        }
+        /* Also verify fade-out while displayOff==false does not clobber savedLevel */
+        displayOff=false;fadeTo=0;logicalLevel=45;
+        if(fadeTo>0)savedLevel=fadeTo;
+        CHECK(savedLevel==2048);
+        /* Display wake when logicalLevel==0 restores full savedLevel=2048 (not dim 45) */
+        logicalLevel=0;
         if(!displayOff&&logicalLevel==0)logicalLevel=savedLevel?savedLevel:1597;
         hw=displayOff?0u:logicalLevel;
-        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0xf8&&s.level==800&&s.enabled);
+        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0xf8&&s.level==2048&&s.enabled);
     }
     printf("AW99706: %u checks, original trace, zero/off/re-enable, force_blank, displayOff gating, no MTP or configuration writes\n",checks);
     return 0;
