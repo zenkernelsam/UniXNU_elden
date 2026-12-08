@@ -86,7 +86,7 @@ volatile int elden_monotonic_clock_owner = 0;
 /* Wave 42-05: Ensure Keychains/installd/protected/trustd/vm dirs exist and are writable
  * on persistent LUN0 Data without mutating the 99:99 anonymous data-seed.json fixture.
  * Default-on with 0 B boot-arg kill-switch: elden-no-appleid-fix=1. Pure scalar, 0 FP/SIMD. */
-static void elden_w42_05_appleid_dir_perms(proc_t p, user_addr_t scratch) {
+static __attribute__((noinline)) void elden_w42_05_appleid_dir_perms(proc_t p, user_addr_t scratch) {
     unsigned no_aid = 0;
     int skip_aid = (PE_parse_boot_argn("elden-no-appleid-fix", &no_aid, sizeof(no_aid)) && no_aid != 0) ? 1 : 0;
     extern volatile uint32_t native_data_persist_state;
@@ -516,9 +516,11 @@ struct elden_psnap_ctx {
     char desc_names[64][64];
     char dver_names[16][32];
     char bundle_names[32][96];
+    char leaf[512];
+    char sub[512];
 };
 
-static void
+static __attribute__((noinline)) void
 elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
 {
     static const char marker_dir[] = "/private/var/mobile/Library/Caches";
@@ -602,33 +604,31 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
                         (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
                             &c->dver_names[0][0], sizeof(c->dver_names[0]), 16, &dver_cnt, 1);
                         for (unsigned dv = 0; dv < dver_cnt; ++dv) {
-                            char leaf[512];
-                            int ln = snprintf(leaf, sizeof(leaf), "%s/%s/Extensions/%s/%s/%s/versions/%s",
+                            int ln = snprintf(c->leaf, sizeof(c->leaf), "%s/%s/Extensions/%s/%s/%s/versions/%s",
                                 c->store_root, c->ver_names[v], c->ext_names[e], desc_kinds[k],
                                 c->desc_names[d], c->dver_names[dv]);
-                            if (ln > 0 && (size_t)ln < sizeof(leaf)) {
-                                elden_psnap_unlink_gallery(p, scratch, leaf, c->dirbuf, c->pbuf, sizeof(c->pbuf), &removed, &rt_removed);
+                            if (ln > 0 && (size_t)ln < sizeof(c->leaf)) {
+                                elden_psnap_unlink_gallery(p, scratch, c->leaf, c->dirbuf, c->pbuf, sizeof(c->pbuf), &removed, &rt_removed);
                                 /* iOS 17 active lock/home snapshots live under
                                  * scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/<id>/Snapshot.pks/{Contents,Resources} */
                                 int bn = snprintf(c->pbuf, sizeof(c->pbuf),
-                                    "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles", leaf);
+                                    "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles", c->leaf);
                                 if (bn > 0 && (size_t)bn < sizeof(c->pbuf)) {
                                     unsigned bcnt = 0;
                                     (void)elden_psnap_list_dir(p, scratch, c->pbuf, c->dirbuf,
                                         &c->bundle_names[0][0], sizeof(c->bundle_names[0]), 32, &bcnt, 1);
                                     for (unsigned b = 0; b < bcnt; ++b) {
-                                        char sub[512];
-                                        int rn = snprintf(sub, sizeof(sub),
+                                        int rn = snprintf(c->sub, sizeof(c->sub),
                                             "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/%s/Snapshot.pks/Resources",
-                                            leaf, c->bundle_names[b]);
-                                        if (rn > 0 && (size_t)rn < sizeof(sub)) {
-                                            elden_psnap_unlink_all_reg(p, scratch, sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
+                                            c->leaf, c->bundle_names[b]);
+                                        if (rn > 0 && (size_t)rn < sizeof(c->sub)) {
+                                            elden_psnap_unlink_all_reg(p, scratch, c->sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
                                         }
-                                        int cn = snprintf(sub, sizeof(sub),
+                                        int cn = snprintf(c->sub, sizeof(c->sub),
                                             "%s/scratch/SnapshotCache.cachedb/PosterSnapshotCache.bundle/SnapshotBundles/%s/Snapshot.pks/Contents",
-                                            leaf, c->bundle_names[b]);
-                                        if (cn > 0 && (size_t)cn < sizeof(sub)) {
-                                            elden_psnap_unlink_all_reg(p, scratch, sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
+                                            c->leaf, c->bundle_names[b]);
+                                        if (cn > 0 && (size_t)cn < sizeof(c->sub)) {
+                                            elden_psnap_unlink_all_reg(p, scratch, c->sub, c->dirbuf, c->pbuf, sizeof(c->pbuf), &bundle_removed);
                                         }
                                     }
                                 }
@@ -659,7 +659,7 @@ elden_poster_snap_clean_w28k(proc_t p, user_addr_t scratch)
     printf("ELDEN_POSTER_SNAP clean=1 marker=w28r removed=%u runtime=%u bundles=%u err=%d\n", removed, rt_removed, bundle_removed, clean_err);
 }
 
-static int
+static __attribute__((noinline)) int
 elden_watchdog_policy(proc_t p, user_addr_t scratch)
 {
     int enabled = 0;
@@ -733,7 +733,8 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
     if ((error = fchmod(p, &mode, &result))) goto done;
     struct fsync_args sync = {.fd=fd};
     if ((error = fsync(p, &sync, &result))) goto done;
-    struct stat64 st = {0};
+    static struct stat64 st;
+    memset(&st, 0, sizeof(st));
     struct fstat64_args sa = {.fd=fd, .ub=scratch+0x800};
     if ((error=sys_fstat64(p,&sa,&result)) || (error=copyin(sa.ub,&st,sizeof(st)))) goto done;
     if (st.st_uid || st.st_gid || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 ||

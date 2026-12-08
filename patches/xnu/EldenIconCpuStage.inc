@@ -26,13 +26,10 @@ elden_icon_cpu_file(const char *path,const uint8_t *bytes,size_t length,uint32_t
     error=vn_rdwr(UIO_WRITE,vp,(caddr_t)(uintptr_t)bytes,(int)length,0,UIO_SYSSPACE,
         IO_NOAUTH|IO_UNIT,vfs_context_ucred(ctx),&resid,vfs_context_proc(ctx));
     if (error || resid) {if(!error)error=EIO;goto done;}
-    struct vnode_attr va;
-    VATTR_INIT(&va);VATTR_SET(&va,va_mode,mode);VATTR_SET(&va,va_uid,0);VATTR_SET(&va,va_gid,0);
-    if ((error=vnode_setattr(vp,&va,ctx)) || (error=VNOP_FSYNC(vp,MNT_WAIT,ctx))) goto done;
-    VATTR_INIT(&va);VATTR_WANTED(&va,va_data_size);VATTR_WANTED(&va,va_mode);
-    VATTR_WANTED(&va,va_uid);VATTR_WANTED(&va,va_gid);
-    if ((error=vnode_getattr(vp,&va,ctx))) goto done;
-    if (va.va_data_size!=length || (va.va_mode&07777)!=mode || va.va_uid || va.va_gid) {error=EINVAL;goto done;}
+    if ((error=elden_vnode_setattr_meta(vp,0,0,1,mode,1,0,0,ctx)) || (error=VNOP_FSYNC(vp,MNT_WAIT,ctx))) goto done;
+    uint64_t got_sz=0;uint32_t got_mode=0;uid_t got_uid=0;gid_t got_gid=0;
+    if ((error=elden_vnode_getattr_meta(vp,&got_sz,&got_mode,&got_uid,&got_gid,ctx))) goto done;
+    if (got_sz!=length || (got_mode&07777)!=mode || got_uid || got_gid) {error=EINVAL;goto done;}
     check=kalloc_data(length,Z_WAITOK);if(!check){error=ENOMEM;goto done;}
     error=vn_rdwr(UIO_READ,vp,(caddr_t)check,(int)length,0,UIO_SYSSPACE,IO_NOAUTH,
         vfs_context_ucred(ctx),&resid,vfs_context_proc(ctx));
@@ -53,12 +50,12 @@ elden_icon_cpu_visible(const char *path,const uint8_t *bytes,size_t length)
         (vfs_flags(mount)&(MNT_RDONLY|MNT_UNION))!=(MNT_RDONLY|MNT_UNION) ||
         !native_gpu_addon_equal(vp,bytes,length,0555,ctx)) error=EIO;
     if (!error) {
-        struct vnode_attr va;VATTR_INIT(&va);VATTR_WANTED(&va,va_uid);VATTR_WANTED(&va,va_gid);
-        error=vnode_getattr(vp,&va,ctx);if(!error&&(va.va_uid||va.va_gid))error=EINVAL;
+        uid_t got_uid=0;gid_t got_gid=0;
+        error=elden_vnode_getattr_meta(vp,NULL,NULL,&got_uid,&got_gid,ctx);if(!error&&(got_uid||got_gid))error=EINVAL;
     }
     int closed=vnode_close(vp,FREAD,ctx);return error?error:closed;
 }
-static void
+static __attribute__((noinline)) void
 elden_icon_cpu_prepare(proc_t p,user_addr_t scratch)
 {
     int enabled=0;
