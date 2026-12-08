@@ -53,6 +53,7 @@ extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_fa
 extern "C" {
 volatile uint32_t elden_screen_off_state=0;
 void elden_usb_log_putc(char) __attribute__((weak_import));
+void elden_touch_screen_state_changed(void) __attribute__((weak_import));
 }
 static void eldenPowerLog(const char *s){
     if(&elden_usb_log_putc)for(const char *p=s;*p;++p)elden_usb_log_putc(*p);
@@ -191,6 +192,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 vsyncLastTickAbs=0;
             }
         }
+        if(&elden_touch_screen_state_changed)elden_touch_screen_state_changed();
     }
     void notifyBacklightDisplay(bool on) {
         if(!on && !hasPresentedFrame)return;

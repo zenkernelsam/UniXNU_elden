@@ -29,6 +29,7 @@ IOService *native_hid_input_allocate(void);
 IOService *native_hid_touch_allocate(void);
 #endif
 void elden_preview_after_input(void) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 // Idle contact producer until the separate NT36536 driver is qualified.
 volatile uint32_t native_touch_seq,native_touch_count,native_touch_hid_reports;
 // Optional bus0/EE0 SPMI transaction gate shared with ADC, WCN and RTC.
@@ -61,6 +62,9 @@ static void *buttonContext;
 static OSObject *buttonObject;
 static unsigned buttonStopRequested,buttonPollActive;
 static unsigned powerPending;
+static uint32_t wakeLastGen;
+static uint64_t wakeLastNs;
+static constexpr uint64_t kWakeCooldownNs=1500000000ULL;
 static unsigned attempted,ready,pending,events[8],lastDriver;
 static void say(const char *text){elden_usb_preview_line(text,(unsigned)strlen(text));}
 // Registration for later qualified board producers. The current virtual-only
@@ -479,18 +483,30 @@ extern "C" int elden_hid_request_home(void){
     if(!elden_hid_home_ready())return -1;
     return __sync_bool_compare_and_swap(&pending,0,1)?0:-2;
 }
-static void powerKeyWorker(void *,wait_result_t){
+static void powerKeyWorker(void *arg,wait_result_t){
+    const uint32_t expectedOffGen=(uint32_t)(uintptr_t)arg;
+    if(expectedOffGen!=0u){
+        if(!(&elden_screen_off_state)||
+           __atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)!=expectedOffGen){
+            char line[128];
+            snprintf(line,sizeof(line),"\nELDEN_HID wake-only aborted gen=%u\n",expectedOffGen);
+            say(line);
+            __atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);
+            thread_terminate(current_thread());
+            return;
+        }
+    }
     const uint32_t baseMask=gPhysButtons.stableMask&0xeu;
     btnDispatch(baseMask|kBtnReportPower);
     IOSleep(100);
     btnDispatch(baseMask);
     char line[128];
-    snprintf(line,sizeof(line),"\nELDEN_HID virtual-power sent=1 release=0\n");
+    snprintf(line,sizeof(line),"\nELDEN_HID virtual-power sent=1 release=0 wake_gen=%u\n",expectedOffGen);
     say(line);
     __atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
-extern "C" int elden_hid_request_power(void){
+static int eldenHidRequestPowerInternal(uint32_t expectedOffGen){
     if(!active || !__atomic_load_n(&ready,__ATOMIC_ACQUIRE) ||
        native_owner_data_status!=0 || elden_init_exec_accepted!=1 ||
        __atomic_load_n(&buttonStopRequested,__ATOMIC_ACQUIRE) || !sinkLock)return -1;
@@ -500,8 +516,35 @@ extern "C" int elden_hid_request_power(void){
     if(!hasSink)return -1;
     if(!__sync_bool_compare_and_swap(&powerPending,0u,1u))return -4;
     thread_t thread=nullptr;
-    if(kernel_thread_start(powerKeyWorker,nullptr,&thread)!=KERN_SUCCESS){__atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);return -3;}
+    if(kernel_thread_start(powerKeyWorker,(void *)(uintptr_t)expectedOffGen,&thread)!=KERN_SUCCESS){__atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);return -3;}
     thread_deallocate(thread);return 0;
+}
+extern "C" int elden_hid_request_power(void){
+    return eldenHidRequestPowerInternal(0u);
+}
+extern "C" int elden_hid_request_wake_only(uint32_t off_gen){
+    if(!(&elden_screen_off_state))return -19;
+    if((off_gen&1u)==0u)return -22;
+    const uint32_t cur=__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE);
+    if((cur&1u)==0u)return -114;
+    if(cur!=off_gen)return -116;
+    uint64_t nowNs=0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+    const uint64_t prevNs=__atomic_load_n(&wakeLastNs,__ATOMIC_ACQUIRE);
+    if(prevNs!=0ULL && nowNs>=prevNs && (nowNs-prevNs)<kWakeCooldownNs)return -11;
+    const uint32_t lastGen=__atomic_load_n(&wakeLastGen,__ATOMIC_ACQUIRE);
+    if(lastGen==cur)return -16;
+    if(!__sync_bool_compare_and_swap(&wakeLastGen,lastGen,cur))return -16;
+    const int rc=eldenHidRequestPowerInternal(cur);
+    if(rc!=0){
+        __sync_bool_compare_and_swap(&wakeLastGen,cur,lastGen);
+        return rc;
+    }
+    __atomic_store_n(&wakeLastNs,nowNs?nowNs:1ULL,__ATOMIC_RELEASE);
+    char line[128];
+    snprintf(line,sizeof(line),"\nELDEN_HID wake-only accepted gen=%u\n",cur);
+    say(line);
+    return 0;
 }
 static void worker(void *,wait_result_t){
     for(unsigned n=0;n<12000 && (!elden_recovery_armed() || native_owner_data_status!=0);++n)IOSleep(10);
