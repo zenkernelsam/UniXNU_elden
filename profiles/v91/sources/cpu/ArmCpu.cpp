@@ -6,6 +6,8 @@
 #include <libkern/c++/OSSymbol.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
+#include "PsciIdle.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -18,6 +20,7 @@ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), 
 extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
 extern "C" kern_return_t thread_terminate (thread_t);
+extern "C" void thread_set_thread_name (thread_t, const char *);
 
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
@@ -41,6 +44,8 @@ volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr
 // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
 volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
 volatile int32_t armcpu_smp_psci_rc[8];
+// elden-psci-idle status: 0 not configured/off, 1 probing/self-test, 2 active, 3 failed/fused-off.
+volatile uint32_t armcpu_idle_state = 0;
 }
 
 #define ARMCPU_SMP_SLOTS 8
@@ -389,6 +394,180 @@ void ArmCpu::enableGic (void)
 }
 
 
+// elden-psci-idle: XNU CPU idle via SM8750 PSCI CPU_SUSPEND retention states (c4=0x00000004, cl5=0x01000054;
+// apps-pc=0x0200c354 is never requested). Default mode is 0 (off/WFI, 0 B default boot-args delta) until
+// real-silicon c4 acceptance passes; enable via boot-arg elden-psci-idle=1 (c4) or elden-psci-idle=2 (c4+cl5).
+static bool psciConduit (bool *hvc);
+namespace {
+constexpr uint32_t kDefaultIdleMode = psciidle::kModeOff;
+psciidle::Control gIdle;
+bool gIdleHvc = false;
+uint32_t gIdleLogSeconds = 30;
+// File-scope BSS buffers keep every function strictly under -fwarn-stack-size=512:
+// gIdleBootLine is used sequentially on the boot CPU before idleThread starts;
+// gIdleSnapThen/gIdleSnapNow/gIdleThreadLine are owned exclusively by the singleton idleThread.
+char gIdleBootLine[256];
+char gIdleThreadLine[256];
+psciidle::Snapshot gIdleSnapThen, gIdleSnapNow;
+
+int64_t idleCall (void *, uint64_t function, uint64_t a, uint64_t b, uint64_t c)
+{
+  register uint64_t x0 __asm__ ("x0") = function;
+  register uint64_t x1 __asm__ ("x1") = a;
+  register uint64_t x2 __asm__ ("x2") = b;
+  register uint64_t x3 __asm__ ("x3") = c;
+  if (gIdleHvc) {
+    __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  } else {
+    __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  return static_cast<int64_t> (x0);
+}
+
+uint64_t idleNow (void *)
+{
+  uint64_t value;
+  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (value) :: "memory");
+  return value;
+}
+
+const psciidle::Io gIdleIo = {nullptr, idleCall, idleNow};
+
+void idleLog (const char *text)
+{
+  kprintf ("ELDEN_PSCI_IDLE %s\n", text);
+}
+
+// XNU processor_idle hook (osfmk/arm64/cpu.c cpu_idle / cpu_idle_exit), IRQ/FIQ masked on the idle CPU.
+void idleNotify (cpu_id_t, boolean_t enter, uint64_t *)
+{
+  if (!psciidle::running (&gIdle)) { return; }
+  uint64_t mpidr;
+  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+  if (!enter) {
+    psciidle::exitIdle (&gIdle, mpidr, idleNow (nullptr));
+    return;
+  }
+  uint64_t ctl, cval;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (ctl), "=r" (cval));
+  psciidle::enterIdle (&gIdle, gIdleIo, mpidr, ctl, cval, idleNow (nullptr));
+}
+
+void idleNoteCpu (uint32_t logical, uint64_t mpidr)
+{
+  psciidle::noteCpu (&gIdle, logical, mpidr);
+}
+
+processor_idle_t idleConfigure (bool skipGic)
+{
+  unsigned mode = kDefaultIdleMode, c4Us = 0, clUs = 0, logSeconds = 30;
+  PE_parse_boot_argn ("elden-psci-idle", &mode, sizeof (mode));
+  if (mode == psciidle::kModeOff) { return nullptr; }
+  PE_parse_boot_argn ("elden-psci-idle-c4-us", &c4Us, sizeof (c4Us));
+  PE_parse_boot_argn ("elden-psci-idle-cl-us", &clUs, sizeof (clUs));
+  PE_parse_boot_argn ("elden-psci-idle-log", &logSeconds, sizeof (logSeconds));
+  gIdleLogSeconds = logSeconds > 3600 ? 3600 : logSeconds;
+  uint64_t hz;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
+  if (skipGic || !psciidle::configure (&gIdle, mode, hz, c4Us, clUs)) {
+    gIdle.mode = psciidle::kModeOff;
+    armcpu_idle_state = 3;
+    idleLog (skipGic ? "idle: off: armcpu-skip-gic" : "idle: off: elden-psci-idle must be 0, 1, or 2");
+    return nullptr;
+  }
+  return &idleNotify;
+}
+
+processor_idle_t idleHook (void)
+{
+  return gIdle.mode != psciidle::kModeOff ? &idleNotify : nullptr;
+}
+
+void idleOff (void)
+{
+  psciidle::Text t = psciidle::text (gIdleBootLine, sizeof (gIdleBootLine));
+  psciidle::put (&t, "idle: off: ");
+  psciidle::put (&t, gIdle.reason != nullptr ? gIdle.reason : "c4 not usable");
+  idleLog (gIdleBootLine);
+  armcpu_idle_state = 3;
+}
+
+__attribute__((noinline)) bool idleSelfTest (unsigned state, uint32_t us)
+{
+  if (state >= psciidle::kStates || psciidle::kState[state].param == psciidle::kAppsPcParam) { return false; }
+  psciidle::Text t = psciidle::text (gIdleBootLine, sizeof (gIdleBootLine));
+  psciidle::put (&t, "idle: self-test ");
+  psciidle::put (&t, psciidle::kState[state].name);
+  psciidle::put (&t, ' ');
+  psciidle::putHex (&t, psciidle::kState[state].param);
+  psciidle::put (&t, " with the timer in ");
+  psciidle::putDec (&t, us);
+  psciidle::put (&t, " us");
+  idleLog (gIdleBootLine);
+  const boolean_t enabled = ml_set_interrupts_enabled (FALSE);
+  uint64_t ctl, cval;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (ctl), "=r" (cval));
+  const uint64_t start = idleNow (nullptr);
+  uint64_t deadline = start + psciidle::ticks (gIdle.hz, us);
+  if ((ctl & 3) == 1 && cval < deadline) { deadline = cval; }
+  const uint64_t on = 1;
+  __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (deadline), "r" (on) : "memory");
+  const int32_t rc = psciidle::result32 (idleCall (nullptr, psciidle::kCpuSuspend64, psciidle::kState[state].param, 0, 0));
+  const uint64_t end = idleNow (nullptr);
+  __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (cval), "r" (ctl) : "memory");
+  ml_set_interrupts_enabled (enabled);
+  const bool ok = psciidle::selfTest (&gIdle, state, rc, start, deadline, end);
+  psciidle::selfTestLine (&gIdle, state, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  return ok;
+}
+
+void idleThread (void *, wait_result_t)
+{
+  thread_set_thread_name (current_thread (), "elden-psci-idle");
+  psciidle::snapshot (&gIdle, &gIdleIo, idleNow (nullptr), &gIdleSnapThen);
+  for (;;) {
+    IOSleep (gIdleLogSeconds * 1000);
+    psciidle::snapshot (&gIdle, &gIdleIo, idleNow (nullptr), &gIdleSnapNow);
+    psciidle::periodLine (&gIdle, &gIdleSnapThen, &gIdleSnapNow, gIdleThreadLine, sizeof (gIdleThreadLine));
+    idleLog (gIdleThreadLine);
+    gIdleSnapThen = gIdleSnapNow;
+    if (!psciidle::running (&gIdle)) { armcpu_idle_state = 3; break; }
+  }
+  thread_terminate (current_thread ());
+}
+
+void idleStart (void)
+{
+  if (gIdle.mode == psciidle::kModeOff) { return; }
+  armcpu_idle_state = 1;
+  bool hvc = false;
+  if (!psciConduit (&hvc)) {
+    psciidle::fail (&gIdle, "no /psci method");
+    idleOff ();
+    return;
+  }
+  gIdleHvc = hvc;
+  idleLog (hvc ? "idle: probing PSCI over HVC" : "idle: probing PSCI over SMC");
+  const bool probed = psciidle::probe (&gIdle, gIdleIo);
+  psciidle::factsLine (&gIdle, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  if (!probed) { idleOff (); return; }
+  if (!idleSelfTest (psciidle::kC4, 2000)) { idleOff (); return; }
+  if (psciidle::usable (&gIdle, psciidle::kCl5)) { idleSelfTest (psciidle::kCl5, 12000); }
+  if (!psciidle::start (&gIdle)) { idleOff (); return; }
+  armcpu_idle_state = 2;
+  psciidle::configLine (&gIdle, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  if (gIdleLogSeconds == 0) { return; }
+  thread_t thread;
+  if (kernel_thread_start (&idleThread, nullptr, &thread) != KERN_SUCCESS) { idleLog ("idle: no log thread"); return; }
+  thread_deallocate (thread);
+}
+}  // namespace
+
 bool ArmCpu::start (IOService *provider)
 {
   unsigned skip = 0;
@@ -408,6 +587,7 @@ bool ArmCpu::start (IOService *provider)
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
   logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));
   secondary = logicalId != static_cast<uint32_t> (ml_get_boot_cpu_number ());
+  idleNoteCpu (logicalId, physical);
   if (secondary) {
     if (!IOCPU::start (provider)) { return false; }
     armcpu_smp_step[logicalId] = 1;
@@ -433,6 +613,7 @@ bool ArmCpu::start (IOService *provider)
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = ml_get_boot_cluster_type ();
+  info.processor_idle = idleConfigure (skipGic);
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
@@ -460,6 +641,7 @@ bool ArmCpu::start (IOService *provider)
   }
   gController = controller;
   initCPU (true);
+  idleStart ();
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
@@ -517,6 +699,7 @@ bool ArmCpu::finishSecondary (void)
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
   info.cluster_type = ml_get_boot_cluster_type ();
+  info.processor_idle = idleHook ();
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }

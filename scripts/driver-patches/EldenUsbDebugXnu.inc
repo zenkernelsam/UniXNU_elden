@@ -161,6 +161,7 @@ static bool eldenUsbReply(const char *s){
 }
 extern "C" int elden_hid_home_ready(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_home(void) __attribute__((weak_import));
+extern "C" int elden_hid_request_power(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_settings_tap(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_swipe_up(void) __attribute__((weak_import));
 extern "C" int elden_hid_request_tap(unsigned x,unsigned y) __attribute__((weak_import));
@@ -292,6 +293,15 @@ static void eldenUsbCommand() {
     else if(elden_hid_request_home()!=0)eldenUsbReply("ELDEN ERR home not queued\r\n");
     else {
       char ack[100];snprintf(ack,sizeof(ack),"ELDEN ACK HOME session=%s; virtual-HID queued\r\n",gEldenUsb.session);eldenUsbReply(ack);
+    }
+  } else if(!strncmp(gEldenUsb.command,"power ",6)) {
+    if(strlen(gEldenUsb.command)!=22 || strcmp(gEldenUsb.command+6,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR power session mismatch\r\n");
+    else if(!elden_hid_request_power)eldenUsbReply("ELDEN ERR power unavailable\r\n");
+    else {
+      int rc=elden_hid_request_power();
+      if(rc!=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR power rejected rc=%d\r\n",rc);eldenUsbReply(err);}
+      else {char ack[112];snprintf(ack,sizeof(ack),"ELDEN ACK POWER session=%s; virtual-HID queued\r\n",gEldenUsb.session);eldenUsbReply(ack);}
     }
   } else if(!strncmp(gEldenUsb.command,"tap-settings ",13)) {
     if(strlen(gEldenUsb.command)!=29||strcmp(gEldenUsb.command+13,gEldenUsb.session))

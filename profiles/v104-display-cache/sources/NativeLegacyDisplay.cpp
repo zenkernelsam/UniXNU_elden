@@ -50,6 +50,13 @@ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint6
 extern "C" void native_legacy_gpu_fallback_observed(int status);
 // Swaps retired when the GPU client took the frame (before its copy finished), and copies that then failed after such a retirement.
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
+extern "C" {
+volatile uint32_t elden_screen_off_state=0;
+void elden_usb_log_putc(char) __attribute__((weak_import));
+}
+static void eldenPowerLog(const char *s){
+    if(&elden_usb_log_putc)for(const char *p=s;*p;++p)elden_usb_log_putc(*p);
+}
 // Display refresh tick (boot-arg sheng-vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
 // that subclass is not part of this port: without it the render server never saw a vsync. The GOP scanout has no vblank interrupt, so a
@@ -161,8 +168,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOService *backlightSvc=nullptr;
     bool hasPresentedFrame=false;
     bool backlightBlanked=false;
+    void updateScreenPowerState(bool on) {
+        uint32_t prev=__atomic_load_n(&elden_screen_off_state,__ATOMIC_RELAXED);
+        bool wantOff=!on;
+        if(wantOff!=((prev&1u)!=0u)) {
+            uint32_t next=wantOff?(((prev+2u)&~1u)|1u):((prev+2u)&~1u);
+            __atomic_store_n(&elden_screen_off_state,next,__ATOMIC_RELEASE);
+            char buf[64];
+            snprintf(buf,sizeof(buf),"\nELDEN_POWER screen_off=%u state=%u\n",wantOff?1u:0u,next);
+            eldenPowerLog(buf);
+        }
+        if(gopVsyncPauseOnOff) {
+            if(wantOff) {
+                vsyncPausedOff=true;
+                vsyncPllAnchor=0;
+            } else if(vsyncPausedOff) {
+                vsyncPausedOff=false;
+                vsyncPllAnchor=0;
+                vsyncLastTickAbs=0;
+            }
+        }
+    }
     void notifyBacklightDisplay(bool on) {
         if(!on && !hasPresentedFrame)return;
+        updateScreenPowerState(on);
         if(!backlightSvc) {
             OSDictionary *matching=IOService::serviceMatching("AppleARMBacklight");
             if(matching) {
@@ -233,6 +262,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool gopSurfaceFence=true;
     bool gopFenceIrq=true;
     bool gopAsyncPresent=true;
+    bool gopVsyncPauseOnOff=true;
+    bool vsyncPausedOff=false;
     // Wave 31-Sprint 1: Async A2D Present state (eliminates 200 ms IODelay(10) spin in IOWorkLoop).
     const OriginalLegacySwapRequest *presentPendingReq=nullptr;
     uint64_t presentPendingLength=0;
@@ -363,6 +394,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
+        if(vsyncPausedOff) {
+            uint64_t backoffAbs=0;
+            nanoseconds_to_absolutetime(200000000ull,&backoffAbs);
+            vsyncNext=now+(backoffAbs?backoffAbs:vsyncInterval);
+            vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+            return;
+        }
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;++vsyncLateCount;native_legacy_vsync_observed(3,vsyncHz);}
         // M4.7 P0-6 (c01b760): smooth PLL phase-lock of vsyncNext to vsyncPllAnchor.
@@ -821,6 +859,8 @@ public:
         gopFenceIrq=(irqMode!=0);
         unsigned asyncPresent=1;PE_parse_boot_argn("gop-async-present",&asyncPresent,sizeof(asyncPresent));
         gopAsyncPresent=(asyncPresent!=0);
+        unsigned vsyncPause=1;PE_parse_boot_argn("elden-vsync-pause",&vsyncPause,sizeof(vsyncPause));
+        gopVsyncPauseOnOff=(vsyncPause!=0);
         mdpLineWaiter.start();
         startPllAndFence();
         startVsync();return true;
@@ -854,10 +894,12 @@ public:
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal==0) {
+            updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
             dropSources();
             notifyBacklightDisplay(false);
         } else {
+            updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
             if(backlightBlanked)notifyBacklightDisplay(true);
         }

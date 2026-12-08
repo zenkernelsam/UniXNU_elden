@@ -19,6 +19,15 @@ import hashlib
 
 VID,PID,SERIAL=0x1209,0x7004,'ELDEN-XNU'
 
+# Physical HID coordinates (0..32767, 0..32767) are fixed to native portrait 1904x3040.
+# orient=4 (landscape-right, default Y700 Elden boot): x=v*32767 (top->bottom), y=(1-u)*32767 (left->right).
+# Verified on Wave 43s1 frame-3 (238x380): Home Bar sits at x=236/238 (x_norm~32500..32700), y=148..232 (center 16384).
+LANDSCAPE_UNLOCK_SWIPES={
+    'landscape-right':(32700,16384,14000,16384),
+    'landscape-left':(67,16384,18767,16384),
+    'portrait':(16384,32700,16384,14000),
+}
+
 def control_ready(kind,last_status,home_sent,home_release_ok,swipe_release_ok):
     if not last_status or last_status.get('fastboot')!='ready':return False
     return ((home_sent and home_release_ok) or swipe_release_ok) if kind=='tap-settings' else True
@@ -31,10 +40,18 @@ def control_request(value,session):
     if value['session']!=session:
         raise ValueError('wrong session')
     cmd=value['command']
-    if cmd in ('home','tap-settings','swipe-up','fastboot','frame','health','exits'):
+    if cmd in ('home','power','tap-settings','swipe-up','fastboot','frame','health','exits'):
         if set(value)!={'id','session','command'}:
             raise ValueError('control request must contain id, session, command only')
         return value['id'],cmd,(cmd+' '+session+'\n').encode('ascii')
+    if cmd=='swipe-landscape':
+        if not set(value).issubset({'id','session','command','orientation'}):
+            raise ValueError('swipe-landscape accepts id, session, command, and optional orientation only')
+        orient=value.get('orientation','landscape-right')
+        if orient not in LANDSCAPE_UNLOCK_SWIPES:
+            raise ValueError('swipe-landscape orientation must be landscape-right, landscape-left, or portrait')
+        x1,y1,x2,y2=LANDSCAPE_UNLOCK_SWIPES[orient]
+        return value['id'],cmd,f'swipe {session} {x1} {y1} {x2} {y2}\n'.encode('ascii')
     if cmd=='tap':
         if set(value)!={'id','session','command','x','y'}:
             raise ValueError('tap request must contain id, session, command, x, y only')
@@ -325,11 +342,13 @@ def main():
                                        'ELDEN_DISPLAY frame=','ELDEN_TOUCH chip='):
                             if line.startswith(prefix) and prefix not in milestones_seen:
                                 milestones_seen.add(prefix);report['milestones'].append(dict(prefix=prefix,line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
-                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi')):
+                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN_HID virtual-power','ELDEN ACK POWER','ELDEN ERR power','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi')):
                             report['control_events'].append(dict(line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
                             meta.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
                         if line=='ELDEN_UI_REPLAY swipe-up sent=25 error=0 release=0 source=software':
                             swipe_release_ok=any(e.get('command')=='swipe-up' and e.get('state')=='send-attempt' for e in report['control_events'])
+                        if line.startswith('ELDEN_UI_REPLAY swipe ') and line.endswith(' sent=25 error=0 release=0 source=software'):
+                            swipe_release_ok=swipe_release_ok or any(e.get('command') in ('swipe','swipe-landscape') and e.get('state')=='send-attempt' for e in report['control_events'])
                         if line.startswith('ELDEN_HID event-driver=1'):hid_ready=True
                         frame=re.fullmatch(r'ELDEN_DISPLAY frame=\d+ kind=0 pixels=(\d+) bounds=(\d+),(\d+)-(\d+),(\d+)',line)
                         if frame:

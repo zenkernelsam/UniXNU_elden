@@ -34,6 +34,7 @@ int elden_hid_request_stop(void);
 int elden_hid_stop_ready(void);
 extern volatile uint32_t native_touch_hid_reports;
 extern volatile uint32_t native_touch_edge_stats[4];
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 }
 namespace {
 static unsigned lease,smmu_lease;
@@ -253,10 +254,13 @@ static void run(unsigned mode){
     unsigned fb_rot=0;
     if(!PE_parse_boot_argn("sheng-fb-rotate",&fb_rot,sizeof(fb_rot)))PE_parse_boot_argn("sfr",&fb_rot,sizeof(fb_rot));
     if(fb_rot!=1&&fb_rot!=3)fb_rot=0;
-    log("\nELDEN_TOUCH real-input start gpio-irq=162 poll-ms=%u fast=%u raw-max=19040,30400 normalized-max=32767 rotate=%u no-panel-reset=1\n",
-        c->fast_mode?1u:8u,(unsigned)c->fast_mode,fb_rot);
+    unsigned touch_backoff=1;
+    PE_parse_boot_argn("elden-touch-backoff",&touch_backoff,sizeof(touch_backoff));
+    log("\nELDEN_TOUCH real-input start gpio-irq=162 poll-ms=%u fast=%u backoff=%u raw-max=19040,30400 normalized-max=32767 rotate=%u no-panel-reset=1\n",
+        c->fast_mode?1u:8u,(unsigned)c->fast_mode,touch_backoff?1u:0u,fb_rot);
     c->streaming=true;
     uint32_t idle_polls=0,last_irq=c->region[EldenTouchIrq].read(4)&1u;
+    uint32_t screen_off_ms=0;bool screen_backed_off=false;
     while(elden_touch_run_state(&run_control)==EldenTouchRunning){
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);
@@ -302,6 +306,28 @@ static void run(unsigned mode){
         }
         // Periodic report reads also cover short IRQ pulses. No missing IRQ
         // is treated as a lift; a valid empty frame or explicit error releases.
+        bool scr_off=(touch_backoff!=0)&&(&elden_screen_off_state!=nullptr)&&
+            ((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
+        if(scr_off){
+            if(screen_off_ms<500u){
+                screen_off_ms+=c->fast_mode?1u:8u;
+                IOSleep(c->fast_mode?1u:8u);
+            }else{
+                if(!screen_backed_off){
+                    release_contacts(c);
+                    screen_backed_off=true;
+                    log("\nELDEN_TOUCH screen-off backoff=200ms frames=%u\n",c->frames);
+                }
+                for(unsigned chunk=0;chunk<4u;++chunk){
+                    if(elden_touch_run_state(&run_control)!=EldenTouchRunning)break;
+                    if((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)==0u)break;
+                    IOSleep(50);
+                }
+            }
+            continue;
+        }
+        if(screen_backed_off){screen_backed_off=false;log("\nELDEN_TOUCH screen-on resume=%ums frames=%u\n",c->fast_mode?1u:8u,c->frames);}
+        screen_off_ms=0;
         if(c->fast_mode){
             uint32_t irq=c->region[EldenTouchIrq].read(4)&1u;
             if(frame.count>0||irq==0u||irq!=last_irq){

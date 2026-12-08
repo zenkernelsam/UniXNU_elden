@@ -10,10 +10,11 @@ namespace elden_cpufreq {
 enum Phase {Cold, Running, Confirming, Restoring, Stopped, Held, Refused};
 enum Failure {None, Configuration, Probe, Capabilities, Readback, Transport,
     Rejected, ConfirmationTimeout, ReadinessLost, InvalidWindow, Clock,FirmwareError};
-struct Config {uint32_t capKhz[2];bool bootCeiling;};
+struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;};
 struct Input {
     bool ready,stop;
     uint32_t touches;
+    uint32_t screenState;
     cpufreq::CpuWindow cpu[8];
 };
 struct Control {
@@ -72,6 +73,7 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
     }
     cpufreq::governorInit(&c->governor,c->perf,0,c->original,io.hz,now(c));
     c->governor.launchMs=0; // No invented app-exec, GPU or screen-state input.
+    c->governor.screenPolicy=cfg.screenPolicy;
     for(unsigned d=0;d<2;++d){
         cpufreq::Domain &domain=c->governor.domain[d];unsigned cap=c->ceiling[d];
         domain.top=cap;domain.count=cap+1;
@@ -163,7 +165,7 @@ static inline void step(Control *c,const Input &input){
         }
     }
     uint32_t target[2]={};
-    cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target);
+    cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
     ++c->windows;
     for(unsigned slot=0;slot<2;++slot){unsigned d=(c->nextDomain+slot)%2;
       if(target[d]!=c->governor.domain[d].level){
