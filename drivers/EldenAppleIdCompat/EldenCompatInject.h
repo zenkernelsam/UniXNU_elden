@@ -36,8 +36,8 @@ extern "C" {
 #define ELDEN_AMFI_DYLD_CALL_21H461       90
 #define ELDEN_AMFI_DYLD_FLAGS_21H461      ((UINT64_C(1) << 0) | (UINT64_C(1) << 1) | (UINT64_C(1) << 6)) /* 0x43 */
 
-/* XNU VFS open mode bit for DataProtect encrypted open (sys/fcntl.h FENCRYPTED = 0x20000000). */
-#define ELDEN_VFS_FENCRYPTED_MASK         0x20000000U
+/* XNU VFS open mode bit for DataProtect encrypted open (sys/fcntl.h FENCRYPTED = 0x02000000). */
+#define ELDEN_VFS_FENCRYPTED_MASK         0x02000000U
 
 /* Returns true iff path is a valid AppStore.app container executable (rejects '.' / '..'). */
 bool elden_compat_is_appstore_container(const char *path);
