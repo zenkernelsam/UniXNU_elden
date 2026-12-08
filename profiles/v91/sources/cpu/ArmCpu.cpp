@@ -395,11 +395,12 @@ void ArmCpu::enableGic (void)
 
 
 // elden-psci-idle: XNU CPU idle via SM8750 PSCI CPU_SUSPEND retention states (c4=0x00000004, cl5=0x01000054;
-// apps-pc=0x0200c354 is never requested). Default mode is 0 (off/WFI, 0 B default boot-args delta) until
-// real-silicon c4 acceptance passes; enable via boot-arg elden-psci-idle=1 (c4) or elden-psci-idle=2 (c4+cl5).
+// apps-pc=0x0200c354 is never requested). Promoted to kModeCore (c4 retention, 0 B boot-args delta) after
+// Wave 43-Sprint 3 real-silicon certification (cl5 verified 0 PSCI fails but held opt-in via elden-psci-idle=2
+// due to occasional 8 Mbps no-dma BT UART -71 overrun under ~2ms cl5 exit latency); elden-psci-idle=0 disables.
 static bool psciConduit (bool *hvc);
 namespace {
-constexpr uint32_t kDefaultIdleMode = psciidle::kModeOff;
+constexpr uint32_t kDefaultIdleMode = psciidle::kModeCore;
 psciidle::Control gIdle;
 bool gIdleHvc = false;
 uint32_t gIdleLogSeconds = 30;
