@@ -35,6 +35,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+
 namespace psciidle {
 
 // PSCI 1.x function ids. SMC32 calls (VERSION, FEATURES, SET_SUSPEND_MODE) and CPU_SUSPEND report a 32-bit result.
@@ -287,7 +289,15 @@ inline bool start (Control *c)
   return true;
 }
 
+// Bit 0 of elden_screen_off_state is 0 while screen is on (even generation) and 1 while screen is off (odd generation).
+inline bool screenOff ()
+{
+  return (&elden_screen_off_state != nullptr) &&
+         ((__atomic_load_n (&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+}
+
 // The deepest usable state for an idle whose next timer interrupt is at `cval` (ctl: CNTV_CTL_EL0), -1 for XNU's WFI.
+// Screen-on caps at c4 (129 us exit) to avoid 1983 us cl5 wake jitter during 120 Hz interaction; screen-off unlocks cl5.
 inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cval, uint64_t now)
 {
   const uint32_t off = load (&c->disabled);
@@ -296,7 +306,7 @@ inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cv
   const int64_t left = static_cast<int64_t> (cval - now);
   if (left <= 0 || static_cast<uint64_t> (left) < c->threshold[kC4][cluster]) { return -1; }
   if ((off & (1u << kCl5)) == 0 && __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE) <= 0 &&
-      static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
+      screenOff () && static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
   return kC4;
 }
 

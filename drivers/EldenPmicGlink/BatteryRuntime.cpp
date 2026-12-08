@@ -56,7 +56,9 @@ struct EldenAdapterPower {
     int type;
     int mv;
     int ma;
+    int totalIbus;
     int watts;
+    int mw;
 };
 bool hasRaw(const EldenChargeRawSnapshot &raw,unsigned field) {
     return (raw.valid & (UINT64_C(1)<<field))!=0;
@@ -73,14 +75,16 @@ bool computeMaxCapacityPercent(const EldenBatterySnapshot &s,int *outPct) {
 int64_t signedRaw(uint32_t v) {
     return v>=UINT32_C(0x80000000)?(int64_t)v-INT64_C(4294967296):(int64_t)v;
 }
-/* Read-only non-PD adapter power validation (aligned with UniXNU-sheng PR #147
- * d571d7f): promote adapter type to UsbRealType when 6..8 (PD), compute measured
- * watts from actual V*I with sanity bounds, never trust stale board max-wattage
- * overrides on non-PD ports, and never write any charger register (SET=0). */
+/* Read-only adapter power telemetry (0 PMIC writes, 0 UCSI writes): promote
+ * adapter type to UsbRealType when 6..8 (PD), measure actual input current from
+ * TotalIbus (mA, field 33) with UsbCurrent/WlsCurrent (uA->mA) fallback -- never
+ * substitute UsbMax (e.g. 900 mA) as measured current or inflated usb-w=5. */
 EldenAdapterPower validateAdapterPower(const EldenChargeRawSnapshot &raw,bool external) {
-    EldenAdapterPower ap={false,false,0,0,0,0};
+    EldenAdapterPower ap={false,false,0,0,0,-1,0,0};
     if(!external)return ap;
-    if(!hasRaw(raw,EldenChargeUsbOnline) || raw.value[EldenChargeUsbOnline].raw==0)return ap;
+    const bool usbOn=hasRaw(raw,EldenChargeUsbOnline) && raw.value[EldenChargeUsbOnline].raw!=0;
+    const bool wlsOn=hasRaw(raw,EldenChargeWlsOnline) && raw.value[EldenChargeWlsOnline].raw!=0;
+    if(!usbOn && !wlsOn)return ap;
     int adapter=0;
     if(hasRaw(raw,EldenChargeUsbAdapter) && raw.value[EldenChargeUsbAdapter].raw>0)
         adapter=(int)raw.value[EldenChargeUsbAdapter].raw;
@@ -90,19 +94,32 @@ EldenAdapterPower validateAdapterPower(const EldenChargeRawSnapshot &raw,bool ex
         int realType=(int)raw.value[EldenChargeUsbRealType].raw;
         if(realType>=6 && realType<=8)adapter=realType;
     }
-    int64_t mv=hasRaw(raw,EldenChargeUsbVoltage)?signedRaw(raw.value[EldenChargeUsbVoltage].raw)/1000:0;
-    int64_t ma=0;
-    if(hasRaw(raw,EldenChargeUsbMax) && signedRaw(raw.value[EldenChargeUsbMax].raw)>0)
-        ma=signedRaw(raw.value[EldenChargeUsbMax].raw)/1000;
-    else if(hasRaw(raw,EldenChargeUsbCurrent))
-        ma=signedRaw(raw.value[EldenChargeUsbCurrent].raw)/1000;
+    int64_t mv=0;
+    if(usbOn && hasRaw(raw,EldenChargeUsbVoltage))
+        mv=signedRaw(raw.value[EldenChargeUsbVoltage].raw)/1000;
+    else if(wlsOn && hasRaw(raw,EldenChargeWlsVoltage))
+        mv=signedRaw(raw.value[EldenChargeWlsVoltage].raw)/1000;
     if(mv<0 || mv>30000)mv=0;
-    if(ma<0)ma=-ma;
-    if(ma>15000)ma=0;
+    int64_t totalIbus=-1;
+    if(hasRaw(raw,EldenChargeTotalIbus)) {
+        int64_t v=signedRaw(raw.value[EldenChargeTotalIbus].raw);
+        if(v<0)v=-v;
+        if(v<=15000)totalIbus=v;
+    }
+    int64_t curMa=0;
+    if(usbOn && hasRaw(raw,EldenChargeUsbCurrent))
+        curMa=signedRaw(raw.value[EldenChargeUsbCurrent].raw)/1000;
+    else if(wlsOn && hasRaw(raw,EldenChargeWlsCurrent))
+        curMa=signedRaw(raw.value[EldenChargeWlsCurrent].raw)/1000;
+    if(curMa<0)curMa=-curMa;
+    if(curMa>15000)curMa=0;
+    int64_t ma=(totalIbus>0)?totalIbus:curMa;
+    int mw=(mv>0 && ma>0)?(int)((mv*ma)/1000):0;
     int watts=(mv>0 && ma>0)?(int)((mv*ma+500000)/1000000):0;
     ap.valid=(mv>0 || ma>0 || adapter>0);
     ap.pd=(adapter>=6 && adapter<=8);
-    ap.type=adapter;ap.mv=(int)mv;ap.ma=(int)ma;ap.watts=watts;
+    ap.type=adapter;ap.mv=(int)mv;ap.ma=(int)ma;
+    ap.totalIbus=(int)totalIbus;ap.watts=watts;ap.mw=mw;
     return ap;
 }
 void cacheTemperature(const EldenBatterySnapshot *s,uint64_t age_ms){
@@ -194,7 +211,9 @@ public:
         optional("EldenAdapterType",ap.valid,ap.type);
         optional("EldenAdapterVoltageMv",ap.valid && ap.mv>0,ap.mv);
         optional("EldenAdapterCurrentMa",ap.valid && ap.ma>0,ap.ma);
+        optional("EldenAdapterTotalIbusMa",ap.valid && ap.totalIbus>=0,ap.totalIbus);
         optional("EldenAdapterMeasuredWatts",ap.valid && ap.mv>0 && ap.ma>0,ap.watts);
+        optional("EldenAdapterMeasuredMw",ap.valid && ap.mw>0,ap.mw);
         if(ap.valid)flag("EldenAdapterIsPD",ap.pd);else remove("EldenAdapterIsPD");
         /* Independent gauge/USB/WLS raw scalars retain their validity mask.
          * No cell average, per-port label, input sum or invented AdapterDetails. */
@@ -213,7 +232,8 @@ public:
         setAtWarnLevel(false);setAtCriticalLevel(false);setTimeRemaining(0xffff);
         remove("Amperage");remove("InstantAmperage");
         remove("EldenAdapterType");remove("EldenAdapterVoltageMv");
-        remove("EldenAdapterCurrentMa");remove("EldenAdapterMeasuredWatts");
+        remove("EldenAdapterCurrentMa");remove("EldenAdapterTotalIbusMa");
+        remove("EldenAdapterMeasuredWatts");remove("EldenAdapterMeasuredMw");
         remove("EldenAdapterIsPD");
         flag("BatteryDataValid",false);number("EldenBatteryFailure",reason);
         number("EldenBatteryFailedEpoch",epoch);
@@ -288,8 +308,8 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
     int design=(s.optional&EldenBatteryDesignKnown)?s.design_mah:-1;
     int full=(s.optional&EldenBatteryFullKnown)?s.full_mah:-1;
     char text[352];snprintf(text,sizeof(text),
-        "\nELDEN_BATTERY published cycle=%u percent=%d mv=%d ma=%d temp-centi-C=%d external=%u raw-ext=%u net-charging=%u usb-type=%d usb-mv=%d usb-ma=%d usb-w=%d pd=%u cycles=%d design=%d full=%d max_cap_pct=%d writes=0\n",
-        s.cycle,s.percent,s.voltage_mv,s.current_ma,s.temperature_centi_c,(unsigned)s.external,(unsigned)s.external,(unsigned)s.charging,ap.type,ap.mv,ap.ma,ap.watts,(unsigned)ap.pd,cycles,design,full,maxCapPct);
+        "\nELDEN_BATTERY published cycle=%u percent=%d mv=%d ma=%d temp-centi-C=%d external=%u raw-ext=%u net-charging=%u usb-type=%d usb-mv=%d usb-ma=%d ibus-ma=%d usb-w=%d usb-mw=%d pd=%u cycles=%d design=%d full=%d max_cap_pct=%d writes=0\n",
+        s.cycle,s.percent,s.voltage_mv,s.current_ma,s.temperature_centi_c,(unsigned)s.external,(unsigned)s.external,(unsigned)s.charging,ap.type,ap.mv,ap.ma,ap.totalIbus,ap.watts,ap.mw,(unsigned)ap.pd,cycles,design,full,maxCapPct);
     report(text);
 }
 extern "C" void elden_battery_runtime_unavailable(uint32_t epoch,int reason) {

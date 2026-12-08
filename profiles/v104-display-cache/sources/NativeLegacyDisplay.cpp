@@ -168,6 +168,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOService *backlightSvc=nullptr;
     bool hasPresentedFrame=false;
     bool backlightBlanked=false;
+    bool pendingWakeBacklight=false;
+    IOTimerEventSource *wakeBacklightTimer=nullptr;
+    uint64_t wakeBacklightPresentCount=0,wakeBacklightFallbackCount=0;
     void updateScreenPowerState(bool on) {
         uint32_t prev=__atomic_load_n(&elden_screen_off_state,__ATOMIC_RELAXED);
         bool wantOff=!on;
@@ -214,6 +217,29 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backlightBlanked=!on;
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
+    }
+    static void wakeBacklightFired(OSObject *owner,IOTimerEventSource *) {
+        static_cast<NativeLegacyDisplay *>(owner)->wakeBacklightTimeout();
+    }
+    void cancelWakeBacklightTimer() {
+        pendingWakeBacklight=false;
+        if(wakeBacklightTimer)wakeBacklightTimer->cancelTimeout();
+    }
+    void wakeBacklightTimeout() {
+        if(!pendingWakeBacklight)return;
+        pendingWakeBacklight=false;
+        if(backlightBlanked) {
+            ++wakeBacklightFallbackCount;
+            IOLog("\nELDEN_DISPLAY wake_backlight fallback=1 count=%llu\n",wakeBacklightFallbackCount);
+            notifyBacklightDisplay(true);
+        }
+    }
+    void completeWakeBacklightIfPending() {
+        if(pendingWakeBacklight) {
+            cancelWakeBacklightTimer();
+            ++wakeBacklightPresentCount;
+        }
+        if(backlightBlanked)notifyBacklightDisplay(true);
     }
     void releaseTurned() {if(turned){IOFreeAligned(turned,(vm_size_t)turnedBytes);turned=nullptr;turnedBytes=0;}}
     bool primary=false;
@@ -669,6 +695,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 else tt->release();
             }
         }
+        if(!wakeBacklightTimer) {
+            IOTimerEventSource *wbt=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::wakeBacklightFired);
+            if(wbt) {
+                if(loop->addEventSource(wbt)==kIOReturnSuccess)wakeBacklightTimer=wbt;
+                else wbt->release();
+            }
+        }
         if(gopFenceIrq && !fenceWakeSource && &native_adreno_register_display_wake) {
             IOInterruptEventSource *ws=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);
             if(ws) {
@@ -700,6 +733,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(tearTimer);
             OSSafeReleaseNULL(tearTimer);
         }
+        if(wakeBacklightTimer) {
+            wakeBacklightTimer->cancelTimeout();
+            if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(wakeBacklightTimer);
+            OSSafeReleaseNULL(wakeBacklightTimer);
+        }
+        pendingWakeBacklight=false;
         tearFor=nullptr;tearStartTicks=0;tearLastTicks=0;tearLastLine=0;
         if(latchTimer) {
             latchTimer->cancelTimeout();
@@ -827,12 +866,12 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {mdpLineWaiter.stop();stopPllAndFence();stopVsync();OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;if(logicalPM){PMstop();logicalPM=false;}primary=false;releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {mdpLineWaiter.stop();stopPllAndFence();stopVsync();OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;pendingWakeBacklight=false;if(logicalPM){PMstop();logicalPM=false;}primary=false;releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
         mdpLineWaiter.stop();
         stopPllAndFence();
-        OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;
+        OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;pendingWakeBacklight=false;
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);
@@ -894,6 +933,7 @@ public:
         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal==0) {
+            cancelWakeBacklightTimer();
             updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
             dropSources();
@@ -901,7 +941,14 @@ public:
         } else {
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
-            if(backlightBlanked)notifyBacklightDisplay(true);
+            if(backlightBlanked) {
+                if(wakeBacklightTimer) {
+                    pendingWakeBacklight=true;
+                    wakeBacklightTimer->setTimeoutMS(250);
+                } else {
+                    notifyBacklightDisplay(true);
+                }
+            }
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -981,7 +1028,7 @@ public:
         }
         transferred=true;
         hasPresentedFrame=true;
-        if(backlightBlanked)notifyBacklightDisplay(true);
+        completeWakeBacklightIfPending();
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
@@ -1243,7 +1290,7 @@ public:
         }
         transferred=true;
         hasPresentedFrame=true;
-        if(backlightBlanked)notifyBacklightDisplay(true);
+        completeWakeBacklightIfPending();
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {

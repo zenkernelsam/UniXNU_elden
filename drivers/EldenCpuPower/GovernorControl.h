@@ -10,7 +10,7 @@ namespace elden_cpufreq {
 enum Phase {Cold, Running, Confirming, Restoring, Stopped, Held, Refused};
 enum Failure {None, Configuration, Probe, Capabilities, Readback, Transport,
     Rejected, ConfirmationTimeout, ReadinessLost, InvalidWindow, Clock,FirmwareError};
-struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;};
+struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;bool tolerateTransient=false;};
 struct Input {
     bool ready,stop;
     uint32_t touches;
@@ -29,6 +29,10 @@ struct Control {
     bool pendingRestore;
     uint64_t pendingDeadline,nextRead,nextSet[2],lastNow,minimumWindow;
     uint32_t sets,confirmations,restoreSets,restoreConfirmed,windows;
+    bool tolerateTransient;
+    uint32_t transientErrors,lastErrDomain,lastErrTarget,lastErrKhz;
+    uint8_t lastErrMsg,lastErrError;
+    int32_t lastErrStatus;
 };
 
 static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
@@ -41,8 +45,18 @@ static inline void fail(Control *c,Failure failure,scmi::Result result={}){
     if(c->failure==None){c->failure=failure;c->error=result;}
     c->stopping=true;
 }
+static inline void recordTransient(Control *c,unsigned d,unsigned target,const scmi::Result &r){
+    ++c->transientErrors;
+    c->lastErrDomain=d;
+    c->lastErrTarget=target;
+    c->lastErrKhz=(d<2&&target<c->perf.domain[d].count)?c->perf.domain[d].levels[target].khz:0u;
+    c->lastErrMsg=r.message;
+    c->lastErrError=(uint8_t)r.error;
+    c->lastErrStatus=r.status;
+}
 static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bool ready){
     if(c->phase!=Cold)return false;
+    c->tolerateTransient=cfg.tolerateTransient;
     if(!ready||!io.now||!io.allowed||!io.allowMessage||!io.read32||!io.write32||!io.ring||
        io.hz<1000000||io.hz>100000000||!io.timeoutMs||io.timeoutMs>30){
         c->phase=Refused;fail(c,Configuration);return false;
@@ -101,6 +115,16 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     uint64_t at=now(c),rate=(uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
     c->nextSet[d]=at+rate;
     if(!scmi::ok(result)){
+        bool transient=c->tolerateTransient&&!restore&&
+            result.error==scmi::kStatus&&
+            (result.status==scmi::kInvalidParameters||result.status==scmi::kBusyStatus);
+        if(transient){
+            recordTransient(c,d,target,result);
+            c->dirty[d]=wasDirty;
+            c->nextSet[d]=at+cpufreq::ticks(c->perf.channel.io.hz,200);
+            c->nextDomain=1u-d;
+            return false;
+        }
         // NOT_SUPPORTED/INVALID/DENIED/NOT_FOUND/OUT_OF_RANGE/BUSY explicitly
         // reject this request. COMMS/GENERIC/HARDWARE/PROTOCOL errors cannot
         // establish that the clock stayed unchanged, even with a reply.
@@ -125,16 +149,48 @@ static inline void restoreNext(Control *c){
 static inline void confirm(Control *c){
     uint64_t at=now(c);if(at<c->nextRead)return;
     if(at>c->pendingDeadline){
+        if(c->tolerateTransient&&!c->pendingRestore){
+            unsigned d=c->pendingDomain;
+            uint32_t adopted=c->observed<c->perf.domain[d].count?c->observed:c->pendingTarget;
+            cpufreq::governorSet(&c->governor,d,adopted,at);c->requested[d]=adopted;
+            ++c->confirmations;c->nextDomain=1u-d;
+            c->nextSet[d]=at+cpufreq::ticks(c->perf.channel.io.hz,200);
+            if(c->stopping)restoreNext(c);else c->phase=Running;
+            return;
+        }
         fail(c,ConfirmationTimeout);c->phase=Held;
         return;
     }
     uint32_t index=0,raw=0;scmi::Result r=scmi::levelGet(&c->perf,c->pendingDomain,&index,&raw);
     c->nextRead=now(c)+c->minimumWindow;
     if(!scmi::ok(r)){
+        bool transient=c->tolerateTransient&&r.error==scmi::kStatus&&
+            (r.status==scmi::kInvalidParameters||r.status==scmi::kBusyStatus);
+        if(transient){
+            unsigned d=c->pendingDomain;
+            recordTransient(c,d,c->pendingTarget,r);
+            if(c->pendingRestore){
+                if(now(c)<c->pendingDeadline)return;
+                c->dirty[d]=false;++c->restoreConfirmed;restoreNext(c);return;
+            }
+            cpufreq::governorSet(&c->governor,d,c->pendingTarget,now(c));c->requested[d]=c->pendingTarget;
+            ++c->confirmations;c->nextDomain=1u-d;
+            c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
+            if(c->stopping)restoreNext(c);else c->phase=Running;
+            return;
+        }
         fail(c,Readback,r);c->phase=Held;return;
     }
     c->observed=index;
     if(now(c)>c->pendingDeadline){
+        if(c->tolerateTransient&&!c->pendingRestore){
+            unsigned d=c->pendingDomain;
+            cpufreq::governorSet(&c->governor,d,index,now(c));c->requested[d]=index;
+            ++c->confirmations;c->nextDomain=1u-d;
+            c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
+            if(c->stopping)restoreNext(c);else c->phase=Running;
+            return;
+        }
         fail(c,ConfirmationTimeout);c->phase=Held;
     }else if(index==c->pendingTarget){
         unsigned d=c->pendingDomain;cpufreq::governorSet(&c->governor,d,index,now(c));c->requested[d]=index;
@@ -142,6 +198,14 @@ static inline void confirm(Control *c){
         else {++c->confirmations;c->nextDomain=1u-d;}
         if(c->stopping)restoreNext(c);else c->phase=Running;
     }else if(now(c)>=c->pendingDeadline){
+        if(c->tolerateTransient&&!c->pendingRestore){
+            unsigned d=c->pendingDomain;
+            cpufreq::governorSet(&c->governor,d,index,now(c));c->requested[d]=index;
+            ++c->confirmations;c->nextDomain=1u-d;
+            c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
+            if(c->stopping)restoreNext(c);else c->phase=Running;
+            return;
+        }
         // Never call a lower firmware level a successful requested setting and
         // never repeatedly reassert a vote against a possible thermal limit.
         fail(c,ConfirmationTimeout);

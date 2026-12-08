@@ -29,7 +29,7 @@ static nw_wifi_events callbacks;
 static nw_wifi_status snapshot;
 static EldenStationProfile profile;
 static unsigned prepared,stopping,disabled,station_began,network_notified;
-static bool profile_pending,profile_set,profile_sent,link_sent,leave_pending,query_pending,authorize_pending;
+static bool profile_pending,profile_set,profile_sent,link_sent,leave_pending,user_leave,query_pending,authorize_pending;
 static bool scan_notice,scan_pending;
 static uint64_t control_session,profile_revision,join_revision;
 static uint32_t generation,message_sequence,rx_selection;
@@ -92,7 +92,7 @@ static void publish_snapshot(){
     snapshot.state=disabled||stopping?NW_STA_OFF:live&&sta.authorized?NW_STA_UP:
         live?NW_STA_KEYS:station_began&&sta.step>=kStaAuth&&sta.step<=kStaPeerAssoc?NW_STA_AUTH:
         link.step==kLinkHandOff?NW_STA_IDLE:NW_STA_SCANNING;
-    snapshot.result=(sta.badKey||bad_key)?NW_RES_BAD_KEY:sta.error?NW_RES_FAILED:NW_RES_OK;
+    snapshot.result=(sta.badKey||bad_key)?NW_RES_BAD_KEY:(sta.error&&!user_leave)?NW_RES_FAILED:NW_RES_OK;
     for(unsigned i=0;i<6;i++){snapshot.mac[i]=link.vdevMac[i];snapshot.bssid[i]=live?sta.bssid[i]:0;}
     snapshot.ssid_len=station_began?sta.ssidLength:0;
     for(unsigned i=0;i<32;i++)snapshot.ssid[i]=i<snapshot.ssid_len?sta.ssid[i]:0;
@@ -275,7 +275,7 @@ static void station_turn(uint64_t now){
         StaOptions o;o.chains=linkdetail::chainCountOf(link.caps.rfChains);o.holdMs=0;
         sta.note=sta_notice;sta.ctx=owner_io.owner;staBegin(sta,o,environment,now);
         lock();
-        if(profile_revision==revision){staSetProfile(sta,profile.ssid,profile.ssid_bytes,profile.security,profile.has_bssid?profile.bssid:nullptr,profile.key_is_pmk!=0);profile_pending=false;join_revision=revision;sae_done_pending=false;}
+        if(profile_revision==revision){staSetProfile(sta,profile.ssid,profile.ssid_bytes,profile.security,profile.has_bssid?profile.bssid:nullptr,profile.key_is_pmk!=0);profile_pending=false;user_leave=false;join_revision=revision;sae_done_pending=false;}
         unlock();station_began=1;network_notified=0;
     }
     lock();const bool cached_scan=scan_pending;scan_pending=false;unlock();
@@ -311,8 +311,12 @@ static void station_turn(uint64_t now){
     }
     if(sta.outLength){const int rc=linkSendWmi(link,sta.out,sta.outLength);if(rc==1)staSent(sta,now);}
     if(staFinished(sta)&&sta.error&&!network_notified){
-        network_notified=1;notice(sta.failedStep,"station ended with a protocol failure");
-        if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);
+        lock();const bool suppress=user_leave||profile_pending;unlock();
+        network_notified=1;
+        if(!suppress){
+            notice(sta.failedStep,"station ended with a protocol failure");
+            if(callbacks.connect_done)callbacks.connect_done(NW_RES_FAILED);
+        }
     }
 }
 }
@@ -421,15 +425,9 @@ extern "C" int elden_wifi_station_profile(const EldenStationProfile *value){
         else if(c==0)return -22;
     }
     lock();if(stopping||disabled){unlock();return -108;}
-    if(profile_set){
-        bool same=profile.ssid_bytes==value->ssid_bytes&&profile.psk_bytes==value->psk_bytes&&profile.security==value->security&&profile.has_bssid==value->has_bssid&&profile.key_is_pmk==value->key_is_pmk;
-        for(unsigned i=0;i<32&&same;i++)same=profile.ssid[i]==value->ssid[i];
-        for(unsigned i=0;i<64&&same;i++)same=profile.psk[i]==value->psk[i];
-        for(unsigned i=0;i<6&&same;i++)same=profile.bssid[i]==value->bssid[i];
-        unlock();return same?0:-16; /* one immutable owner profile for this trial */
-    }
     profile=*value;profile_set=true;profile_pending=true;profile_sent=false;profile_revision++;
     generation++;if(!generation)generation++;
+    leave_pending=false;user_leave=false;
     authorize_pending=false;sae_done_pending=false;netKeysReset(keys);group_completed=false;bad_key=false;unlock();return 0;
 }
 extern "C" int elden_wifi_station_connect_ex(const uint8_t *ssid,size_t bytes,const uint8_t *bssid,const char *psk,size_t key_bytes,uint8_t security,uint8_t key_is_pmk){
@@ -448,7 +446,7 @@ extern "C" int elden_wifi_station_connect(const uint8_t *ssid,size_t bytes,const
     const uint8_t sec=!key_bytes?0:(key_is_pmk?1:3);
     return elden_wifi_station_connect_ex(ssid,bytes,bssid,psk,key_bytes,sec,key_is_pmk);
 }
-extern "C" void elden_wifi_station_disconnect(void){if(!port.context)return;lock();leave_pending=true;profile_pending=false;unlock();}
+extern "C" void elden_wifi_station_disconnect(void){if(!port.context)return;lock();leave_pending=true;user_leave=true;profile_pending=false;unlock();}
 extern "C" void elden_wifi_station_power(int on){if(!on)elden_wifi_station_disconnect();}
 extern "C" int elden_wifi_station_scan(const uint8_t *ssid,size_t bytes){
     if(bytes>32||(bytes&&!ssid))return -22;if(!prepared||stopping||disabled)return -108;
@@ -463,6 +461,7 @@ extern "C" int elden_wifi_station_bss_get(int index,nw_bss_info *out){
     out->freq_mhz=e.freq;out->signal_dbm=(int8_t)e.rssi;out->caps=e.capability;out->beacon_int=e.beaconInterval;
     unsigned n=0;out->ie[n++]=0;out->ie[n++]=e.ssidLength;for(unsigned i=0;i<e.ssidLength;i++)out->ie[n++]=e.ssidRaw[i];
     if(e.rsnElementLength&&e.rsnElementLength<=64){for(unsigned i=0;i<e.rsnElementLength;i++)out->ie[n++]=e.rsnElement[i];}
+    if(e.rsnxeLength&&e.rsnxeLength<=sizeof(e.rsnxe)&&n+e.rsnxeLength<=sizeof(out->ie)){for(unsigned i=0;i<e.rsnxeLength;i++)out->ie[n++]=e.rsnxe[i];}
     out->ie_len=(uint16_t)n;unlock();return 0;
 }
 extern "C" int elden_wifi_station_tx(const uint8_t *frame,size_t bytes){

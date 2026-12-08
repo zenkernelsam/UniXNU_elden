@@ -4,6 +4,11 @@
  * 3072.0 MHz (aligned with PianoThermal/Perf.h normal-scene caps), guarded by
  * continuous <= 40.0 C battery thermal cutoff and clean RPC shutdown restore. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
+struct ScmiCl5Guard {
+    ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(1); }
+    ~ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(-1); }
+};
 static uint32_t govPeakKhz[2], govMinKhz[2];
 static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr) {
     if (__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) ||
@@ -26,14 +31,14 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
     const auto &c = governorControl;
     uint32_t cur0 = c.governor.domain[0].khz[c.governor.domain[0].level];
     uint32_t cur1 = c.governor.domain[1].khz[c.governor.domain[1].level];
-    report("\nELDEN_CPU_GOV mode=4 phase=%s elapsed-ms=%llu state=%u error=%u scmi=%u/%d windows=%u sets=%u confirmed=%u restore=%u/%u levels=%u,%u table-khz=%u,%u peak-khz=%u,%u min-khz=%u,%u caps=%u,%u screen=%u lowered=%u\n",
+    report("\nELDEN_CPU_GOV mode=4 phase=%s elapsed-ms=%llu state=%u error=%u scmi=%u/%d windows=%u sets=%u confirmed=%u restore=%u/%u levels=%u,%u table-khz=%u,%u peak-khz=%u,%u min-khz=%u,%u caps=%u,%u screen=%u lowered=%u transient=%u\n",
         phase, (counter(nullptr) - started) / (hz / 1000), (unsigned)c.phase, (unsigned)c.failure,
         (unsigned)c.error.error, c.error.status, c.windows, c.sets, c.confirmations,
         c.restoreConfirmed, c.restoreSets,
         c.governor.domain[0].level, c.governor.domain[1].level,
         cur0, cur1, govPeakKhz[0], govPeakKhz[1], govMinKhz[0], govMinKhz[1],
         c.ceiling[0], c.ceiling[1],
-        c.governor.screenOff ? 1u : 0u, c.governor.lowered ? 1u : 0u);
+        c.governor.screenOff ? 1u : 0u, c.governor.lowered ? 1u : 0u, c.transientErrors);
 }
 static void governorFull8Worker(void) {
     unsigned idle = 0;
@@ -76,8 +81,12 @@ static void governorFull8Worker(void) {
         /* Safe Android / PianoThermal normal-scene caps: Silver 2745.6 MHz, Prime 3072.0 MHz, bootCeiling=false */
         unsigned soffCap = 1;
         PE_parse_boot_argn("elden-screenoff-cap", &soffCap, sizeof(soffCap));
-        const elden_cpufreq::Config config = {{2745600, 3072000}, false, soffCap != 0};
-        bool initialized = elden_cpufreq::initialize(&governorControl, io, config, governorFull8Ready(epoch));
+        const elden_cpufreq::Config config = {{2745600, 3072000}, false, soffCap != 0, true};
+        bool initialized = false;
+        {
+            ScmiCl5Guard scmiGuard;
+            initialized = elden_cpufreq::initialize(&governorControl, io, config, governorFull8Ready(epoch));
+        }
         uint64_t started = counter(nullptr), printed = started; uint32_t touch = 0;
         if (initialized) {
             for (unsigned d = 0; d < 2; ++d) {
@@ -95,6 +104,7 @@ static void governorFull8Worker(void) {
         if (initialized) {
             bool sampled = sampleLoads(previous); unsigned drains = 0;
             bool lastLowered = false, reportedLoweredCap = false;
+            uint32_t lastTransient = 0;
             while (!elden_cpufreq::terminal(&governorControl)) {
                 IOSleep(20); uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
@@ -118,7 +128,20 @@ static void governorFull8Worker(void) {
                         break;
                     }
                 }
-                elden_cpufreq::step(&governorControl, input);
+                {
+                    ScmiCl5Guard scmiGuard;
+                    elden_cpufreq::step(&governorControl, input);
+                }
+                if (governorControl.transientErrors != lastTransient) {
+                    lastTransient = governorControl.transientErrors;
+                    if (lastTransient <= 8) {
+                        report("\nELDEN_CPU_GOV mode=4 transient-skip count=%u msg=%u domain=%u level=%u khz=%u err=%u status=%d\n",
+                            lastTransient, (unsigned)governorControl.lastErrMsg,
+                            governorControl.lastErrDomain, governorControl.lastErrTarget,
+                            governorControl.lastErrKhz, (unsigned)governorControl.lastErrError,
+                            governorControl.lastErrStatus);
+                    }
+                }
                 for (unsigned d = 0; d < 2; ++d) {
                     uint32_t k = governorControl.governor.domain[d].khz[governorControl.governor.domain[d].level];
                     if (k > govPeakKhz[d]) govPeakKhz[d] = k;

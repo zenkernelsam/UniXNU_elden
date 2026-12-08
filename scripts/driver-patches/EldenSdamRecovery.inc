@@ -275,9 +275,11 @@ static void eldenDeadlineWorker(void *,wait_result_t){
   eldenRecoveryShutdown();
 }
 static void eldenStartRecoveryDeadline(void){
-  unsigned seconds=0;PE_parse_boot_argn("elden-autoreturn",&seconds,sizeof(seconds));
+  unsigned seconds=0,overrideSec=0;
+  PE_parse_boot_argn("elden-autoreturn",&seconds,sizeof(seconds));
+  if(PE_parse_boot_argn("elden-deadline",&overrideSec,sizeof(overrideSec))&&overrideSec)seconds=overrideSec;
   if(!seconds)return;
-  if(seconds<90||seconds>900){eldenSdamLog("\nELDEN_RECOVERY DEADLINE_REFUSED: seconds outside90..900\n");return;}
+  if(seconds<90||seconds>3600){eldenSdamLog("\nELDEN_RECOVERY DEADLINE_REFUSED: seconds outside 90..3600\n");return;}
   gEldenDeadline.processor=current_processor();gEldenDeadline.expires=eldenDeadlineCounter()+19200000ULL*seconds;
   __atomic_store_n(&gEldenDeadline.state,1u,__ATOMIC_RELEASE);thread_t t=nullptr;
   if(kernel_thread_start(eldenDeadlineWorker,nullptr,&t)!=KERN_SUCCESS){

@@ -177,7 +177,7 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'      gScanning = 1; gScanCursor = 0; gResultsShown = 0; nw_wifi_scan(ssidLength && ssidLength <= 32 ? ssid : nullptr, ssidLength <= 32 ? ssidLength : 0); return 0; }',
         '      int result=nw_wifi_scan(ssidLength?ssid:nullptr,ssidLength);\n      if(result)return EBUSY;\n      gScanning = 1; gScanCursor = 0; gResultsShown = 0; sheng_wifi_wake(); return 0; }')
     text=replace(text,'      assoc_request a; if (copy_in(rq, &a, sizeof a)) return EFAULT;\n      if (a.ssid_length > 32) return EINVAL;',
-        '      assoc_request a; if(rq.req_len<sizeof a)return EINVAL; if (copy_in(rq, &a, sizeof a)) return EFAULT;\n      if (a.ssid_length > 32||!a.ssid_length||a.key_length>64||(a.key_length&&a.key_cipher!=6&&a.key_cipher!=10)||(a.key_cipher==6&&a.key_length!=32)) return EINVAL;')
+        '      log(6, "wifi-net: assoc req len=%u", rq.req_len);\n      assoc_request a; if(rq.req_len<sizeof a){log(6, "wifi-net: assoc reject short len=%u need=%u", rq.req_len, (unsigned)sizeof a);return EINVAL;} if (copy_in(rq, &a, sizeof a)) return EFAULT;\n      if (a.ssid_length > 32||!a.ssid_length||a.key_length>64||(a.key_length&&a.key_cipher!=6&&a.key_cipher!=10)||(a.key_cipher==6&&a.key_length!=32)){log(6, "wifi-net: assoc reject ssid=%u keylen=%u cipher=%u auth=%#x/%#x", a.ssid_length, a.key_length, a.key_cipher, a.auth_lower, a.auth_upper);return EINVAL;}')
     text=replace(text,
         '      const bool hasKey = a.key_length != 0 && a.key_length <= 64; char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);\n'
         '      // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits\n'
@@ -223,8 +223,8 @@ void on_link_update(const nw_wifi_status *st) {
         '    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };\n'
         '    for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));\n'
         '    return answer_bytes(rq, out.raw, 12); }',
-        '  case kCardCaps: {   // bit 52 (APPLE80211_CAP_MFP, cardCaps[6]&0x10) enables 802.11w/WPA3-SAE in 21H461 wifid\n'
-        '    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 52 };\n'
+        '  case kCardCaps: {   // aligned with 21H461 SwitchWLANApple80211 (incl. bit 52 MFP & 20/40/48/49/75)\n'
+        '    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 20, 40, 48, 49, 52, 75 };\n'
         '    for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));\n'
         '    const uint32_t capLen = rq.req_len && rq.req_len < 23u ? (rq.req_len < 12u ? 12u : rq.req_len) : 23u;\n'
         '    return answer_bytes(rq, out.raw, capLen); }\n'
