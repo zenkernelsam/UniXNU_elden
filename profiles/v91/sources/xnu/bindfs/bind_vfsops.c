@@ -225,6 +225,8 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
 	vfs_setfsprivate(mp, xmp);
 	vfs_getnewfsid(mp);
 	vfs_setlocklocal(mp);
+	/* Paths from file IDs (fsgetpath, volfs): mount_lookupby_volfsid only finds a mount that says it can. See bindfs_vget. */
+	mp->mnt_kern_flag |= MNTK_PATH_FROM_ID;
 
 	/* fill in the stat block */
 	sp = vfs_statfs(mp);

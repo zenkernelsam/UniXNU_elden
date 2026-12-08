@@ -6,6 +6,11 @@
 #include "EldenRebootOwnership.h"
 #include <sys/reboot.h>
 extern "C" int reboot_kernel(int,char *);
+extern "C" void *proc_find(int pid) __attribute__((weak_import));
+extern "C" int proc_rele(void *p) __attribute__((weak_import));
+extern "C" void psignal(void *p,int signum) __attribute__((weak_import));
+extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern "C" kern_return_t DebuggerXCallEnter(boolean_t proceed_on_sync_failure,bool is_stackshot) __attribute__((weak_import));
 extern "C" int elden_pd_bootstrap_request_stop(void) __attribute__((weak_import));
 extern "C" int elden_dc_noop_request_stop(void) __attribute__((weak_import));
 extern "C" int elden_dc_native_request_stop(void) __attribute__((weak_import));
@@ -92,6 +97,9 @@ static __attribute__((noreturn)) void eldenSdamResetNow(void){
 extern "C" int elden_recovery_armed(void){
   return __atomic_load_n(&gEldenSdam.armed,__ATOMIC_ACQUIRE)==1;
 }
+extern "C" int elden_reboot_in_progress(void){
+  return __atomic_load_n(&gEldenRpcState,__ATOMIC_ACQUIRE)>=2;
+}
 extern "C" int elden_recovery_rpc_ready(void){
   bool dataQualified=native_owner_data_seed_size==536870912ULL&&native_data_persist_state==0;
 #if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE
@@ -146,8 +154,22 @@ static void eldenShutdownPersistentData(void){
   (void)elden_data_reboot_fence();
 }
 #endif
+static void eldenQuiesceUserspace(void){
+  // Match XNU proc_shutdown() step 1 without its 26s msleep timeout or /var/log writes:
+  // signal PID 1 (launchd) with SIGTERM (15) so KeepAlive daemons stop respawning before
+  // WCN/BT teardown and persistent bindfs/APFS unmount.
+  if(proc_find && psignal && proc_rele){
+    void *initp=proc_find(1);
+    if(initp){
+      psignal(initp,15);
+      (void)proc_rele(initp);
+      eldenSdamLog("\nELDEN_RPC QUIESCE init=SIGTERM\n");
+    }
+  }
+}
 static void eldenRecoveryShutdown(void){
   __atomic_store_n(&gEldenRpcHoldLogs,0,__ATOMIC_RELEASE);
+  eldenQuiesceUserspace();
   if(elden_wcn_request_stop){
     int stopped=elden_wcn_request_stop();
     eldenSdamLog(stopped?"\nELDEN_WCN RPC stop=1; radio/UART stopped, boot-shared votes retained\n":
@@ -272,6 +294,10 @@ extern "C" void elden_rpc_halt(void){
     for(;;){elden_usb_panic_drain();IODelay(1000);} // do not fall through to PE reset
   }
 #endif
+  // Park peer SMP cores before draining USB CDC so userspace threads cannot
+  // page-fault against stopped disk3/disk5 during the 100ms drain window.
+  (void)ml_set_interrupts_enabled(FALSE);
+  if(DebuggerXCallEnter)(void)DebuggerXCallEnter(TRUE,false);
   for(unsigned i=0;i<100;i++){elden_usb_panic_drain();IODelay(1000);}
   eldenSdamResetNow();
 }

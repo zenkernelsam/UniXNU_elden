@@ -31,7 +31,22 @@ def service():
     replace('case kSelWrapKey: rc = wrapKey(args); break;','case kSelWrapKey: if (native_aks_key_operations_enabled()) rc = wrapKey(args); break;')
     replace('case kSelUnwrapKey: rc = unwrapKey(args); break;','case kSelUnwrapKey: if (native_aks_key_operations_enabled()) rc = unwrapKey(args); break;')
     replace('case kSelBagUuid: rc = bagUuid(args); break;','case kSelBagUuid: if (native_aks_key_operations_enabled()) rc = bagUuid(args); break;')
+    replace('constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;',
+            'constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;\n'
+            'constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;\n'
+            'constexpr uint32_t kSelLockDevice = 8, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelRemotePeerState = 57, kSelBakGetBeacon = 135;')
+    replace('case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:',
+            'case 0: case 4: case 5: case kSelLockDevice: case 9: case 12: case 13: case 26: case 27: case kSelLockDeviceNow: case 55: case 101: case 102: case kSelCacheFlow:')
     replace('case kSelGeneration:\n','case kSelGeneration:\n            if (!native_aks_key_operations_enabled()) break;\n')
+    replace('        default: break;',
+            '        case kSelGetConfiguration:\n'
+            '            rc = (args->scalarInputCount == 1 && args->scalarOutputCount == 0) ? kAksNotFound : kIOReturnBadArgument;\n'
+            '            break;\n'
+            '        case kSelRemotePeerState:\n'
+            '        case kSelBakGetBeacon:\n'
+            '            rc = (args->scalarInputCount == 2 && args->scalarOutputCount == 0) ? kAksNotFound : kIOReturnBadArgument;\n'
+            '            break;\n'
+            '        default: break;')
     replace('!setProperty("KeyOperationsAvailable", true)','!setProperty("KeyOperationsAvailable", native_aks_key_operations_enabled())')
     return text.encode()
 
@@ -59,7 +74,7 @@ extern "C" size_t native_aks_device_id(uint8_t *out,size_t capacity){
         unsigned k=__atomic_add_fetch(&keyCalls,1,__ATOMIC_RELAXED);
         if(k<=32){char keyline[120];snprintf(keyline,sizeof(keyline),"\\nELDEN_KEY_OPERATION call=%u selector=%u result=%x\\n",k,selector,(unsigned)result);say(keyline);}
     }
-    if(result!=0){
+    if(result!=0 && result!=(int32_t)0xe00002f0){
         unsigned e=__atomic_add_fetch(&errCalls,1,__ATOMIC_RELAXED);
         if(e<=64){char errline[120];snprintf(errline,sizeof(errline),"\\nELDEN_KEY_ERR err=%u call=%u selector=%u result=%x\\n",e,n,selector,(unsigned)result);say(errline);}
     }

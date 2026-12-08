@@ -97,11 +97,16 @@ AUDIT_NAME = "audit-stage7-fullstack-13p822g-m2v-pr84-wave28v-bt-batt-kbd.json"
 TITLE = "FullStack-13.822G-M2V-PR84-Wave28v (BT+Batt+Kbd)"
 
 BLUETOOTHD_OWNER_LAUNCH_V_C = r'''
+extern int elden_reboot_in_progress(void) __attribute__((weak_import));
 static int elden_bluetoothd_owner_launch(proc_t p,struct image_params *imgp,int error,os_reason_t reason)
 {
     if(!p || !imgp || !imgp->ip_vp)return 0;
     char path[MAXPATHLEN];int length=sizeof(path);
     if(vn_getpath(imgp->ip_vp,path,&length) || strcmp(path,"/usr/sbin/bluetoothd"))return 0;
+    if(elden_reboot_in_progress && elden_reboot_in_progress()){
+        printf("ELDEN_BTD_OWNER_LAUNCH refused pid=%d reason=shutdown\n",proc_pid(p));
+        return 0;
+    }
     if(error!=EPERM || !reason || reason->osr_namespace!=OS_REASON_CODESIGNING ||
        reason->osr_code!=CODESIGNING_EXIT_REASON_LAUNCH_CONSTRAINT_VIOLATION)return 0;
     int lt=(imgp->ip_px_sa)?((struct _posix_spawnattr *)imgp->ip_px_sa)->psa_launch_type:-1;

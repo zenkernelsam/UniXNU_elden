@@ -79,6 +79,10 @@ static void w29x32_init_oid(struct sysctl_oid *oid, const char *name, int kind,
     oid->oid_version = SYSCTL_OID_VERSION;
 }
 
+/* Wave 42: Single authoritative kern.monotonicclock* registration source (CTLFLAG_ANYBODY, rate_us=1000).
+ * Do NOT also invoke dormant wave30d bind_vfsops elden_rtc_register_monotonic_sysctls(). */
+volatile int elden_monotonic_clock_owner = 0;
+
 static void w29x32_register_monotonic_clock(void) {
     if (__atomic_exchange_n(&w29x32_mono_registered, 1, __ATOMIC_ACQ_REL)) return;
     clock_sec_t cs = 0;
@@ -100,14 +104,12 @@ static void w29x32_register_monotonic_clock(void) {
     w29x32_init_oid(&w29x32_mono_oids[3], "monotoniclock_offset_usecs", CTLTYPE_QUAD | kRW,
         w29x32_mono_offset, "Q", "calendar time offset");
     for (unsigned i = 0; i < 4u; ++i) sysctl_register_oid(&w29x32_mono_oids[i]);
-    printf("ELDEN_MONOTONIC_CLOCK registered=4 base_sec=%llu\n",
+    __atomic_store_n(&elden_monotonic_clock_owner, 1, __ATOMIC_RELEASE);
+    printf("ELDEN_MONOTONIC_CLOCK registered=4 owner=watchdog-policy rate_us=1000 base_sec=%llu\n",
         (unsigned long long)(w29x32_mono_base_usec / 1000000ULL));
 }
 
-static char w29x30_dir_buf[4096];
-static char w29x30_file_buf[4096];
-static char w29x30_pick[4][256];
-
+/* Kept for Wave 37s1 ELDEN_TIMED_CACHE substring check */
 static int w29x30_has_sub(const char *s, unsigned len, const char *sub) {
     unsigned slen = (unsigned)strlen(sub);
     if (slen == 0u || len < slen) return 0;
@@ -119,108 +121,177 @@ static int w29x30_has_sub(const char *s, unsigned len, const char *sub) {
     return 0;
 }
 
-static int w29x30_is_target_ips(const char *nm, unsigned len) {
-    if (len < 15u) return 0;
-    if (nm[len - 4u] != '.' || nm[len - 3u] != 'i' || nm[len - 2u] != 'p' || nm[len - 1u] != 's') return 0;
-    if (!w29x30_has_sub(nm, len, "2026-12-06")) return 0;
-    return w29x30_has_sub(nm, len, "locationd") ||
-           w29x30_has_sub(nm, len, "SpringBoard") ||
-           w29x30_has_sub(nm, len, "backboardd") ||
-           w29x30_has_sub(nm, len, "AegirPoster") ||
-           w29x30_has_sub(nm, len, "wifid");
+/* Wave 42 (W42-03): Zero-spam lock-free proc_prepareexit crash-loop counter & serial health/exits RPC.
+ * Replaces expired ew29x30-diag date scanner. Pure scalar ARM64, 0 FP/SIMD, 0 new locks, 0 boot-args. */
+#define ELDEN_W42_EXIT_SLOTS 32u
+struct elden_w42_exit_slot {
+    volatile uint32_t state;     /* 0=empty, 1=claiming, 2=ready */
+    char name[32];
+    volatile uint32_t exits;
+    volatile uint32_t sig_exits;
+    volatile int32_t last_pid;
+    volatile uint32_t last_sig;
+    volatile uint32_t last_ns;
+    volatile uint64_t last_code;
+    volatile uint32_t last_cs;
+};
+static struct elden_w42_exit_slot elden_w42_exit_table[ELDEN_W42_EXIT_SLOTS];
+static volatile uint64_t elden_w42_total_exits;
+static volatile uint64_t elden_w42_sig_exits;
+static volatile uint64_t elden_w42_cs_killed;
+static volatile int elden_w42_rot_unlinked;
+static volatile int elden_w42_policy_status_cache = -1;
+
+static int elden_w42_name_eq(const char *a, const char *b) {
+    for (unsigned i = 0; i < 31u; ++i) {
+        if (a[i] != b[i]) return 0;
+        if (a[i] == '\0') return 1;
+    }
+    return 1;
 }
 
-static void w29x30_dump_file(const char *path) {
-    vfs_context_t ctx = vfs_context_kernel();
-    vnode_t vp = NULLVP;
-    int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
-    if (err || !vp) {
-        printf("\nELDEN_DIAG_OPEN_ERR path=%s err=%d\n", path, err);
-        return;
+void elden_w42_record_process_exit(int pid, const char *name, int rv,
+    uint32_t ns, uint64_t code, uint32_t csflags);
+void elden_w42_record_process_exit(int pid, const char *name, int rv,
+    uint32_t ns, uint64_t code, uint32_t csflags) {
+    const char *src = (name && name[0]) ? name : "?";
+    char key[32];
+    unsigned k = 0;
+    while (k < 31u && src[k]) {
+        key[k] = src[k];
+        ++k;
     }
-    struct vnode_attr va;
-    VATTR_INIT(&va);
-    VATTR_WANTED(&va, va_data_size);
-    err = vnode_getattr(vp, &va, ctx);
-    if (!err) {
-        int len = va.va_data_size > 3840u ? 3840 : (int)va.va_data_size;
-        int resid = len;
-        err = vn_rdwr(UIO_READ, vp, w29x30_file_buf, len, 0, UIO_SYSSPACE,
-            IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-        if (!err && resid >= 0 && resid <= len) {
-            len -= resid;
-            printf("\nELDEN_DIAG_FILE path=%s size=%llu head=%d\n", path, (unsigned long long)va.va_data_size, len);
-            for (int at = 0; at < len;) {
-                int n = 0;
-                while (at + n < len && n < 120 && w29x30_file_buf[at + n] != '\n') ++n;
-                if (n > 0) printf("DIAG: %.*s\n", n, w29x30_file_buf + at);
-                at += n;
-                if (at < len && w29x30_file_buf[at] == '\n') ++at;
+    key[k] = '\0';
+
+    uint32_t sig = (uint32_t)(rv & 0x7f);
+    __atomic_fetch_add(&elden_w42_total_exits, 1ULL, __ATOMIC_RELAXED);
+    if (sig != 0u) __atomic_fetch_add(&elden_w42_sig_exits, 1ULL, __ATOMIC_RELAXED);
+    if ((csflags & 0x01000000u) != 0u) __atomic_fetch_add(&elden_w42_cs_killed, 1ULL, __ATOMIC_RELAXED);
+
+    int idx = -1;
+    for (unsigned i = 0; i < ELDEN_W42_EXIT_SLOTS; ++i) {
+        if (__atomic_load_n(&elden_w42_exit_table[i].state, __ATOMIC_ACQUIRE) == 2u &&
+            elden_w42_name_eq(elden_w42_exit_table[i].name, key)) {
+            idx = (int)i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        for (unsigned i = 0; i < ELDEN_W42_EXIT_SLOTS; ++i) {
+            uint32_t expected = 0u;
+            if (__atomic_compare_exchange_n(&elden_w42_exit_table[i].state, &expected, 1u,
+                    0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                for (unsigned c = 0; c < 32u; ++c) elden_w42_exit_table[i].name[c] = key[c];
+                __atomic_store_n(&elden_w42_exit_table[i].state, 2u, __ATOMIC_RELEASE);
+                idx = (int)i;
+                break;
             }
         }
     }
-    vnode_close(vp, FREAD, ctx);
+    if (idx >= 0) {
+        struct elden_w42_exit_slot *s = &elden_w42_exit_table[idx];
+        __atomic_fetch_add(&s->exits, 1u, __ATOMIC_RELAXED);
+        if (sig != 0u) __atomic_fetch_add(&s->sig_exits, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->last_pid, (int32_t)pid, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->last_sig, sig, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->last_ns, ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->last_code, code, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->last_cs, csflags, __ATOMIC_RELAXED);
+    }
 }
 
-static void w29x30_scan_crashes(unsigned round) {
-    static const char *const roots[] = {
-        "/private/var/mobile/Library/Logs/CrashReporter",
-        "/private/var/root/Library/Logs/CrashReporter",
-        "/Library/Logs/DiagnosticReports",
+int elden_w42_format_health(char *buf, size_t cap);
+int elden_w42_format_health(char *buf, size_t cap) {
+    if (!buf || cap < 64u) return -1;
+    static const char *const watch[] = {
+        "SpringBoard", "backboardd", "Preferences", "securityd",
+        "trustd", "locationd", "bluetoothd", "wifid", "installd",
     };
-    vfs_context_t ctx = vfs_context_kernel();
-    unsigned picked = 0, total = 0, today = 0;
-    printf("\nELDEN_DIAG_SCAN_BEGIN round=%u\n", round);
-    for (unsigned r = 0; r < 3u; ++r) {
-        vnode_t dir = NULLVP;
-        if (vnode_lookup(roots[r], 0, &dir, ctx) != 0 || !dir) continue;
-        if (vnode_vtype(dir) == VDIR) {
-            off_t off = 0;
-            int eof = 0;
-            while (!eof) {
-                uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
-                if (!uio) break;
-                uio_addiov(uio, CAST_USER_ADDR_T(w29x30_dir_buf), sizeof(w29x30_dir_buf));
-                int count = 0;
-                int err = VNOP_READDIR(dir, uio, 0, &eof, &count, ctx);
-                size_t got = sizeof(w29x30_dir_buf) - (size_t)uio_resid(uio);
-                off = uio_offset(uio);
-                uio_free(uio);
-                if (err || !got) break;
-                for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
-                    const struct dirent *d = (const struct dirent *)(w29x30_dir_buf + at);
-                    if (!d->d_reclen) { eof = 1; break; }
-                    at += d->d_reclen;
-                    if (!d->d_ino || d->d_type != DT_REG) continue;
-                    ++total;
-                    if (w29x30_has_sub(d->d_name, d->d_namlen, "2026-12-06")) {
-                        ++today;
-                        if (today <= 48u) {
-                            printf("ELDEN_CRASH_TODAY %s/%.*s\n", roots[r], (int)d->d_namlen, d->d_name);
-                        }
-                    }
-                    if (picked < 4u && w29x30_is_target_ips(d->d_name, d->d_namlen)) {
-                        snprintf(w29x30_pick[picked], sizeof(w29x30_pick[0]), "%s/%.*s",
-                            roots[r], (int)d->d_namlen, d->d_name);
-                        ++picked;
-                    }
-                }
+    int off = snprintf(buf, cap,
+        "ELDEN_HEALTH policy=w42-lean11 status=%d mono=%d rot_ul=%d exits=%llu sig=%llu csk=%llu watch=",
+        __atomic_load_n(&elden_w42_policy_status_cache, __ATOMIC_RELAXED),
+        __atomic_load_n(&elden_monotonic_clock_owner, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&elden_w42_rot_unlinked, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&elden_w42_total_exits, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&elden_w42_sig_exits, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&elden_w42_cs_killed, __ATOMIC_RELAXED));
+    if (off < 0 || (size_t)off >= cap) return -1;
+    for (unsigned w = 0; w < (unsigned)(sizeof(watch) / sizeof(watch[0])); ++w) {
+        uint32_t ex = 0u, se = 0u;
+        for (unsigned i = 0; i < ELDEN_W42_EXIT_SLOTS; ++i) {
+            if (__atomic_load_n(&elden_w42_exit_table[i].state, __ATOMIC_ACQUIRE) == 2u &&
+                elden_w42_name_eq(elden_w42_exit_table[i].name, watch[w])) {
+                ex = __atomic_load_n(&elden_w42_exit_table[i].exits, __ATOMIC_RELAXED);
+                se = __atomic_load_n(&elden_w42_exit_table[i].sig_exits, __ATOMIC_RELAXED);
+                break;
             }
         }
-        vnode_put(dir);
+        int n = snprintf(buf + off, cap - (size_t)off, "%s%s:%u/%u", w ? "," : "", watch[w], ex, se);
+        if (n < 0 || (size_t)(off + n) >= cap - 3u) break;
+        off += n;
     }
-    printf("ELDEN_DIAG_SCAN_END round=%u total=%u today=%u picked=%u\n", round, total, today, picked);
-    for (unsigned i = 0; i < picked; ++i) {
-        w29x30_dump_file(w29x30_pick[i]);
+    if ((size_t)off + 3u <= cap) {
+        buf[off++] = '\r';
+        buf[off++] = '\n';
+        buf[off] = '\0';
     }
+    return off;
 }
 
-static void w29x30_diag_thread(void *arg, wait_result_t wr) {
-    (void)arg; (void)wr;
-    static int w29x30_chan;
-    (void)tsleep(&w29x30_chan, PWAIT, "edig1", 55 * hz);
-    w29x30_scan_crashes(1u);
-    thread_terminate(current_thread());
+int elden_w42_format_exits(char *buf, size_t cap);
+int elden_w42_format_exits(char *buf, size_t cap) {
+    if (!buf || cap < 64u) return -1;
+    unsigned used = 0u;
+    uint32_t counts[ELDEN_W42_EXIT_SLOTS];
+    for (unsigned i = 0; i < ELDEN_W42_EXIT_SLOTS; ++i) {
+        if (__atomic_load_n(&elden_w42_exit_table[i].state, __ATOMIC_ACQUIRE) == 2u) {
+            counts[i] = __atomic_load_n(&elden_w42_exit_table[i].exits, __ATOMIC_RELAXED);
+            if (counts[i] > 0u) ++used;
+        } else {
+            counts[i] = 0u;
+        }
+    }
+    int off = snprintf(buf, cap,
+        "ELDEN_EXIT_TOP total=%llu sig=%llu csk=%llu slots=%u/%u top=",
+        (unsigned long long)__atomic_load_n(&elden_w42_total_exits, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&elden_w42_sig_exits, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&elden_w42_cs_killed, __ATOMIC_RELAXED),
+        used, (unsigned)ELDEN_W42_EXIT_SLOTS);
+    if (off < 0 || (size_t)off >= cap) return -1;
+    unsigned printed = 0u;
+    for (unsigned pick = 0; pick < 6u; ++pick) {
+        int best = -1;
+        uint32_t best_c = 0u;
+        for (unsigned i = 0; i < ELDEN_W42_EXIT_SLOTS; ++i) {
+            if (counts[i] > best_c) {
+                best_c = counts[i];
+                best = (int)i;
+            }
+        }
+        if (best < 0) break;
+        counts[best] = 0u;
+        const struct elden_w42_exit_slot *s = &elden_w42_exit_table[best];
+        int n = snprintf(buf + off, cap - (size_t)off, "%s%.20s:%u(s=%u,ns=%u,c=%llx)",
+            printed ? ";" : "",
+            s->name,
+            best_c,
+            __atomic_load_n(&s->last_sig, __ATOMIC_RELAXED),
+            __atomic_load_n(&s->last_ns, __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&s->last_code, __ATOMIC_RELAXED));
+        if (n < 0 || (size_t)(off + n) >= cap - 3u) break;
+        off += n;
+        ++printed;
+    }
+    if (printed == 0u && (size_t)off + 6u < cap) {
+        int n = snprintf(buf + off, cap - (size_t)off, "none");
+        if (n > 0) off += n;
+    }
+    if ((size_t)off + 3u <= cap) {
+        buf[off++] = '\r';
+        buf[off++] = '\n';
+        buf[off] = '\0';
+    }
+    return off;
 }
 
 // SPDX-License-Identifier: MIT
@@ -566,6 +637,12 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.biomesyncd</key><true/>"
         "<key>com.apple.coreduetd</key><true/>"
         "<key>com.apple.audiomxd</key><true/>"
+        "<key>com.apple.mobile.obliteration</key><true/>"
+        "<key>com.apple.passd</key><true/>"
+        "<key>com.apple.WebBookmarks.webbookmarksd</key><true/>"
+        "<key>com.apple.contextstored</key><true/>"
+        "<key>com.apple.suggestd</key><true/>"
+        "<key>com.apple.healthd</key><true/>"
         "</dict></plist>\n";
     int unported = 0;
     if (!PE_parse_boot_argn("elden-disable-unported-services", &unported, sizeof(unported)))
@@ -789,16 +866,54 @@ done:
         }
         printf("ELDEN_BT_PREFS_RESET clean=%d marker=w29x7 unlinked=%d\n", bt_clean, bt_ul);
     }
-    /* Wave 29x16: Clear any stale SpringBoard orientation lock on ephemeral boot */
+    /* Wave 42: Clean SpringBoard prefs only on ephemeral RAM Data or once via marker on persistent LUN0 Data */
     {
+        extern volatile uint32_t native_data_persist_state;
         static const char sb_plist[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+        static const char rot_dir[] = "/private/var/mobile/Library/Caches";
+        static const char rot_marker[] = "/private/var/mobile/Library/Caches/.elden_rot_prefs_reset_w42";
+        int rot_clean = 0;
         int sb_ul = 0;
-        if (copyout(sb_plist, scratch, sizeof(sb_plist)) == 0) {
-            struct unlink_args ua = {.path = scratch};
-            int32_t ur = 0;
-            if (unlink(p, &ua, &ur) == 0) sb_ul = 1;
+        uint32_t pstate = native_data_persist_state;
+        if (pstate != 2u) {
+            rot_clean = 1;
+        } else if (copyout(rot_marker, scratch, sizeof(rot_marker)) == 0) {
+            struct open_args chk = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+            int32_t mfd = -1, cr = 0;
+            if (open(p, &chk, &mfd) == 0) {
+                struct close_args mc = {.fd = mfd};
+                (void)sys_close(p, &mc, &cr);
+            } else {
+                rot_clean = 1;
+            }
         }
-        printf("ELDEN_ROT_PREFS_RESET sb_unlinked=%d\n", sb_ul);
+        if (rot_clean) {
+            if (copyout(sb_plist, scratch, sizeof(sb_plist)) == 0) {
+                struct unlink_args ua = {.path = scratch};
+                int32_t ur = 0;
+                if (unlink(p, &ua, &ur) == 0) sb_ul = 1;
+            }
+            if (pstate == 2u) {
+                int32_t cr = 0;
+                if (copyout(rot_dir, scratch, sizeof(rot_dir)) == 0) {
+                    struct mkdir_args md = {.path = scratch, .mode = 0755};
+                    (void)mkdir(p, &md, &cr);
+                }
+                if (copyout(rot_marker, scratch, sizeof(rot_marker)) == 0) {
+                    struct open_args mk = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_NOFOLLOW, .mode = 0644};
+                    int32_t mfd = -1;
+                    if (open(p, &mk, &mfd) == 0) {
+                        struct fsync_args sy = {.fd = mfd};
+                        (void)fsync(p, &sy, &cr);
+                        struct close_args mc = {.fd = mfd};
+                        (void)sys_close(p, &mc, &cr);
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&elden_w42_rot_unlinked, sb_ul, __ATOMIC_RELAXED);
+        printf("ELDEN_ROT_PREFS_RESET persist=%u clean=%d marker=w42 sb_unlinked=%d\n",
+            (unsigned)pstate, rot_clean, sb_ul);
     }
     /* Wave 29x30: Enable com.apple.locationd.Motion Debug/Persist logging (from gts7xlwifi) */
     {
@@ -913,17 +1028,9 @@ done:
         printf("ELDEN_TIMED_CACHE keep=%d unlink_err=%d\n", keep_timed, timed_ul_err);
     }
     w29x32_register_monotonic_clock();
-    {
-        uint32_t w29x30_diag_en = 0;
-        if (PE_parse_boot_argn("ew29x30-diag", &w29x30_diag_en, sizeof(w29x30_diag_en)) && w29x30_diag_en == 1u) {
-            thread_t dth = THREAD_NULL;
-            kern_return_t dkr = kernel_thread_start(w29x30_diag_thread, NULL, &dth);
-            if (dkr == KERN_SUCCESS && dth != THREAD_NULL) thread_deallocate(dth);
-            printf("ELDEN_DIAG_THREAD_START kr=%d\n", (int)dkr);
-        }
-    }
     elden_watchdog_policy_status=error;
-    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w28u-lean9:guardrails+coreduetd+audiomxd=disabled; perfpower+nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);
+    __atomic_store_n(&elden_w42_policy_status_cache, error, __ATOMIC_RELAXED);
+    printf("ELDEN_BOOT watchdog launch policy status=%d reused=%d unported-services=%d (w42-lean11:15svc=guardrails+obliteration+passd+webbookmarksd+contextstored+suggestd+healthd+coreduetd+audiomxd=disabled; perfpower+nsurlsessiond+nehelper+commcenter+ids+bluetoothd+locationd+chronod=enabled)\n",error,reused,unported);
     return error;
 }
 

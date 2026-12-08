@@ -14,6 +14,8 @@ processor_t thread_bind(processor_t);
 int elden_charge_policy_request(unsigned) __attribute__((weak_import));
 unsigned elden_charge_policy_ready(void) __attribute__((weak_import));
 uint64_t elden_charge_policy_public_state(void) __attribute__((weak_import));
+int elden_w42_format_health(char *buf, size_t cap) __attribute__((weak_import));
+int elden_w42_format_exits(char *buf, size_t cap) __attribute__((weak_import));
 vm_size_t ml_nofault_copy(vm_offset_t virtsrc, vm_offset_t virtdst, vm_size_t size);
 #if defined(ELDEN_OWNER_STARTUP) && ELDEN_OWNER_STARTUP
 extern volatile int native_owner_cache_status, native_owner_data_status, elden_init_exec_accepted;
@@ -378,6 +380,26 @@ static void eldenUsbCommand() {
         if(rc<=0){char err[96];snprintf(err,sizeof(err),"ELDEN ERR frame-roi rejected rc=%d\r\n",rc);eldenUsbReply(err);}
         else {char ack[160];snprintf(ack,sizeof(ack),"ELDEN ACK FRAME_ROI session=%s id=%d x=%u y=%u w=%u h=%u; queued\r\n",gEldenUsb.session,rc,x,y,w,h);eldenUsbReply(ack);}
       }
+    }
+  } else if(!strncmp(gEldenUsb.command,"health ",7)) {
+    if(strlen(gEldenUsb.command)!=23||strlen(gEldenUsb.session)!=16||strcmp(gEldenUsb.command+7,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR health session mismatch\r\n");
+    else if(!elden_w42_format_health)
+      eldenUsbReply("ELDEN ERR health unavailable\r\n");
+    else {
+      char out[512];
+      if(elden_w42_format_health(out,sizeof(out))>0)eldenUsbReply(out);
+      else eldenUsbReply("ELDEN ERR health format failed\r\n");
+    }
+  } else if(!strncmp(gEldenUsb.command,"exits ",6)) {
+    if(strlen(gEldenUsb.command)!=22||strlen(gEldenUsb.session)!=16||strcmp(gEldenUsb.command+6,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR exits session mismatch\r\n");
+    else if(!elden_w42_format_exits)
+      eldenUsbReply("ELDEN ERR exits unavailable\r\n");
+    else {
+      char out[512];
+      if(elden_w42_format_exits(out,sizeof(out))>0)eldenUsbReply(out);
+      else eldenUsbReply("ELDEN ERR exits format failed\r\n");
     }
   } else if(!strncmp(gEldenUsb.command,"read ",5)) {
     const size_t length=strlen(gEldenUsb.command);

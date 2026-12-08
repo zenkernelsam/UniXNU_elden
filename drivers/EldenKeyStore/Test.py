@@ -26,6 +26,7 @@ def main():
     change('static bool haveIdentity = true;', 'static bool haveIdentity = true;\nstatic bool oversizedIdentity = false, otherIdentity = false;')
     change('    return 8;\n}', '    if (otherIdentity) out[0] ^= 0x80;\n    return oversizedIdentity ? 33 : 8;\n}')
     change('if (b != 0x81 || i >= n) return false; l = p[i++]; return true; };', 'if (b != 0x81 || i >= n) { return false; } l = p[i++]; return true; };')
+    change('for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {', 'for (uint32_t sel : {1u, 2u, 3u, 6u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {')
     marker='    assert(client->clientClose() == kIOReturnSuccess'
     extra=r'''
     // Elden mode1 must not advertise/perform key operations. Existing state queries remain.
@@ -61,6 +62,23 @@ def main():
     w.structureOutputDescriptor=nullptr;
     assert(client->externalMethod(10,&w)==(IOReturn)0xe00002c7);
     enabled=true;
+    // Wave 42 read-only / no-op AKS selectors {8, 31, 32, 57, 135}: truthful no-passcode/no-SEP answers.
+    for (uint32_t sel : {8u, 32u}) {
+        uint64_t lout[1] = {99}; IOExternalMethodArguments la{sin, 1, lout, 1, nullptr, 0};
+        assert(client->externalMethod(sel, &la) == kIOReturnSuccess && la.scalarOutputCount == 0);
+    }
+    {
+        IOExternalMethodArguments cfgOk{sin, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(31, &cfgOk) == (IOReturn)0xe00002f0);
+        IOExternalMethodArguments cfgBad{sin, 2, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(31, &cfgBad) == kIOReturnBadArgument);
+    }
+    for (uint32_t sel : {57u, 135u}) {
+        IOExternalMethodArguments ok2{sin, 2, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(sel, &ok2) == (IOReturn)0xe00002f0);
+        IOExternalMethodArguments bad1{sin, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(sel, &bad1) == kIOReturnBadArgument);
+    }
 '''
     change(marker,extra+marker)
     change('["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",','["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",')

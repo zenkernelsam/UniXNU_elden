@@ -31,7 +31,7 @@ def control_request(value,session):
     if value['session']!=session:
         raise ValueError('wrong session')
     cmd=value['command']
-    if cmd in ('home','tap-settings','swipe-up','fastboot','frame'):
+    if cmd in ('home','tap-settings','swipe-up','fastboot','frame','health','exits'):
         if set(value)!={'id','session','command'}:
             raise ValueError('control request must contain id, session, command only')
         return value['id'],cmd,(cmd+' '+session+'\n').encode('ascii')

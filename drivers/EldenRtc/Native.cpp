@@ -222,7 +222,7 @@ static int prepare(){
     mono_unlock();
     if(mrc==0&&!monoRegistered){
         monoRegistered=1;
-        IOLog("ELDEN_RTC monotonic-sysctl ok=1 usecs=%llu ticks=%llu rate_us=1000000 write_back_pmic=%u\n",
+        IOLog("ELDEN_RTC monotonic-backing ok=1 usecs=%llu ticks=%llu rate_us=1000 owner=watchdog-policy write_back_pmic=%u\n",
               (unsigned long long)probeUs,(unsigned long long)probeTicks,(unsigned)mono.write_back_pmic);
     }
     if(!nvramReady){
