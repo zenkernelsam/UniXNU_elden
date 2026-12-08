@@ -158,6 +158,34 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     void *turned=nullptr;uint64_t turnedBytes=0;
     uint64_t rotateCopyCount=0;
+    IOService *backlightSvc=nullptr;
+    bool hasPresentedFrame=false;
+    bool backlightBlanked=false;
+    void notifyBacklightDisplay(bool on) {
+        if(!on && !hasPresentedFrame)return;
+        if(!backlightSvc) {
+            OSDictionary *matching=IOService::serviceMatching("AppleARMBacklight");
+            if(matching) {
+                OSIterator *iter=IOService::getMatchingServices(matching);
+                if(iter) {
+                    if(IOService *svc=OSDynamicCast(IOService,iter->getNextObject())) {
+                        svc->retain();
+                        backlightSvc=svc;
+                    }
+                    iter->release();
+                }
+                matching->release();
+            }
+        }
+        if(!backlightSvc)return;
+        if(backlightSvc->isInactive()) {
+            OSSafeReleaseNULL(backlightSvc);
+            return;
+        }
+        backlightBlanked=!on;
+        backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
+            reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
+    }
     void releaseTurned() {if(turned){IOFreeAligned(turned,(vm_size_t)turnedBytes);turned=nullptr;turnedBytes=0;}}
     bool primary=false;
     bool logicalPM=false;
@@ -761,11 +789,12 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {mdpLineWaiter.stop();stopPllAndFence();stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {mdpLineWaiter.stop();stopPllAndFence();stopVsync();OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;if(logicalPM){PMstop();logicalPM=false;}primary=false;releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
         mdpLineWaiter.stop();
         stopPllAndFence();
+        OSSafeReleaseNULL(backlightSvc);hasPresentedFrame=false;backlightBlanked=false;
         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
         if(logicalPM){PMstop();logicalPM=false;}
         primary=false;IOMobileFramebufferLegacy::stop(provider);releaseTurned();dropSources();OSSafeReleaseNULL(bootMapping);
@@ -827,8 +856,10 @@ public:
         if(ordinal==0) {
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
             dropSources();
-        } else if(dispPacingReady) {
-            elden_disp_flip_resume(&dispFlipFsm);
+            notifyBacklightDisplay(false);
+        } else {
+            if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
+            if(backlightBlanked)notifyBacklightDisplay(true);
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
     }
@@ -907,6 +938,8 @@ public:
                 logPacingStats("present");
         }
         transferred=true;
+        hasPresentedFrame=true;
+        if(backlightBlanked)notifyBacklightDisplay(true);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
@@ -952,6 +985,7 @@ public:
             __asm__ volatile("dsb sy" ::: "memory");
             shadowValid=false;
             transferred=true;
+            notifyBacklightDisplay(false);
             native_legacy_frame_observed(1,0,0,0,0,0);
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
@@ -1166,6 +1200,8 @@ public:
             (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
         }
         transferred=true;
+        hasPresentedFrame=true;
+        if(backlightBlanked)notifyBacklightDisplay(true);
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
@@ -1193,11 +1229,13 @@ public:
             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
             // (the next one takes the CPU copy).
             gpuRetired=false;
-            if(status==0)native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
+            if(status==0){hasPresentedFrame=true;if(backlightBlanked)notifyBacklightDisplay(true);native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);}
             else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;}
             transferred=false;kickSwapQueue();return;
         }
         if(status==0) {
+            hasPresentedFrame=true;
+            if(backlightBlanked)notifyBacklightDisplay(true);
             native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
             finishTransfer(request,true);return;
         }
