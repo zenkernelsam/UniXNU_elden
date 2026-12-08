@@ -40,4 +40,86 @@ def prepare(c_bytes, h_bytes):
     header=header.replace('    uint32_t pending;','    uint16_t pending_opcode;\n    uint32_t pending;')
     if hashlib.sha256(header.encode()).hexdigest()!='762c5dd0335f2c062ba1a191868ddce597280793da0eb1a148a5f76f73f91c24':
         raise ValueError('Derived bridge header differs')
-    return complete(text.encode()),header.encode()
+    c_out=complete(text.encode()).decode('utf-8')
+    def replace_ibs(old,new):
+        nonlocal c_out
+        if c_out.count(old)!=1:raise ValueError('Bridge IBS edit is ambiguous: '+old[:80])
+        c_out=c_out.replace(old,new,1)
+    replace_ibs(
+        '        b->up_at = b->active_at = now;',
+        '        b->up_at = b->active_at = now;\n'
+        '        if (b->ibs.sleep_enabled) { b->ibs.tx = PbIbsAwake; b->ibs.idle_at = now + PbIbsIdleMs; }')
+    replace_ibs(
+        '    if (bytes) {\n'
+        '        ring_drop(&b->to_uart, bytes);\n'
+        '        io->wake_room(io->ctx);\n'
+        '    }\n'
+        '    unlock(b);\n'
+        '    if (bytes) {\n'
+        '        /* 这里写的时候不取串口：单线程，靠 RFR 硬件流控顶住，一包在 8 Mbps 下不到 1.5 ms */\n'
+        '        const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);\n'
+        '        const uint64_t now = now_ms(b);\n'
+        '        lock(b);\n'
+        '        if (rc) trip(b, PbGuardWrite);\n'
+        '        else after_write(b, now);\n'
+        '        unlock(b);\n'
+        '        moved = 1;\n'
+        '    }',
+        '    uint8_t ibs_tx_byte = 0;\n'
+        '    if (bytes && b->ibs.sleep_enabled) {\n'
+        '        const unsigned act = pb_ibs_want_tx(&b->ibs, now_ms(b));\n'
+        '        if (!(act & PbIbsTxReady)) {\n'
+        '            bytes = 0;\n'
+        '            if (act & PbIbsSendWake) ibs_tx_byte = PbIbsWake;\n'
+        '        }\n'
+        '    }\n'
+        '    if (bytes) {\n'
+        '        ring_drop(&b->to_uart, bytes);\n'
+        '        io->wake_room(io->ctx);\n'
+        '    }\n'
+        '    unlock(b);\n'
+        '    if (ibs_tx_byte) {\n'
+        '        const int rc = io->uart_write(io->ctx, &ibs_tx_byte, 1, PbBridgeWriteMs);\n'
+        '        if (rc) { lock(b); trip(b, PbGuardWrite); unlock(b); }\n'
+        '        moved = 1;\n'
+        '    }\n'
+        '    if (bytes) {\n'
+        '        /* 这里写的时候不取串口：单线程，靠 RFR 硬件流控顶住，一包在 8 Mbps 下不到 1.5 ms */\n'
+        '        const int rc = io->uart_write(io->ctx, b->out, bytes, PbBridgeWriteMs);\n'
+        '        const uint64_t now = now_ms(b);\n'
+        '        lock(b);\n'
+        '        if (rc) trip(b, PbGuardWrite);\n'
+        '        else { after_write(b, now); if (b->ibs.sleep_enabled) pb_ibs_tx_done(&b->ibs, now); }\n'
+        '        unlock(b);\n'
+        '        moved = 1;\n'
+        '    }')
+    replace_ibs(
+        '    if (b->link == PbLinkUp) check_guards(b, now);\n'
+        '    if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;',
+        '    uint8_t ibs_tick_byte = 0;\n'
+        '    if (b->link == PbLinkUp && b->ibs.sleep_enabled) {\n'
+        '        if (!b->ready || b->pending || ring_used(&b->to_uart) || b->own_reset) {\n'
+        '            if (b->ibs.tx == PbIbsAwake) b->ibs.idle_at = now + PbIbsIdleMs;\n'
+        '        }\n'
+        '        const unsigned act = pb_ibs_tick(&b->ibs, now);\n'
+        '        if (act & PbIbsFailed) {\n'
+        '            /* Auto-fuse: never trip PbGuard or break bluetoothd if wake ACK times out. */\n'
+        '            b->ibs.sleep_enabled = 0;\n'
+        '            b->ibs.tx = PbIbsAwake;\n'
+        '        } else if (act & PbIbsSendWake) {\n'
+        '            ibs_tick_byte = PbIbsWake;\n'
+        '        } else if (act & PbIbsSendSleep) {\n'
+        '            ibs_tick_byte = PbIbsSleep;\n'
+        '        }\n'
+        '    }\n'
+        '    if (ibs_tick_byte) {\n'
+        '        unlock(b);\n'
+        '        const int rc = io->uart_write(io->ctx, &ibs_tick_byte, 1, PbBridgeWriteMs);\n'
+        '        lock(b);\n'
+        '        if (rc) trip(b, PbGuardWrite);\n'
+        '        else moved = 1;\n'
+        '    }\n'
+        '    if (b->link == PbLinkUp) check_guards(b, now);\n'
+        '    if (b->link != PbLinkUp) sleep_ms = PbBridgeStop;\n'
+        '    else if (b->ibs.sleep_enabled && b->ibs.tx == PbIbsWaking) sleep_ms = PbBridgeBusyPollMs;')
+    return c_out.encode('utf-8'),header.encode()

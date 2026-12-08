@@ -18,6 +18,8 @@ int vsnprintf(char *, size_t, const char *, va_list);
 int elden_wifi_runtime_bind(void *consumer);
 int elden_wifi_runtime_unbind(void *consumer);
 int elden_wifi_runtime_enable_master(void);
+int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 }
 
 #include "../../net/upstream17/nw_abi.h"
@@ -915,6 +917,15 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
         return rc;
     }
     g_portable_ready = true;
+    uint32_t ps_mode = 1u;
+    uint32_t ps_idle_ms = 200u;
+    if (&PE_parse_boot_argn != nullptr) {
+        (void)PE_parse_boot_argn("elden-wifi-ps", &ps_mode, sizeof(ps_mode));
+        (void)PE_parse_boot_argn("elden-wifi-psidle", &ps_idle_ms, sizeof(ps_idle_ms));
+    }
+    if (ps_idle_ms < 50u || ps_idle_ms > 5000u) ps_idle_ms = 200u;
+    elden_wifi_station_set_ps_config((int)ps_mode, ps_idle_ms);
+    l45_log(4, "ELDEN_WIFI_PS mode=%u idle_ms=%u", ps_mode, ps_idle_ms);
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     nw_wifi_stats.stage = 3;
     g_started = true;
@@ -925,6 +936,9 @@ int nw_wifi_step(void)
 {
     if (!g_started || !g_portable_ready) return 0;
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
+    const int scr_off = (&elden_screen_off_state != nullptr)
+        ? (int)(__atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) : 0;
+    elden_wifi_station_set_screen_off(scr_off);
     bool stop = false;
     const unsigned mhi_ev = pump_mhi(stop);
     const uint64_t t = now_ms();

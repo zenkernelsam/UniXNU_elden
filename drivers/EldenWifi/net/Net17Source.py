@@ -27,7 +27,10 @@ def source():
             allowed.add('c71bfee054cf0e78154f74388b07b866b8ab326fa50384e801a5d8b7a9725bae')
         if hashlib.sha256(data).hexdigest() not in allowed:raise ValueError('Frozen network donor changed')
     text=(ROOT/'upstream17/WifiNet.cpp').read_text(encoding='utf-8')
-    text=replace(text,'#include "nw_abi.h"','#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <sys/errno.h>')
+    text=replace(text,'#include "nw_abi.h"',
+        '#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <sys/errno.h>\n'
+        'extern "C" void elden_wifi_station_set_powersave(int) __attribute__((weak_import));\n'
+        'extern "C" int elden_wifi_station_get_powersave(void) __attribute__((weak_import));')
     text=replace(text,'kEvAssocDone = 9, kEvScanDone = 10 };',
         'kEvAssocDone = 9, kEvScanDone = 10, kEvRssiChanged = 39 };')
     # Wave 40 #04: WPA3-SAE / PMF Apple80211 IOCTL constants & 21H461 assoc_request layout
@@ -200,7 +203,18 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'    case kDisassociate: case kDeauth: gUserJoin = true; log(6, "wifi-net: leave"); nw_wifi_disconnect(); post_link(false); return 0;',
         '    case kDisassociate: case kDeauth: gUserJoin = true; gAuthUpper = 0; gRsnIeLen = 0; log(6, "wifi-net: leave"); nw_wifi_disconnect(); sheng_wifi_wake(); post_link(false); return 0;')
     text=replace(text,'    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;',
-        '    case kClearPmksaCache: case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;')
+        '    case kPowerSave: {\n'
+        '      uint32_t ps_val = rq.req_val ? 1u : 0u;\n'
+        '      if (rq.req_len >= 8u && rq.req_data) {\n'
+        '        uint32_t in[2] = {};\n'
+        '        if (copy_in(rq, in, sizeof in)) return EFAULT;\n'
+        '        ps_val = in[1] ? 1u : 0u;\n'
+        '      }\n'
+        '      if (&elden_wifi_station_set_powersave != nullptr) { elden_wifi_station_set_powersave(ps_val ? 1 : 0); sheng_wifi_wake(); }\n'
+        '      return 0; }\n'
+        '    case kClearPmksaCache: case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;')
+    text=replace(text,'  case kPowerSave: return answer_value(rq, 0);',
+        '  case kPowerSave: return answer_value(rq, (&elden_wifi_station_get_powersave != nullptr && elden_wifi_station_get_powersave()) ? 1u : 0u);')
     text=replace(text,
         '  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x8 : 0; return copy_out(rq, w, 12);   // {version, lower: open system, upper: WPA2 personal or none}',
         '  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gAuthUpper ? gAuthUpper : (gKeyed ? 0x8u : 0u); return copy_out(rq, w, 12);')

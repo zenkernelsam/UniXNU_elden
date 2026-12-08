@@ -395,12 +395,12 @@ void ArmCpu::enableGic (void)
 
 
 // elden-psci-idle: XNU CPU idle via SM8750 PSCI CPU_SUSPEND retention states (c4=0x00000004, cl5=0x01000054;
-// apps-pc=0x0200c354 is never requested). Promoted to kModeCore (c4 retention, 0 B boot-args delta) after
-// Wave 43-Sprint 3 real-silicon certification (cl5 verified 0 PSCI fails but held opt-in via elden-psci-idle=2
-// due to occasional 8 Mbps no-dma BT UART -71 overrun under ~2ms cl5 exit latency); elden-psci-idle=0 disables.
+// apps-pc=0x0200c354 is never requested). Promoted to kModeCluster (c4+cl5, 0 B boot-args delta) in Wave 44-Sprint 1
+// with elden_psci_inhibit_cl5(+1/-1) guarding the 8 Mbps no-dma BT UART firmware download window;
+// elden-psci-idle=0 disables (WFI), elden-psci-idle=1 forces c4-only.
 static bool psciConduit (bool *hvc);
 namespace {
-constexpr uint32_t kDefaultIdleMode = psciidle::kModeCore;
+constexpr uint32_t kDefaultIdleMode = psciidle::kModeCluster;
 psciidle::Control gIdle;
 bool gIdleHvc = false;
 uint32_t gIdleLogSeconds = 30;
@@ -568,6 +568,11 @@ void idleStart (void)
   thread_deallocate (thread);
 }
 }  // namespace
+
+extern "C" void elden_psci_inhibit_cl5 (int delta)
+{
+  psciidle::inhibitCl5 (&gIdle, static_cast<int32_t> (delta));
+}
 
 bool ArmCpu::start (IOService *provider)
 {

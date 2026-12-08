@@ -11,6 +11,8 @@ extern "C" {
 AdrenoHfiStartupStatus elden_gpu_build_startup(const Sm8750GmuVoteInputs *,
     uint32_t speed_fuse,uint64_t requested_hz,AdrenoHfiStartupConfig *,
     unsigned *initial_level,unsigned *bandwidth_level);
+AdrenoHfiStartupStatus elden_gpu_configure_ifpc(AdrenoHfiStartupConfig *,
+    unsigned enable_ifpc);
 #ifdef __cplusplus
 }
 #endif

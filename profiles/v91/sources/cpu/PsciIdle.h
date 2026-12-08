@@ -124,6 +124,7 @@ struct Control {
   uint32_t mode;
   uint32_t on;              // 1 while the hook may suspend (acquire/release)
   uint32_t disabled;        // bit per state that is off
+  int32_t cl5Inhibit;       // >0 inhibits cl5 (c4 only) during latency-sensitive I/O (e.g. 8 Mbps BT UART FW download)
   uint32_t cause[kStates];
   uint64_t hz, lateTicks;
   uint64_t threshold[kStates][2];
@@ -157,6 +158,21 @@ inline bool running (const Control *c)
 inline bool usable (const Control *c, unsigned state)
 {
   return (load (&c->disabled) & (1u << state)) == 0;
+}
+
+// Refcounted cl5 inhibition: while cl5Inhibit > 0, choose() caps at c4 without disabling cl5 for the boot.
+inline void inhibitCl5 (Control *c, int32_t delta)
+{
+  if (delta > 0) {
+    __atomic_add_fetch (&c->cl5Inhibit, delta, __ATOMIC_ACQ_REL);
+  } else if (delta < 0) {
+    int32_t cur = __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+      int32_t next = cur + delta;
+      if (next < 0) { next = 0; }
+      if (__atomic_compare_exchange_n (&c->cl5Inhibit, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { break; }
+    }
+  }
 }
 
 // Switches a state off for the boot; c4 off ends PSCI idle (the hook then returns at once and XNU's WFI is all that remains).
@@ -279,7 +295,8 @@ inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cv
   if ((ctl & 3) != 1) { return kC4; }          // timer disabled or masked: only an interrupt can end the idle, core state only
   const int64_t left = static_cast<int64_t> (cval - now);
   if (left <= 0 || static_cast<uint64_t> (left) < c->threshold[kC4][cluster]) { return -1; }
-  if ((off & (1u << kCl5)) == 0 && static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
+  if ((off & (1u << kCl5)) == 0 && __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE) <= 0 &&
+      static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
   return kC4;
 }
 

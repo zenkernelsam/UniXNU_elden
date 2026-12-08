@@ -27,6 +27,11 @@ extern "C" void elden_gpu_framebuffer_block_for_reboot(void);
 extern "C" volatile int32_t native_adsp_stats[16];
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
+static volatile uint32_t ifpcActive=0,ifpcLock=0,ifpcFenceTimeouts=0,ifpcKeepaliveHits=0;
+static constexpr uint32_t kEldenGpuIfpcDefault=0u; /* opt-in =1 for 1/1 silicon probe; =0 kill-switch */
+static constexpr uint32_t kGmuPwrColKeepalive=0x1f7e4u; /* A8XX_GMUCX_PWR_COL_KEEPALIVE */
+static constexpr uint32_t kGmuAhbFenceCtrl=0x23b10u;    /* A8XX_GMUAO_AHB_FENCE_CTRL (0 = ALLOW) */
+static constexpr uint32_t kGmuAhbFencePolls=100u;       /* 100 x 1 us [KGSL gen8_irq_poll_fence] */
 static uint64_t targetHz,startDeadline;
 static uint64_t clockUs(){uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
 static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_ACQUIRE);
@@ -76,7 +81,13 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
         else {
             g.speed_bin&=511;
             build_rc=int(elden_gpu_build_startup(&g.votes,g.speed_bin,targetHz,&g.startup,&g.initial,&g.bandwidth));
-            if(build_rc) fail_step="build_startup";
+            if(build_rc) {
+                fail_step="build_startup";
+            } else {
+                uint32_t ifpc_opt=kEldenGpuIfpcDefault;
+                PE_parse_boot_argn("elden-gpu-ifpc",&ifpc_opt,sizeof(ifpc_opt));
+                if(elden_gpu_configure_ifpc(&g.startup,ifpc_opt?1u:0u)!=AdrenoHfiStartupSuccess) fail_step="configure_ifpc";
+            }
         }
     }
     if(fail_step) {
@@ -84,10 +95,44 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
             fail_step,snap_rc,cmd_db_rc,soc_rc1,soc_rc2,g.soc_id,g.soc_code,qfprom_rc,g.speed_bin,(unsigned long long)targetHz,build_rc);
         return -1;
     }
-    IOLog("Elden GPU prepare_inputs ok soc_id=0x%x soc_code=0x%x speed_bin=0x%x target_hz=%llu initial=%u bw=%u gpu_cnt=%u gmu_cnt=%u\\n",
-        g.soc_id,g.soc_code,g.speed_bin,(unsigned long long)targetHz,g.initial,g.bandwidth,g.startup.gpu_count,g.startup.gmu_count);
+    IOLog("Elden GPU prepare_inputs ok soc_id=0x%x soc_code=0x%x speed_bin=0x%x target_hz=%llu initial=%u bw=%u gpu_cnt=%u gmu_cnt=%u ifpc=%u\\n",
+        g.soc_id,g.soc_code,g.speed_bin,(unsigned long long)targetHz,g.initial,g.bandwidth,g.startup.gpu_count,g.startup.gmu_count,g.startup.enable_ifpc);
     return 0;
 }'''+s[prep_end:]
+    s=once(s,
+        'int gpu_read(void *,uint32_t reg,uint32_t *value) {return g.core[Sm8750GmuGpu].read(size_t(reg)*4,value);}\n'
+        'int gpu_write(void *,uint32_t reg,uint32_t value) {return g.core[Sm8750GmuGpu].write(size_t(reg)*4,value);}',
+        'int gmu_read(void *,uint32_t reg,uint32_t *value);\n'
+        'int gmu_write(void *,uint32_t reg,uint32_t value);\n'
+        'static int elden_gpu_ifpc_acquire() {\n'
+        '    while(__atomic_exchange_n(&ifpcLock,1u,__ATOMIC_ACQUIRE)) {}\n'
+        '    if(gmu_write(nullptr,kGmuPwrColKeepalive,1u)) {__atomic_store_n(&ifpcLock,0u,__ATOMIC_RELEASE);return -1;}\n'
+        '    for(unsigned poll=0;poll<=kGmuAhbFencePolls;++poll) {\n'
+        '        uint32_t fence=1u;\n'
+        '        if(!gmu_read(nullptr,kGmuAhbFenceCtrl,&fence) && fence==0u) {__atomic_fetch_add(&ifpcKeepaliveHits,1u,__ATOMIC_RELAXED);return 0;}\n'
+        '        if(poll<kGmuAhbFencePolls) IODelay(1);\n'
+        '    }\n'
+        '    (void)gmu_write(nullptr,kGmuPwrColKeepalive,0u);\n'
+        '    __atomic_store_n(&ifpcLock,0u,__ATOMIC_RELEASE);\n'
+        '    __atomic_fetch_add(&ifpcFenceTimeouts,1u,__ATOMIC_RELAXED);\n'
+        '    return -1;\n'
+        '}\n'
+        'static void elden_gpu_ifpc_release() {\n'
+        '    (void)gmu_write(nullptr,kGmuPwrColKeepalive,0u);\n'
+        '    __atomic_store_n(&ifpcLock,0u,__ATOMIC_RELEASE);\n'
+        '}\n'
+        'int gpu_read(void *,uint32_t reg,uint32_t *value) {\n'
+        '    if(!__atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE)) return g.core[Sm8750GmuGpu].read(size_t(reg)*4,value);\n'
+        '    if(elden_gpu_ifpc_acquire()) return -1;\n'
+        '    int rc=g.core[Sm8750GmuGpu].read(size_t(reg)*4,value);\n'
+        '    elden_gpu_ifpc_release();return rc;\n'
+        '}\n'
+        'int gpu_write(void *,uint32_t reg,uint32_t value) {\n'
+        '    if(!__atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE)) return g.core[Sm8750GmuGpu].write(size_t(reg)*4,value);\n'
+        '    if(elden_gpu_ifpc_acquire()) return -1;\n'
+        '    int rc=g.core[Sm8750GmuGpu].write(size_t(reg)*4,value);\n'
+        '    elden_gpu_ifpc_release();return rc;\n'
+        '}')
     s=once(s,'    int power_rc=Sm8750GpuPowerOn(&power,&g.power);\n    if(power_rc)return power_rc;',
               '    int power_rc=Sm8750GpuPowerOn(&power,&g.power);\n    IOLog("Elden GPU power rc=%d stage=%u win=%u off=0x%x val=0x%x\\n",power_rc,g.power.stage,g.power.window,g.power.offset,g.power.value);\n    if(power_rc)return power_rc;')
     s=once(s,'    uint32_t reset;\n    if(gmu_read(nullptr,REG_GMU_CM3_SYSRESET,&reset) || reset!=1)return -1;',
@@ -113,7 +158,14 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
     s=once(s,'    if(g.ring.submit(packet,4,&fence) || g.ring.wait(fence,&clock_io,200000,&observed)!=NativeAdrenoRingFenceComplete ||\n        scratch[0]!=packet[3] || health())return -1;',
               '    int sub_rc=g.ring.submit(packet,4,&fence);\n    int fw_rc=sub_rc?-1:int(g.ring.wait(fence,&clock_io,200000,&observed));\n    uint32_t sc0=scratch[0];int hlth_rc=health();\n    IOLog("Elden GPU fence sub=%d wait=%d obs=%u scratch=0x%x health=%d\\n",sub_rc,fw_rc,observed,sc0,hlth_rc);\n    if(sub_rc || fw_rc!=NativeAdrenoRingFenceComplete || sc0!=packet[3] || hlth_rc)return -1;')
     s=once(s,'    if(g.submit.attach(g.gpu_context.vm(),&g.ring) || g.timer.attach(&time,NativeAdrenoTimeCp,NativeAdrenoChipA830) ||\n        native_adreno_publish(g.gpu_context.vm(),&g.submit,&g.ring,&clock_io,&g.timer,&info,g.gpu_context.inputBits(),g.gpu_report.output_bits))return -1;\n    stage("GPU Metal service");return metal();',
-              '    int pub_rc=(g.submit.attach(g.gpu_context.vm(),&g.ring) || g.timer.attach(&time,NativeAdrenoTimeCp,NativeAdrenoChipA830) ||\n        native_adreno_publish(g.gpu_context.vm(),&g.submit,&g.ring,&clock_io,&g.timer,&info,g.gpu_context.inputBits(),g.gpu_report.output_bits))?-1:0;\n    IOLog("Elden GPU publish rc=%d\\n",pub_rc);\n    if(pub_rc)return -1;\n    stage("GPU Metal service");int metal_rc=metal();\n    IOLog("Elden GPU metal rc=%d\\n",metal_rc);\n    return metal_rc;')
+              '    int pub_rc=(g.submit.attach(g.gpu_context.vm(),&g.ring) || g.timer.attach(&time,NativeAdrenoTimeCp,NativeAdrenoChipA830) ||\n        native_adreno_publish(g.gpu_context.vm(),&g.submit,&g.ring,&clock_io,&g.timer,&info,g.gpu_context.inputBits(),g.gpu_report.output_bits))?-1:0;\n    IOLog("Elden GPU publish rc=%d\\n",pub_rc);\n    if(pub_rc)return -1;\n'
+              '    if(g.startup.enable_ifpc) {\n'
+              '        __atomic_store_n(&ifpcActive,1u,__ATOMIC_RELEASE);\n'
+              '        int oob_rel=int(Sm8750GmuGpuOob(&g.gmu,0,&g.runtime));\n'
+              '        if(oob_rel) __atomic_store_n(&ifpcActive,0u,__ATOMIC_RELEASE);\n'
+              '        IOLog("ELDEN_GPU_IFPC enabled=%u oob_rel=%d active=%u timeouts=%u\\n",g.startup.enable_ifpc,oob_rel,__atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE),__atomic_load_n(&ifpcFenceTimeouts,__ATOMIC_RELAXED));\n'
+              '    }\n'
+              '    stage("GPU Metal service");int metal_rc=metal();\n    IOLog("Elden GPU metal rc=%d\\n",metal_rc);\n    return metal_rc;')
     s=once(s,'g.gpucc.open(0x3d90000,0xa000)','g.gpucc.open(0x3d90000,0x9800)')
     # TB322FC Linux arm-smmu-qcom: PREFETCH_DEEP|CPRE|CMTLB for both
     # qcom,adreno and qcom,adreno-gmu. Do not inherit the phone's extra bits.

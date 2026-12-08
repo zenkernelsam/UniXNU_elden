@@ -45,6 +45,10 @@ int elden_wifi_station_tx_packet(void *,size_t,EldenStationPacketReader,void (*)
 void elden_wifi_station_status(struct nw_wifi_status *);
 void elden_wifi_station_events(const struct nw_wifi_events *);
 void elden_wifi_station_counters(struct EldenStationStatus *);
+void elden_wifi_station_set_ps_config(int mode,uint32_t inactivity_ms);
+void elden_wifi_station_set_powersave(int requested);
+int elden_wifi_station_get_powersave(void);
+void elden_wifi_station_set_screen_off(int screen_off);
 #ifdef __cplusplus
 }
 #endif

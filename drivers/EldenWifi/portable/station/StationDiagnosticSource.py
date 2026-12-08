@@ -57,8 +57,8 @@ def source(data):
         if text.count(old)!=1:raise ValueError('Station diagnostic anchor differs: '+old[:70])
         text=text.replace(old,new,1);changes.append((old,new))
     replace('static void station_turn(uint64_t now){',OBSERVATION+'\nstatic void station_turn(uint64_t now){')
-    replace('follow(now);key_turn(now);transmit();port_replies();publish_snapshot();protocol_status(out);',
-            'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);')
+    replace('follow(now);key_turn(now);transmit();ps_turn(now);port_replies();publish_snapshot();protocol_status(out);',
+            'follow(now);key_turn(now);transmit();ps_turn(now);tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);')
     replace('    if(id==kWmiEvtVdevInstallKeyComplete){',r'''    if(id==kWmiEvtPdevSetHwModeResp){
         uint32_t size=0;const uint8_t *p=wmiFind(payload,bytes,kWmiTagPdevSetHwModeResp,&size);
         if(p&&size>=16){uint32_t values[]={wmiGet(p,0),wmiGet(p,1),wmiGet(p,2),wmiGet(p,3)};diag_line("MODE_REPLY pdev/status/configured/mappings",values,4);}

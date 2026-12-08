@@ -48,4 +48,11 @@ static int sideband_prepare(Context *c){
         marker='static void publish(Context *c){'
         replace(marker,(ROOT/'drivers/EldenWifi/BoardState.inc').read_text(encoding='utf-8')+'\n'+marker)
         text+='\nextern "C" int elden_wifi_board_state(unsigned stage){return board_state(stage);}\n'
+    # Wave 44-Sprint 1: inhibit PSCI cl5 (drop to c4) across the 8 Mbps no-dma BT UART FW download window.
+    replace('__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;',
+            '__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;\n__attribute__((weak)) void elden_psci_inhibit_cl5(int delta);')
+    replace('        if(mode>=3&&!elden_wcn_stop_requested()){\n            rc=elden_wcn_uart_backend_open(epoch,&io,&uart);',
+            '        if(mode>=3&&!elden_wcn_stop_requested()){\n            if(elden_psci_inhibit_cl5)elden_psci_inhibit_cl5(1);\n            rc=elden_wcn_uart_backend_open(epoch,&io,&uart);')
+    replace('            if(!rc)rc=elden_wcn_hci_run(&c->hci);\n            log("\\nELDEN_WCN hci=',
+            '            if(!rc)rc=elden_wcn_hci_run(&c->hci);\n            if(elden_psci_inhibit_cl5)elden_psci_inhibit_cl5(-1);\n            log("\\nELDEN_WCN hci=')
     return text.encode()

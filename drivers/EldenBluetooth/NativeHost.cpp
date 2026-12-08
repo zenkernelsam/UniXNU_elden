@@ -22,6 +22,7 @@ extern "C" {
 extern "C" {
 void elden_usb_log_putc(char);
 void psignal(proc_t,int);
+int PE_parse_boot_argn(const char *,void *,int);
 }
 namespace {
 constexpr const char *ControlName="com.apple.uart.sk.bluetooth";
@@ -170,11 +171,19 @@ extern "C" int elden_bt_host_publish(const EldenWcnStartupIo *uart,const uint8_t
     h->lock=IOLockAlloc();if(!h->lock){IOFree(h,sizeof(Host));return -12;}
     h->uart=*uart;h->callbacks={h,lock,now_ms,uart_write,uart_read,put,kick,wait_room,wake_room,io_log};
     pb_bridge_init(&h->bridge,&h->callbacks,address,0); // actual controller only
+    uint32_t bt_ibs=1u;
+    (void)PE_parse_boot_argn("elden-bt-ibs",&bt_ibs,sizeof(bt_ibs));
+    h->bridge.ibs.sleep_enabled=bt_ibs?1u:0u;
     pb_bridge_up(&h->bridge,rx,rest,(uint32_t)bytes);gEldenBtHost=h;
     if(!control(h)||!publish(h,address)){
         pb_bridge_fail(&h->bridge);finish(h);return -19;
     }
-    log("\nELDEN_BT_HOST published actual H4 transport; no fabricated capabilities");return 0;
+    {
+        char ibs_line[128];
+        snprintf(ibs_line,sizeof(ibs_line),"\nELDEN_BT_HOST published actual H4 transport; no fabricated capabilities (ibs=%u)",(unsigned)h->bridge.ibs.sleep_enabled);
+        log(ibs_line);
+    }
+    return 0;
 }
 extern "C" void elden_bt_host_run(void){
     Host *h=gEldenBtHost;if(!h)return;
@@ -187,8 +196,9 @@ extern "C" void elden_bt_host_run(void){
         uint64_t now=now_ms(h);
         if(now>=report_at){
             report_at=now+60000;char b[192];
-            snprintf(b,sizeof(b),"\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u\n",
-                h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending);log(b);
+            snprintf(b,sizeof(b),"\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u ibs=%u slp=%u wk=%u fail=%u\n",
+                h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending,
+                (unsigned)h->bridge.ibs.sleep_enabled,h->bridge.ibs.sleeps_sent,h->bridge.ibs.wakes_sent,h->bridge.ibs.failures);log(b);
         }
         if(ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline((unsigned)ms),THREAD_UNINT);h->kick=0;IOLockUnlock(h->lock);}
     }

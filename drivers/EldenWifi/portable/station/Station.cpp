@@ -47,6 +47,12 @@ static uint16_t leave_reason;
 static uint8_t key_output[768];
 static uint8_t eapol_frame[PIANO_WIFI_NET_FRAME_MAX];
 static uint8_t packet_copy[PIANO_WIFI_NET_FRAME_MAX];
+static uint32_t ps_mode,ps_inactivity_ms,ps_generation,ps_applied,ps_step,ps_changes;
+static uint64_t ps_screen_off_since;
+static bool ps_upper_req,ps_screen_off;
+static uint8_t ps_output[128];
+static constexpr uint32_t kPsScreenOffDelayMs=2000u;
+static constexpr uint32_t kPsDefaultInactivityMs=200u;
 
 struct Reply {uint64_t session;uint32_t seq,type,generation,detail;int error;};
 static Reply replies[16];
@@ -145,6 +151,7 @@ static void follow(uint64_t now){
     if(!current&&live){
         live=false;dpTxStop(dp);link_sent=false;
         lock();query_pending=true;netKeysReset(keys);group_completed=false;netQueueClear(tx_queue);unlock();
+        ps_applied=0;ps_step=0;
         if(told_up&&callbacks.link_lost)callbacks.link_lost((int)sta.disconnectReason);
         told_up=false;network_notified=0;
     }
@@ -215,6 +222,39 @@ static void key_turn(uint64_t now){
         const int result=n?linkSendWmi(link,key_output,n):-1;
         if(result){lock();authorize_pending=false;if(result==1)sta.authorized=true;push_reply(aseq,PIANO_WIFI_8021X_AUTHORIZE,result==1?0:5);unlock();}
     }
+}
+static void ps_turn(uint64_t now){
+    if(!live||!sta.authorized||stopping||disabled||sta.outLength)return;
+    lock();
+    const uint32_t gen=generation,mode=ps_mode,idle_ms=ps_inactivity_ms?ps_inactivity_ms:kPsDefaultInactivityMs;
+    const bool scr=ps_screen_off,upper=ps_upper_req;
+    const uint64_t scr_since=ps_screen_off_since;
+    unlock();
+    if(ps_generation!=gen){ps_generation=gen;ps_applied=0;ps_step=0;}
+    if(scr&&!scr_since){lock();if(ps_screen_off&&!ps_screen_off_since)ps_screen_off_since=now;unlock();return;}
+    uint32_t want=0;
+    if(mode==1u){
+        if(scr&&(upper||(now>=scr_since&&now-scr_since>=kPsScreenOffDelayMs)))want=1u;
+    }else if(mode>=2u){
+        if(upper||(scr&&now>=scr_since&&now-scr_since>=kPsScreenOffDelayMs))want=1u;
+    }
+    if(want==ps_applied&&ps_step==0)return;
+    WmiWriter w;uint32_t n=0;
+    if(want&&ps_step==0){
+        n=assocBuildStaPsParam(w,ps_output,sizeof(ps_output),link.options.vdevId,kWmiStaPsParamInactivityTime,idle_ms);
+    }else{
+        n=assocBuildPowersaveMode(w,ps_output,sizeof(ps_output),link.options.vdevId,want?kWmiStaPsOn:kWmiStaPsOff);
+    }
+    const int rc=n?linkSendWmi(link,ps_output,n):-1;
+    if(rc==0)return;
+    if(rc<0){
+        ps_step=0;ps_applied=want;
+        notice(804,want?"station power save BMPS send failed":"station power save CAM send failed");
+        return;
+    }
+    if(want&&ps_step==0){ps_step=1;return;}
+    ps_step=0;ps_applied=want;++ps_changes;
+    notice(804,want?"station power save BMPS enabled":"station power save CAM active");
 }
 static void transmit(){
     for(unsigned budget=0;budget<16;budget++){
@@ -316,7 +356,7 @@ extern "C" int elden_wifi_portable_tick(void *owner,uint64_t now,EldenPortableSt
         port_profile();station_turn(now);follow(now);publish_snapshot();port_link();
     }
     dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);
-    follow(now);key_turn(now);transmit();port_replies();publish_snapshot();protocol_status(out);
+    follow(now);key_turn(now);transmit();ps_turn(now);port_replies();publish_snapshot();protocol_status(out);
     return link.step==kLinkStopped?(link.error?link.error:-5):0;
 }
 extern "C" int elden_wifi_portable_stop_tick(void *owner,uint64_t now){
@@ -442,4 +482,31 @@ extern "C" void elden_wifi_station_counters(EldenStationStatus *s){
     if(s)*s={sta.step,sta.error,sta.failedStep,(uint32_t)sta.vdevStarted,(uint32_t)sta.authAnswered,
         (uint32_t)sta.assocAnswered,(uint32_t)sta.authorized,keys.installed,dp.st.rxFrames,dp.st.txFrames,
         dp.st.rxEapol,dp.st.txEapol,dp.st.txCompletions,dp.st.txAcked};
+}
+extern "C" void elden_wifi_station_set_ps_config(int mode,uint32_t inactivity_ms){
+    if(!port.context)return;
+    if(inactivity_ms<50u||inactivity_ms>5000u)inactivity_ms=kPsDefaultInactivityMs;
+    lock();
+    ps_mode=mode>0?(uint32_t)mode:0u;
+    ps_inactivity_ms=inactivity_ms;
+    unlock();
+}
+extern "C" void elden_wifi_station_set_powersave(int requested){
+    if(!port.context)return;
+    lock();ps_upper_req=requested!=0;unlock();
+}
+extern "C" int elden_wifi_station_get_powersave(void){
+    if(!port.context)return 0;
+    lock();const int active=(ps_mode!=0u&&ps_applied!=0u)?1:0;unlock();
+    return active;
+}
+extern "C" void elden_wifi_station_set_screen_off(int screen_off){
+    if(!port.context)return;
+    const bool off=screen_off!=0;
+    lock();
+    if(off!=ps_screen_off){
+        ps_screen_off=off;
+        ps_screen_off_since=0;
+    }
+    unlock();
 }

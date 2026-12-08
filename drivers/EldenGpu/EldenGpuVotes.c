@@ -56,3 +56,12 @@ AdrenoHfiStartupStatus elden_gpu_build_startup(const Sm8750GmuVoteInputs *in,
     if(!bus)return AdrenoHfiStartupInvalid;
     *out=c;*initial=selected;*bandwidth=bus;return AdrenoHfiStartupSuccess;
 }
+
+AdrenoHfiStartupStatus elden_gpu_configure_ifpc(AdrenoHfiStartupConfig *out,unsigned enable_ifpc)
+{
+    if(!out||enable_ifpc>1u)return AdrenoHfiStartupInvalid;
+    const unsigned prev=out->enable_ifpc;
+    out->enable_ifpc=enable_ifpc;
+    if(AdrenoHfiStartupValidate(out)!=AdrenoHfiStartupSuccess){out->enable_ifpc=prev;return AdrenoHfiStartupInvalid;}
+    return AdrenoHfiStartupSuccess;
+}
