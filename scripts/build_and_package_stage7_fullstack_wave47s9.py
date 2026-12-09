@@ -130,6 +130,7 @@ from build_and_package_stage7_fullstack_wave47s3 import (
     extract_macho_private_wifi_headers,
     obj_defined_symbols,
 )
+from elden_hygiene_flags import macro_prefix_flags
 
 WORK = Path("/root/elden-r86-work/stage7-fullstack-wave47s9")
 OUT_WIN = EDL_WORK / "stage7-fullstack-wave47s9"
@@ -479,6 +480,7 @@ def main() -> None:
         "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
         "-fno-threadsafe-statics", "-mgeneral-regs-only",
         "-Wframe-larger-than=512",
+        *macro_prefix_flags(WORKTREE),
         "-I", str(sta_build_dir / "portable/station"),
         "-I", str(sta_build_dir / "portable/upstream"),
         "-I", str(sta_build_dir / "portable/station/upstream"),
@@ -501,6 +503,7 @@ def main() -> None:
         "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
         "-fno-threadsafe-statics", "-mgeneral-regs-only",
         "-Wframe-larger-than=512",
+        *macro_prefix_flags(WORKTREE),
         "-I", str(WORKTREE / "drivers/EldenWifi/portable/l45"),
         "-I", str(WORKTREE / "drivers/EldenWifi/portable/l45/upstream"),
         "-I", str(WORKTREE / "drivers/EldenWifi/portable/station"),

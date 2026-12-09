@@ -39,8 +39,15 @@ def check_repro_closure():
         row=archives[ar_name]
         if len(row['sha256'])!=64 or not row.get('build_recipe') or not row.get('members'):
             raise ValueError('Incomplete cross-repo archive record: '+ar_name)
+    w47_sources=manifest.get('wave47_scalar_hygiene_sources',{})
+    for rel,expected_sha in w47_sources.items():
+        src=ROOT/rel
+        actual=sha(src)
+        if actual!=expected_sha:raise ValueError(f'Wave47 scalar digest mismatch for {rel}: {actual} != {expected_sha}')
+        checked_files[rel]=actual
     summary={'ok':True,'wave':manifest['wave'],'zero_wsl_cache_hardcode':True,
-             'checked_source_files':len(checked_files),'cross_repo_archives_locked':len(archives),
+             'checked_source_files':len(checked_files),'wave47_scalar_sources':len(w47_sources),
+             'cross_repo_archives_locked':len(archives),
              'live_champion_commit':manifest['live_champion_baseline']['commit']}
     print(json.dumps(summary,indent=2))
 def main():

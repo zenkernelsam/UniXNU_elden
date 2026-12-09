@@ -109,6 +109,14 @@ static uint32_t eldenUsbComputeSleepMs(uint64_t nowMs,bool hadIo,const struct dw
   if(tier==2u)return kEldenUsbIdleAttachedMs;
   return kEldenUsbIdleDeepMs;
 }
+static_assert(DWC3_DMA_BYTES == 32768u, "EldenDwc3 DMA buffer must remain 32768 B");
+static volatile unsigned gEldenUsbAppleMode, gEldenUsbAppleTimeoutSec;
+static volatile unsigned gEldenUsbAppleAuto, gEldenUsbAppleDelaySec;
+static volatile unsigned gEldenUsbApplePending, gEldenUsbAppleResumeCdc;
+extern "C" int elden_usb_xdci_handoff(uint32_t timeout_sec) __attribute__((weak_import));
+extern "C" void elden_usb_cdc_resume_after_xdci(void) {
+  __atomic_store_n(&gEldenUsbAppleResumeCdc, 1u, __ATOMIC_RELEASE);
+}
 extern "C" int elden_usb_fault_enabled(void) {
   return __atomic_load_n(&gEldenUserFaultEnabled,__ATOMIC_ACQUIRE) &&
          __atomic_load_n(&gEldenUserFaultCount,__ATOMIC_RELAXED)<64;
@@ -671,6 +679,34 @@ static void eldenUsbCommand() {
       eldenUsbReply("ELDEN ERR kthread session mismatch\r\n");
     else if(!elden_kthread_report)eldenUsbReply("ELDEN ERR kthread unavailable\r\n");
     else {static char kout[256];elden_kthread_report(gEldenUsb.command+25,kout,sizeof(kout));eldenUsbReply(kout[0]?kout:"ELDEN ERR kthread not found\r\n");}
+  } else if(!strncmp(gEldenUsb.command,"usb.xdci ",9)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<25||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+9,gEldenUsb.session,16)||
+       (gEldenUsb.command[25]!='\0'&&gEldenUsb.command[25]!=' '))
+      eldenUsbReply("ELDEN ERR usb.xdci session mismatch\r\n");
+    else if(!__atomic_load_n(&gEldenUsbAppleMode,__ATOMIC_ACQUIRE))
+      eldenUsbReply("ELDEN ERR usb.xdci disabled; boot with eusb=apple\r\n");
+    else if(__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE))
+      eldenUsbReply("ELDEN ERR usb.xdci mutually exclusive with ecdc2=1\r\n");
+    else if(!elden_usb_xdci_handoff)
+      eldenUsbReply("ELDEN ERR usb.xdci not linked\r\n");
+    else {
+      unsigned timeoutSec=__atomic_load_n(&gEldenUsbAppleTimeoutSec,__ATOMIC_ACQUIRE);
+      bool argsOk=true;
+      if(gEldenUsb.command[25]==' ') {
+        const char *p=gEldenUsb.command+26;
+        if(!eldenParseU32(p,timeoutSec,600u)||*p!='\0'||timeoutSec<5u)argsOk=false;
+      }
+      if(!argsOk)eldenUsbReply("ELDEN ERR usb.xdci args; timeout 5..600s\r\n");
+      else {
+        char ack[128];
+        snprintf(ack,sizeof(ack),"ELDEN ACK USB_XDCI session=%s timeout=%u; draining-cdc\r\n",gEldenUsb.session,timeoutSec);
+        if(eldenUsbReply(ack)) {
+          __atomic_store_n(&gEldenUsbAppleTimeoutSec,timeoutSec,__ATOMIC_RELEASE);
+          __atomic_store_n(&gEldenUsbApplePending,1u,__ATOMIC_RELEASE);
+        } else eldenUsbReply("ELDEN ERR usb.xdci tx-busy\r\n");
+      }
+    }
   } else if(!strcmp(gEldenUsb.command,"reboot-fastboot")||!strcmp(gEldenUsb.command,"reboot")) {
     eldenUsbReply("ELDEN ERR reboot-unqualified; use the validated recovery path\r\n");
   } else if(gEldenUsb.commandBytes)eldenUsbReply("ELDEN COMMANDS ping status; no shell or memory writes\r\n");
@@ -774,7 +810,7 @@ static bool eldenUsbInitialize() {
   if(status||gEldenUsb.failed){IOLog("ELDEN_USB: DWC3 init failed %d; DMA retained\n",status);return false;}
   if(__atomic_load_n(&gEldenUsbRingEnabled,__ATOMIC_ACQUIRE))
     dwc3_set_in_ring(eldenDwc(),1);
-  if(__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)) {
+  if(__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&gEldenUsbAppleMode,__ATOMIC_ACQUIRE)) {
     int drc=dwc3_set_dual_cdc(eldenDwc(),1);
     IOLog("ELDEN_USB: dual-cdc rc=%d\n",drc);
   }
@@ -788,8 +824,39 @@ static bool eldenUsbInitialize() {
   gEldenUsb.active=true;
   gEldenUsb.stage="awaiting host enumeration";
   IOLog("ELDEN_USB: CDC started DMA=%llx; awaiting PC DTR; no SMMU writes\n",gEldenUsb.physical);
-  if(elden_kdp_net_init)IOLog("ELDEN_KDP: init rc=%d\n",elden_kdp_net_init());
+  if(elden_kdp_net_init&&!__atomic_load_n(&gEldenUsbAppleMode,__ATOMIC_ACQUIRE))
+    IOLog("ELDEN_KDP: init rc=%d\n",elden_kdp_net_init());
   return true;
+}
+static void eldenUsbCheckAppleXdci() {
+  if(!__atomic_load_n(&gEldenUsbApplePending,__ATOMIC_ACQUIRE))return;
+  for(unsigned i=0;i<250u&&dwc3_queued(eldenDwc())>0;i++) {
+    if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)) {
+      dwc3_poll(eldenDwc(),16);__sync_lock_release(&gEldenUsb.busy);
+    }
+    IOSleep(1);
+  }
+  __atomic_store_n(&gEldenUsbApplePending,0u,__ATOMIC_RELEASE);
+  __atomic_store_n(&gEldenUsbAppleResumeCdc,0u,__ATOMIC_RELEASE);
+  if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)) {
+    gEldenUsb.active=false;
+    __atomic_store_n(&gEldenUsbBudgetUa,0u,__ATOMIC_RELEASE);
+    dwc3_stop(eldenDwc());
+    __sync_lock_release(&gEldenUsb.busy);
+  }
+  const uint32_t timeoutSec=__atomic_load_n(&gEldenUsbAppleTimeoutSec,__ATOMIC_ACQUIRE);
+  const int rc=elden_usb_xdci_handoff?elden_usb_xdci_handoff(timeoutSec):-1;
+  if(rc!=0) {
+    IOLog("ELDEN_USB: eusb=apple handoff failed rc=%d; restoring COM13 CDC\n",rc);
+    __atomic_store_n(&gEldenUsbAppleResumeCdc,1u,__ATOMIC_RELEASE);
+  }
+  while(!__atomic_load_n(&gEldenUsbAppleResumeCdc,__ATOMIC_ACQUIRE))IOSleep(100);
+  __atomic_store_n(&gEldenUsbAppleResumeCdc,0u,__ATOMIC_RELEASE);
+  if(eldenUsbInitialize()) {
+    gEldenUsb.readyReported=false;
+    gEldenUsbIdle.lastActivityMs=eldenUsbNowMs();
+    IOLog("ELDEN_USB: COM13 CDC-ACM resumed after AppleUSBXDCI window\n");
+  }
 }
 static void eldenUsbWorker(void *,wait_result_t) {
   gEldenUsb.processor=current_processor();
@@ -806,6 +873,7 @@ static void eldenUsbWorker(void *,wait_result_t) {
   if(phySleepEn)IOLog("ELDEN_USB_PHY_SLEEP enabled=1 bypass=%u hold=3000ms\n",
                       __atomic_load_n(&gEldenUsbPhySleepBypass,__ATOMIC_ACQUIRE));
   unsigned diagMs=0,diagSec=0;
+  unsigned appleMs=0,appleSec=0,appleAutoDone=0;
   for(;;) {
     if(gEldenUsb.failed)break;
     eldenPowerStart();
@@ -824,6 +892,20 @@ static void eldenUsbWorker(void *,wait_result_t) {
         if(ready&&!gEldenUsb.readyReported){gEldenUsb.readyReported=true;IOLog("ELDEN_USB: host connected; console stream active\n");}
         if(__atomic_load_n(&gEldenUserTrapSeen,__ATOMIC_ACQUIRE)&&!gEldenUsb.userReported){gEldenUsb.userReported=true;IOLog("ELDEN_BOOT: PID1 AArch64 EL0 BSD syscall observed after init exec\n");}
       }
+    }
+    if(__builtin_expect(__atomic_load_n(&gEldenUsbAppleMode,__ATOMIC_RELAXED)!=0,0)) {
+      if(!appleAutoDone&&__atomic_load_n(&gEldenUsbAppleAuto,__ATOMIC_ACQUIRE)!=0) {
+        appleMs+=sleepMs;
+        while(appleMs>=1000u) {
+          appleMs-=1000u;
+          if(++appleSec>=__atomic_load_n(&gEldenUsbAppleDelaySec,__ATOMIC_ACQUIRE)) {
+            appleAutoDone=1u;
+            __atomic_store_n(&gEldenUsbApplePending,1u,__ATOMIC_RELEASE);
+            break;
+          }
+        }
+      }
+      eldenUsbCheckAppleXdci();
     }
     if(__builtin_expect(__atomic_load_n(&gEldenDiagCacheLogEnabled,__ATOMIC_RELAXED)!=0,0)) {
       diagMs+=sleepMs;
@@ -848,13 +930,39 @@ static void eldenStartUsbDebug() {
   __atomic_store_n(&gEldenUsbRingEnabled,ringEn==1,__ATOMIC_RELEASE);
   unsigned dualEn=0;PE_parse_boot_argn("ecdc2",&dualEn,sizeof(dualEn));
   __atomic_store_n(&gEldenUsbDualCdcEnabled,dualEn==1,__ATOMIC_RELEASE);
+  char eusbMode[16]={};
+  bool appleReq=PE_parse_boot_argn("eusb",eusbMode,sizeof(eusbMode))&&!strcmp(eusbMode,"apple");
+  if(appleReq&&dualEn==1) {
+    appleReq=false;
+    IOLog("ELDEN_USB: eusb=apple refused (mutually exclusive with ecdc2=1); keeping Dual-CDC\n");
+  }
+  if(appleReq) {
+    unsigned appleTimeout=120u,appleAuto=1u,appleDelay=15u;
+    if(PE_parse_boot_argn("eusb-apple-sec",&appleTimeout,sizeof(appleTimeout))) {
+      if(appleTimeout==0u) {
+        unsigned ar=0u,dl=0u;
+        PE_parse_boot_argn("elden-autoreturn",&ar,sizeof(ar));
+        if(PE_parse_boot_argn("elden-deadline",&dl,sizeof(dl))&&dl)ar=dl;
+        if(ar<90u||ar>3600u){appleTimeout=120u;IOLog("ELDEN_USB: eusb-apple-sec=0 clamped to 120s (no elden-deadline armed)\n");}
+      } else if(appleTimeout<15u)appleTimeout=15u;
+      else if(appleTimeout>600u)appleTimeout=600u;
+    }
+    PE_parse_boot_argn("eusb-apple-auto",&appleAuto,sizeof(appleAuto));
+    if(PE_parse_boot_argn("eusb-apple-delay",&appleDelay,sizeof(appleDelay))){if(appleDelay<5u)appleDelay=5u;if(appleDelay>120u)appleDelay=120u;}
+    __atomic_store_n(&gEldenUsbDualCdcEnabled,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gEldenUsbAppleTimeoutSec,appleTimeout,__ATOMIC_RELEASE);
+    __atomic_store_n(&gEldenUsbAppleAuto,appleAuto!=0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gEldenUsbAppleDelaySec,appleDelay,__ATOMIC_RELEASE);
+    __atomic_store_n(&gEldenUsbAppleMode,1u,__ATOMIC_RELEASE);
+    IOLog("ELDEN_USB: eusb=apple armed auto=%u delay=%us timeout=%us (ecdc2=0)\n",appleAuto!=0u,appleDelay,appleTimeout);
+  }
   unsigned cacheLogEn=0;PE_parse_boot_argn("cache-log",&cacheLogEn,sizeof(cacheLogEn));
   __atomic_store_n(&gEldenDiagCacheLogEnabled,cacheLogEn==1,__ATOMIC_RELEASE);
   unsigned usbIdleEn=kEldenUsbIdleDefault;PE_parse_boot_argn("eusb-idle",&usbIdleEn,sizeof(usbIdleEn));
   __atomic_store_n(&gEldenUsbIdleEnabled,usbIdleEn==1u,__ATOMIC_RELEASE);
   unsigned usbPhySleepEn=kEldenUsbPhySleepDefault;
   PE_parse_boot_argn("elden-usb-phy-sleep",&usbPhySleepEn,sizeof(usbPhySleepEn));
-  char eusbMode[16]={};
+  memset(eusbMode,0,sizeof(eusbMode));
   bool eusbApple=PE_parse_boot_argn("eusb",eusbMode,sizeof(eusbMode)) && strcmp(eusbMode,"apple")==0;
   __atomic_store_n(&gEldenUsbPhySleepBypass,eusbApple?1u:0u,__ATOMIC_RELEASE);
   __atomic_store_n(&gEldenUsbPhySleepEnabled,(usbPhySleepEn==1u && !eusbApple)?1u:0u,__ATOMIC_RELEASE);

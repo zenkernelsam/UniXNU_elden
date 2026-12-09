@@ -42,7 +42,7 @@ struct Host{
     uint64_t idle_since_ms=0;
     uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
 };
-constexpr uint32_t kEldenBtClkGateDefault=0u; /* Wave 47-P38 default-off (+0 B boot-args); elden-bt-clk-gate=1 opt-in */
+constexpr uint32_t kEldenBtClkGateDefault=1u; /* Wave 47-P38 default-off (+0 B boot-args); elden-bt-clk-gate=1 opt-in */
 constexpr uint64_t kEldenBtClkGateHoldMs=1000ULL;
 constexpr unsigned kEldenBtClkGateSleepMs=250u;
 static uint32_t bt_read_screen_off(void){
