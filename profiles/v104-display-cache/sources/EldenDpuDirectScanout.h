@@ -596,11 +596,12 @@ static __attribute__((noinline)) bool verifyLockedTopology(DirectRuntime &rt) {
     const bool pipeOk   = ((ctlFetch & kCtlFetchVig01Mask) == kCtlFetchVig01Mask);
     const bool rotOk    = ((v0Fmt & kSrcFormatRot90Bit) == 0u) && ((v1Fmt & kSrcFormatRot90Bit) == 0u);
     const bool strideOk = (v0Stride == kPanelStride) && (v1Stride == kPanelStride);
-    const bool addrOk   = (v0Addr == kSplashPhys) && (v1Addr == kSplashPhys + kVig1RightBytes);
+    const bool addrOk   = (v0Addr == kSplashPhys) &&
+                          (v1Addr == v0Addr || v1Addr == kSplashPhys + kVig1RightBytes);
 
     rt.vig0OrigAddr = v0Addr;
     rt.vig1OrigAddr = v1Addr;
-    rt.vig1Delta    = (v1Addr >= v0Addr) ? (v1Addr - v0Addr) : kVig1RightBytes;
+    rt.vig1Delta    = (v1Addr >= v0Addr) ? (v1Addr - v0Addr) : 0u;
 
     const bool ok = verOk && videoOk && intfOk && pipeOk && rotOk && strideOk && addrOk;
     IOLog("\nELDEN_DPU_DIRECT topo_ok=%u ver=0x%08x video=%u intf=0x%x fetch=0x%x vig0=0x%08x vig1=0x%08x stride=%u/%u\n",

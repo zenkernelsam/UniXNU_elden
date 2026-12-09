@@ -53,7 +53,7 @@ static int native_write_admit(EldenSmmuNative *c,size_t off,uint32_t value,int w
     uint32_t cb=0x80000+4096*l.bank;int allowed=0;
     if(wide)return early&&(off==cb+0x20||off==cb+0x28)?0:-13;
     if(early){allowed=off==0x1000+4*l.bank||off==0x1800+4*l.bank||off==cb||off==cb+0x10||off==cb+0x30||off==cb+0x38||off==cb+0x3c||off==cb+0x58||off==cb+0x610||off==cb+0x618||off==cb+0x7f0;
-        unsigned extra=group==EldenSmmuSharedSensor?4u:0u;
+        unsigned extra=group==EldenSmmuSharedSensor?5u:(group==EldenSmmuSharedWifi?1u:0u);
         for(unsigned i=0;i<l.slots+extra;i++)if(off==0x800+4*(l.first_slot+i)||off==0xc00+4*(l.first_slot+i))allowed=1;
     }else allowed=(off==cb&&!value)||off==cb+0x610||off==cb+0x7f0;
     return allowed?0:-13;

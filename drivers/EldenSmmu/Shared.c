@@ -3,8 +3,10 @@
 extern int elden_bt_dma_boot_requested(void) __attribute__((weak));
 static volatile uint32_t g_bt_dma_route_ok;
 static volatile uint32_t g_bt_dma_route_slot;
+static volatile uint32_t g_bt_dma_route_diag;
 int elden_smmu_bt_dma_ready(void){return __atomic_load_n(&g_bt_dma_route_ok,__ATOMIC_ACQUIRE)!=0u;}
 uint32_t elden_smmu_bt_dma_slot(void){return __atomic_load_n(&g_bt_dma_route_slot,__ATOMIC_ACQUIRE);}
+uint32_t elden_smmu_bt_dma_diag(void){return __atomic_load_n(&g_bt_dma_route_diag,__ATOMIC_ACQUIRE);}
 #include <stddef.h>
 enum {Id0=0x4c017e84,Id1=0x60000053,Id2=0x5111,Cr0=0x230406,InvalidS2cr=0x0300006e};
 struct shared {
@@ -325,6 +327,7 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
     }
     __atomic_store_n(&g_bt_dma_route_ok,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&g_bt_dma_route_slot,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_bt_dma_route_diag,0u,__ATOMIC_RELEASE);
     if(elden_bt_dma_boot_requested&&elden_bt_dma_boot_requested()){
         const uint32_t bt_sid=0x423u;
         unsigned start_slot=s->next_free_slot+(enabled_group(s,EldenSmmuSharedSensor)?4u:0u);
@@ -343,12 +346,19 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
                     if(!rd(s,0xc00+4*cand,&cur_s2cr)&&cur_s2cr==0u){
                         __atomic_store_n(&g_bt_dma_route_slot,cand,__ATOMIC_RELEASE);
                         __atomic_store_n(&g_bt_dma_route_ok,1u,__ATOMIC_RELEASE);
+                        __atomic_store_n(&g_bt_dma_route_diag,0x11u,__ATOMIC_RELEASE);
+                    }else{
+                        __atomic_store_n(&g_bt_dma_route_diag,0x20u,__ATOMIC_RELEASE);
                     }
                     break;
                 }
             }
         }
-        if(!already_mapped&&!scan_err&&idx<EldenSmmuBootMaxRoutes){
+        if(scan_err){
+            __atomic_store_n(&g_bt_dma_route_diag,0x30u,__ATOMIC_RELEASE);
+        }else if(!already_mapped&&idx>=EldenSmmuBootMaxRoutes){
+            __atomic_store_n(&g_bt_dma_route_diag,0x40u,__ATOMIC_RELEASE);
+        }else if(!already_mapped){
             unsigned slot=132u;
             for(unsigned cand=start_slot;cand<132u;cand++){
                 uint32_t cur_smr=0,cur_s2cr=0;
@@ -364,12 +374,19 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
                 s->write_group=enabled_group(s,EldenSmmuSharedSensor)?EldenSmmuSharedSensor:EldenSmmuSharedWifi;
                 s->write_mode=1;
                 int brc=put(s,0xc00+4*slot,0u);
-                if(!brc)brc=put(s,0x800+4*slot,0x80000000u|bt_sid);
+                uint32_t diag=0u;
+                if(brc){diag=0x6000u|((uint32_t)(-brc)&0xffu);}
+                else{
+                    brc=put(s,0x800+4*slot,0x80000000u|bt_sid);
+                    if(brc)diag=0x7000u|((uint32_t)(-brc)&0xffu);
+                }
                 s->write_mode=0;
                 if(!brc){
                     observed[idx]=s->routes[idx];
                     brc=rd(s,0x800+4*slot,&observed[idx].smr);
                     if(!brc)brc=rd(s,0xc00+4*slot,&observed[idx].s2cr);
+                    if(brc)diag=0x8000u|((uint32_t)(-brc)&0xffu);
+                    else if(observed[idx].smr!=(0x80000000u|bt_sid)||observed[idx].s2cr!=0u)diag=0x8100u;
                 }
                 if(brc||observed[idx].smr!=(0x80000000u|bt_sid)||observed[idx].s2cr!=0u){
                     s->status.writes++;
@@ -377,10 +394,14 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
                     (void)s->ops.io.write32(s->ops.io.cookie,0xc00+4*slot,InvalidS2cr);
                     (void)s->ops.io.barrier(s->ops.io.cookie);
                     s->status.route_count=idx;
+                    __atomic_store_n(&g_bt_dma_route_diag,diag?diag:0x8200u,__ATOMIC_RELEASE);
                 }else{
                     __atomic_store_n(&g_bt_dma_route_slot,slot,__ATOMIC_RELEASE);
                     __atomic_store_n(&g_bt_dma_route_ok,1u,__ATOMIC_RELEASE);
+                    __atomic_store_n(&g_bt_dma_route_diag,0x10u,__ATOMIC_RELEASE);
                 }
+            }else{
+                __atomic_store_n(&g_bt_dma_route_diag,0x50u,__ATOMIC_RELEASE);
             }
         }
     }

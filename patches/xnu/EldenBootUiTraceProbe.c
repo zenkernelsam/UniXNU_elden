@@ -23,6 +23,8 @@
 #include "EldenSpringBoardPmu.h"
 
 extern void proc_name(int pid, char *buf, int size);
+struct proc;
+extern char *proc_best_name(struct proc *p);
 extern void elden_usb_log_putc(char c) __attribute__((weak_import));
 
 static int elden_ui_trace_enabled(void)
@@ -192,41 +194,209 @@ void elden_ui_trace_sample_task(task_t task, int pid, const char *name, char rol
     __atomic_store_n(&g_ui_lock, 0u, __ATOMIC_RELEASE);
 }
 
-/* Inspect a named kernel thread (e.g., EldenWifi / EldenBluetooth worker) without halting. */
-int elden_kthread_report(const char *name, char *out, unsigned size)
+/* Pure scalar ASCII case-insensitive substring check (bounded, 0 FP/SIMD). */
+static int elden_ascii_lower(int c)
 {
-    if (!name || !out || !size) return -1;
-    out[0] = 0;
-    if (!task_lock_try(kernel_task)) return -1;
-    int found = -1;
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static int elden_str_contains_ci(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0]) return 0;
+    for (unsigned i = 0; i < 128u && haystack[i]; ++i) {
+        unsigned j = 0;
+        while (j < 64u && needle[j] && haystack[i + j] &&
+               elden_ascii_lower((unsigned char)haystack[i + j]) ==
+               elden_ascii_lower((unsigned char)needle[j])) {
+            ++j;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int elden_kthread_format(
+    char *out, unsigned size, int pid, const char *label, unsigned tcount,
+    unsigned state, int pri, uint64_t pc, uint64_t lr, uint64_t event,
+    const uint64_t *kframes, unsigned nk)
+{
+    if (!out || size < 16u) return -1;
+    const unsigned lim = size - 3u; /* reserve space for "\r\n\0" */
+    int at = snprintf(out, lim,
+        "ELDEN_KTHREAD p%d %.24s t=%u st=%x pri=%d pc=%llx lr=%llx ev=%llx k",
+        pid, (label && label[0]) ? label : "?", tcount, state, pri,
+        (unsigned long long)pc, (unsigned long long)lr,
+        (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(event));
+    if (at < 0) at = 0;
+    if ((unsigned)at >= lim) at = (int)(lim - 1u);
+    for (unsigned i = 0; i < nk && kframes[i] && (unsigned)at + 18u < lim; ++i) {
+        int w = snprintf(out + at, lim - (unsigned)at, " %llx",
+            (unsigned long long)VM_KERNEL_UNSLIDE(kframes[i]));
+        if (w <= 0) break;
+        at += w;
+        if ((unsigned)at >= lim) { at = (int)(lim - 1u); break; }
+    }
+    out[at++] = '\r';
+    out[at++] = '\n';
+    out[at] = 0;
+    return 0;
+}
+
+/* Phase 1: Match kernel_task threads by exact/substring name, or kernel_task itself. */
+static __attribute__((noinline)) int elden_kthread_scan_kernel(
+    const char *needle, int want_ktask, char *out, unsigned size)
+{
+    if (!kernel_task || !task_lock_try(kernel_task)) return -1;
+    uint64_t best_frames[6] = {0};
+    char tn[48];
+    char best_name[48];
+    best_name[0] = 0;
+    unsigned best_state = 0, tcount = 0, visited = 0;
+    int best_pri = 0, best_rank = 0;
+    uint64_t best_event = 0;
     thread_t thread;
+
     queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
-        char tn[64] = {0};
+        if (++visited > 256u) break;
+        ++tcount;
+        tn[0] = 0;
         thread_get_thread_name(thread, tn);
-        if (strcmp(tn, name)) continue;
-        uint64_t frames[ELDEN_BT_KFRAMES] = {0};
+        int rank = 0;
+        if (tn[0] && strcmp(tn, needle) == 0) {
+            rank = 3; /* exact kernel thread name */
+        } else if (tn[0] && elden_str_contains_ci(tn, needle)) {
+            rank = 2; /* substring kernel thread name */
+        } else if (want_ktask && best_rank == 0) {
+            rank = 1; /* kernel_task representative thread */
+        }
+        if (rank <= best_rank) continue;
+
+        uint64_t frames[6] = {0};
         unsigned state = 0;
         int pri = 0;
         uint64_t event = 0;
+        int got = 0;
         bool irq = ml_set_interrupts_enabled(false);
         if (simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
-            elden_kernel_stack_locked(thread, frames, ELDEN_BT_KFRAMES);
+            elden_kernel_stack_locked(thread, frames, 6u);
             state = (unsigned)thread->state;
             pri = thread->sched_pri;
             event = (uint64_t)thread->wait_event;
             thread_unlock(thread);
-            found = 0;
+            got = 1;
         }
         ml_set_interrupts_enabled(irq);
-        if (found) break;
-        int at = snprintf(out, size, "KTH %.31s st=%x pri=%d ev=%llx k",
-            tn, state, pri, (unsigned long long)VM_KERNEL_UNSLIDE_OR_PERM(event));
-        for (unsigned i = 0; i < ELDEN_BT_KFRAMES && frames[i] && at > 0 && (unsigned)at < size; ++i) {
-            at += snprintf(out + at, size - (unsigned)at, " %llx",
-                (unsigned long long)VM_KERNEL_UNSLIDE(frames[i]));
-        }
-        break;
+        if (!got) continue;
+
+        best_rank = rank;
+        best_state = state;
+        best_pri = pri;
+        best_event = event;
+        memcpy(best_frames, frames, sizeof(best_frames));
+        strlcpy(best_name, (rank == 1 && !tn[0]) ? "kernel_task" : (tn[0] ? tn : "kernel_task"),
+                sizeof(best_name));
+        if (best_rank == 3) break;
     }
     task_unlock(kernel_task);
-    return found;
+
+    if (best_rank == 0) return -1;
+    const uint64_t kpc = best_frames[0] ? (uint64_t)VM_KERNEL_UNSLIDE(best_frames[0]) : 0ull;
+    const uint64_t klr = best_frames[1] ? (uint64_t)VM_KERNEL_UNSLIDE(best_frames[1]) : 0ull;
+    return elden_kthread_format(out, size, 0, best_name, tcount,
+        best_state, best_pri, kpc, klr, best_event, best_frames, 6u);
+}
+
+/* Phase 2: Match any XNU task by exact/substring BSD proc name without holding long locks. */
+static __attribute__((noinline)) int elden_kthread_scan_tasks(
+    const char *needle, char *out, unsigned size)
+{
+    if (!lck_mtx_try_lock(&tasks_threads_lock)) return -1;
+    task_t matched = TASK_NULL;
+    int matched_pid = -1;
+    int best_rank = 0;
+    char matched_name[32];
+    matched_name[0] = 0;
+    unsigned visited = 0;
+    task_t t;
+
+    queue_iterate(&tasks, t, task_t, tasks) {
+        if (++visited > 256u) break;
+        if (!t || t == kernel_task) continue;
+        struct proc *p = (struct proc *)get_bsdtask_info(t);
+        const char *pname = p ? proc_best_name(p) : NULL;
+        if (!pname || !pname[0]) continue;
+        int rank = 0;
+        if (strcmp(pname, needle) == 0) {
+            rank = 2; /* exact proc name */
+        } else if (elden_str_contains_ci(pname, needle)) {
+            rank = 1; /* substring proc name */
+        }
+        if (rank <= best_rank) continue;
+        best_rank = rank;
+        matched = t;
+        strlcpy(matched_name, pname, sizeof(matched_name));
+        matched_pid = task_pid(t);
+        if (best_rank == 2) break;
+    }
+    if (matched != TASK_NULL) task_reference(matched);
+    lck_mtx_unlock(&tasks_threads_lock);
+
+    if (matched == TASK_NULL) return -1;
+
+    uint64_t kframes[4] = {0};
+    uint64_t upc = 0, ulr = 0, event = 0;
+    unsigned state = 0, tcount = 0, tvis = 0;
+    int pri = 0, got = 0;
+
+    if (task_lock_try(matched)) {
+        thread_t thread;
+        queue_iterate(&matched->threads, thread, thread_t, task_threads) {
+            if (++tvis > 64u) break;
+            ++tcount;
+            if (got) continue;
+            bool irq = ml_set_interrupts_enabled(false);
+            if (simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
+                arm_saved_state_t *st = thread->machine.upcb;
+                if (st && is_saved_state64(st)) {
+                    upc = ELDEN_BT_STRIP_PC((uint64_t)get_saved_state_pc(st));
+                    ulr = ELDEN_BT_STRIP_PC((uint64_t)get_saved_state_lr(st));
+                }
+                elden_kernel_stack_locked(thread, kframes, 4u);
+                state = (unsigned)thread->state;
+                pri = thread->sched_pri;
+                event = (uint64_t)thread->wait_event;
+                thread_unlock(thread);
+                got = 1;
+            }
+            ml_set_interrupts_enabled(irq);
+        }
+        task_unlock(matched);
+    }
+    task_deallocate(matched);
+
+    if (!got) return -1;
+    return elden_kthread_format(out, size, matched_pid, matched_name, tcount,
+        state, pri, upc, ulr, event, kframes, 4u);
+}
+
+/* Inspect a named kernel thread OR user-space process (exact or substring) without halting. */
+int elden_kthread_report(const char *name, char *out, unsigned size)
+{
+    if (!name || !out || size < 16u) return -1;
+    out[0] = 0;
+
+    while (*name == ' ' || *name == '\t') ++name;
+    char needle[48];
+    unsigned nlen = 0;
+    while (name[nlen] && name[nlen] != '\r' && name[nlen] != '\n' && nlen < sizeof(needle) - 1u) {
+        needle[nlen] = name[nlen];
+        ++nlen;
+    }
+    while (nlen > 0 && (needle[nlen - 1u] == ' ' || needle[nlen - 1u] == '\t')) --nlen;
+    needle[nlen] = 0;
+    if (nlen == 0) return -1;
+
+    const int want_ktask = (nlen >= 4u && elden_str_contains_ci("kernel_task", needle)) ? 1 : 0;
+    if (elden_kthread_scan_kernel(needle, want_ktask, out, size) == 0) return 0;
+    return elden_kthread_scan_tasks(needle, out, size);
 }
