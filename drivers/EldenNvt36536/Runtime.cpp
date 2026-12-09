@@ -241,6 +241,20 @@ static __attribute__((noinline)) int dt2w_restore(Context *c,const EldenNvtImage
     c->hidWaits=0;
     return 0;
 }
+static __attribute__((noinline)) int panel_sleep_restore(Context *c,const EldenNvtImage *image){
+    if(elden_touch_run_state(&run_control)!=EldenTouchRunning)return 0;
+    c->device.last_page=UINT32_MAX;
+    uint64_t t0=mach_absolute_time();
+    int rc=elden_nvt_upload(&c->device,image);
+    uint64_t dt_ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time()-t0,&dt_ns);
+    log("\nELDEN_TOUCH panel-sleep restore upload=%d pid=%04x rst=%02x ms=%llu frames=%u\n",
+        rc,c->device.pid,c->device.reset_state,(unsigned long long)(dt_ns/1000000ULL),c->frames);
+    release_contacts(c);
+    c->errors=0;
+    c->hidWaits=0;
+    return rc;
+}
 static __attribute__((noinline)) int dt2w_sleep_cycle(Context *c,const EldenNvtImage *image,
     unsigned dt2w_mode,uint32_t off_gen){
     release_contacts(c);
@@ -471,6 +485,10 @@ static void run(unsigned mode){
             panel_wake_grace=10u;
             log("\nELDEN_TOUCH panel-sleep resume frames=%u\n",c->frames);
             IOSleep(20);
+            int prc=panel_sleep_restore(c,&image);
+            if(prc){
+                log("\nELDEN_TOUCH panel-sleep restore-warn=%d\n",prc);
+            }
         }
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);

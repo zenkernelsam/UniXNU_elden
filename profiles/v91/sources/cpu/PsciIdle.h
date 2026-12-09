@@ -50,6 +50,7 @@ constexpr uint64_t kStatResidency64 = 0xc4000010u;
 constexpr uint64_t kStatCount64 = 0xc4000011u;
 constexpr int32_t kSuccess = 0, kNotSupported = -1, kInvalidParameters = -2, kDenied = -3;
 constexpr uint64_t kPlatformCoordinated = 0;          // SET_SUSPEND_MODE argument
+constexpr uint64_t kOsInitiated = 1;                  // SET_SUSPEND_MODE OS-initiated mode (Phase L3-B only)
 constexpr uint64_t kAffinityMask = 0xff00ffffffULL;   // MPIDR Aff3..Aff0
 constexpr int32_t kNotCalled = 1;                     // Facts::setModeResult when SET_SUSPEND_MODE was not called
 
@@ -98,6 +99,8 @@ struct Facts {
   int32_t suspend;          // PSCI_FEATURES(CPU_SUSPEND): bit 1 extended StateID format, bit 0 OS-initiated mode
   int32_t setMode, systemSuspend, defaultSuspend, statCount, statResidency;   // PSCI_FEATURES of those calls
   int32_t setModeResult;    // SET_SUSPEND_MODE(platform-coordinated), kNotCalled when not called
+  bool osiRequested;        // true only when elden-l3-apps-pc != 0
+  bool osiActive;           // true when SET_SUSPEND_MODE(kOsInitiated) succeeded
 };
 
 struct SelfTest {
@@ -178,6 +181,16 @@ inline void inhibitCl5 (Control *c, int32_t delta)
   }
 }
 
+inline int32_t cl5InhibitCount (const Control *c)
+{
+  return __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE);
+}
+
+inline bool osiReady (const Control *c)
+{
+  return c->facts.probed && (c->facts.suspend >= 0) && ((c->facts.suspend & 1) != 0) && c->facts.osiActive;
+}
+
 // Switches a state off for the boot; c4 off ends PSCI idle (the hook then returns at once and XNU's WFI is all that remains).
 inline void disable (Control *c, unsigned state, uint32_t cause)
 {
@@ -242,12 +255,14 @@ inline int slotOf (const Control *c, uint64_t mpidr)
 
 // The PSCI facts (boot CPU, before any secondary CPU runs). False and the reason when CPU_SUSPEND cannot be used. Mode 2 with
 // OS-initiated mode on offer asks for platform-coordinated mode; a refusal leaves only c4.
-inline bool probe (Control *c, const Io &io)
+inline bool probe (Control *c, const Io &io, bool requestOsi = false)
 {
   Facts *f = &c->facts;
   f->probed = true;
   f->suspend = f->setMode = f->systemSuspend = f->defaultSuspend = f->statCount = f->statResidency = kNotSupported;
   f->setModeResult = kNotCalled;
+  f->osiRequested = requestOsi;
+  f->osiActive = false;
   const int64_t version = io.call (io.context, kVersion, 0, 0, 0);
   f->version = static_cast<uint32_t> (static_cast<uint64_t> (version));
   if (result32 (version) < 0 || f->version < 0x10000u) { return fail (c, "PSCI older than 1.0"); }
@@ -262,7 +277,16 @@ inline bool probe (Control *c, const Io &io)
     if (f->setMode < 0) {
       disable (c, kCl5, kCauseProbe);
     } else {
-      f->setModeResult = result32 (io.call (io.context, kSetSuspendMode, kPlatformCoordinated, 0, 0));
+      if (requestOsi) {
+        f->setModeResult = result32 (io.call (io.context, kSetSuspendMode, kOsInitiated, 0, 0));
+        if (f->setModeResult == kSuccess) {
+          f->osiActive = true;
+        } else {
+          f->setModeResult = result32 (io.call (io.context, kSetSuspendMode, kPlatformCoordinated, 0, 0));
+        }
+      } else {
+        f->setModeResult = result32 (io.call (io.context, kSetSuspendMode, kPlatformCoordinated, 0, 0));
+      }
       if (f->setModeResult != kSuccess) { disable (c, kCl5, kCauseProbe); }
     }
   }

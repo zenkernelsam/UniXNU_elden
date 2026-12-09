@@ -372,7 +372,9 @@ static void eldenGpuGmuP1ApplyLocked(State *st,bool lower,unsigned targetDdr) {
         IOLockLock(st->oob_lock);
         if(!st->gmu.poisoned && __atomic_load_n(&oobGpuRefCount,__ATOMIC_ACQUIRE)==0u) {
             const unsigned opp=(st->startup.gpu_count>kEldenGpuGmuP1IdleOpp)?kEldenGpuGmuP1IdleOpp:st->initial;
-            const unsigned bw=(targetDdr<st->bandwidth)?targetDdr:st->bandwidth;
+            const unsigned minBw=(st->bandwidth>1u)?1u:st->bandwidth;
+            const unsigned wantBw=(targetDdr<minBw)?minBw:targetDdr;
+            const unsigned bw=(wantBw<st->bandwidth)?wantBw:st->bandwidth;
             int rc=int(Sm8750GmuSetPerformance(&st->gmu,opp,bw,&st->runtime));
             if(rc) {
                 (void)Sm8750GmuSetPerformance(&st->gmu,st->initial,st->bandwidth,&st->runtime);

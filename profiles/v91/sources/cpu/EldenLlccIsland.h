@@ -76,10 +76,11 @@ static_assert (kDrv2TcsBase + kDrv2ProbeTcsCount * kDrv2TcsStride <= kDrv2MapSiz
 static constexpr uint64_t kAopSramBase = 0x0c3f0000ull;
 static constexpr uint32_t kAopStatsOffset = 0x48u;
 static constexpr uint32_t kAopMapSize = 0x1000u;
-static constexpr uint32_t kAopRecordStride = 0x30u;  // 48 B per qcom_stats record
-static constexpr uint32_t kAopRecordCount = 3u;      // aosd / cxsd / ddr
+static constexpr uint32_t kAopRecordStride = 0x40u;  // 64 B per SM8750 AOP record (Explore C verified)
+static constexpr uint32_t kAopRecordCount = 3u;      // aosd (+0x00) / ddr (+0x40) / slot2 (+0x80)
 
 static_assert (kAopSramBase + kAopStatsOffset == 0x0c3f0048ull, "AOP stats phys");
+static_assert (kAopStatsOffset + kAopRecordCount * kAopRecordStride <= kAopMapSize, "AOP 64B records fit in 4KiB");
 
 struct LlccIo {
   void *context;
@@ -377,4 +378,229 @@ inline const char *probeModeName (uint32_t mode)
   }
 }
 
+// -----------------------------------------------------------------------------
+// Wave 47 Pack #37: Phase L3-B Empty-Set DRV2 SLEEP/WAKE TCS + 7-Gate TZ-Safe + AOP 64 B Delta
+// Rebased onto b0eeed9 (Pack #28). 0 raw EL1 LLCC MMIO (retail TB322FC Gunyah Stage-2/XPU safe).
+// Pure scalar ARM64 (-mgeneral-regs-only), 0 FP/SIMD, 0 __mod_init_func, stack <= 512 B.
+// Strictly empty SLEEP/WAKE sets (0 votes written: DDR/CX/MX active votes untouched,
+// guaranteeing DPU 12.0 Bonded Dual-DSI Video Mode cannot underrun or reset).
+// -----------------------------------------------------------------------------
+static constexpr uint32_t kDrv2SolverHwBit = 1u << 24;
+static constexpr uint32_t kDrv2TcsWait = 0x20u;
+static constexpr uint32_t kDrv2TcsCmdStride = 24u;
+static constexpr uint32_t kDrv2TcsCmdMsgId = 0x34u;
+static constexpr uint32_t kDrv2TcsCmdAddr = 0x38u;
+static constexpr uint32_t kDrv2TcsCmdData = 0x3cu;
+static constexpr uint32_t kDrv2TcsCmdStatus = 0x40u;
+static constexpr uint32_t kDrv2TcsActiveStart = 0u;
+static constexpr uint32_t kDrv2TcsActiveCount = 3u;  // TCS 0..2 ACTIVE
+static constexpr uint32_t kDrv2TcsSleepStart = 3u;   // TCS 3..4 SLEEP
+static constexpr uint32_t kDrv2TcsWakeStart = 5u;    // TCS 5..6 WAKE
+static constexpr uint32_t kDrv2TcsSetCount = 2u;
+static constexpr uint32_t kDrv2TcsFast = 7u;         // TCS 7 fast-path (never written)
+static constexpr uint32_t kDrv2TcsMaxCmds = 16u;
+static constexpr uint32_t kDrv2RpmhSleepMsgId = 0x00010008u;  // write, len=8, no resp
+static constexpr uint32_t kDrv2RpmhWakeMsgId = 0x00010108u;   // write, len=8, RESP_REQ bit8=1 (k27 0087)
+static constexpr uint32_t kDrv2SyncTries = 100u;
+static constexpr uint32_t kAppsPcPowerState = 0x0200c354u;
+static constexpr uint64_t kGunyahVdogPet = 0x86000007ull;
+static constexpr uint32_t kAppsPcFailLimit = 4u;
+
+static_assert (kDrv2TcsSleepStart == kDrv2TcsActiveStart + kDrv2TcsActiveCount, "SLEEP TCS starts at 3");
+static_assert (kDrv2TcsWakeStart == kDrv2TcsSleepStart + kDrv2TcsSetCount, "WAKE TCS starts at 5");
+static_assert (kDrv2TcsFast == kDrv2TcsWakeStart + kDrv2TcsSetCount, "FAST TCS is 7");
+static_assert (kDrv2TcsBase + (kDrv2TcsFast + 1u) * kDrv2TcsStride <= kDrv2MapSize, "TCS 0..7 fits in 0x3000");
+static_assert (kDrv2TcsCmdStatus + 8u + (kDrv2TcsMaxCmds - 1u) * kDrv2TcsCmdStride <= kDrv2TcsStride, "16 cmds/TCS");
+static_assert ((kDrv2RpmhWakeMsgId & (1u << 8)) != 0u && (kDrv2RpmhSleepMsgId & (1u << 8)) == 0u, "WAKE RESP_REQ");
+
+struct Drv2Io {
+  void *context;
+  uint32_t (*read) (void *context, uint32_t offset);
+  void (*write) (void *context, uint32_t offset, uint32_t value);
+  void (*pause) (void *context);
+};
+
+constexpr uint32_t tcsReg (uint32_t tcs, uint32_t reg)
+{
+  return kDrv2TcsBase + tcs * kDrv2TcsStride + reg;
+}
+
+constexpr uint32_t tcsCmdReg (uint32_t tcs, uint32_t reg, uint32_t cmd)
+{
+  return tcsReg (tcs, reg) + cmd * kDrv2TcsCmdStride;
+}
+
+enum L3bGateReason : uint32_t {
+  kL3bOk = 0,
+  kL3bOff = 1,
+  kL3bStaleDisarm = 2,
+  kL3bPsciOsi = 3,
+  kL3bLlccLive = 4,  // deprecated_tz_blocked: retail TB322FC blocks raw EL1 LLCC MMIO (never triggered)
+  kL3bDrv2Unmapped = 5,
+  kL3bDrv2Layout = 6,
+  kL3bSolverHw = 7,
+  kL3bActiveBusy = 8,
+  kL3bForeignTcs = 9,
+  kL3bGpiDmaBusy = 10,
+  kL3bDisarmWriteFail = 11,
+};
+
+inline const char *l3bGateName (L3bGateReason r)
+{
+  switch (r) {
+    case kL3bOk: return "ok";
+    case kL3bOff: return "off";
+    case kL3bStaleDisarm: return "stale_disarm";
+    case kL3bPsciOsi: return "psci_not_osi";
+    case kL3bLlccLive: return "llcc_deprecated_tz_blocked";
+    case kL3bDrv2Unmapped: return "drv2_unmapped";
+    case kL3bDrv2Layout: return "drv2_layout";
+    case kL3bSolverHw: return "solver_hw_on";
+    case kL3bActiveBusy: return "active_tcs_busy";
+    case kL3bForeignTcs: return "foreign_sleep_wake_tcs";
+    case kL3bGpiDmaBusy: return "gpi_dma_or_screen_on";
+    case kL3bDisarmWriteFail: return "disarm_readback_fail";
+  }
+  return "unknown";
+}
+
+struct L3bGateInput {
+  uint32_t mode;          // 0=off, 1=empty-set apps-pc, 2=also replace foreign armed TCS 3..6
+  bool stale;             // latched true if any post-wake disarm failed readback
+  bool psciOk;            // PSCI CPU_SUSPEND available
+  bool osiActive;         // PSCI SET_SUSPEND_MODE(OS_INITIATED) succeeded
+  bool drv2Mapped;        // DRV2 0x16520000 (0x3000) mapped
+  int32_t gpiDmaActive;   // >0 while GPI DMA burst is active
+  int32_t cl5Inhibit;     // >0 while latency-sensitive I/O inhibits cl5/ss3
+  bool screenOff;         // true when elden_screen_off_state bit 0 == 1 (Touch-DMA in WKG 0x13)
+};
+
+struct L3bFlushResult {
+  L3bGateReason reason;
+  uint32_t rscId;
+  uint32_t major;
+  uint32_t minor;
+  uint32_t numTcs;
+  uint32_t ncmd;
+  uint32_t solverCfg;
+  uint32_t busyMask;
+  uint32_t amcMask;
+  uint32_t foreignMask;
+  uint32_t foundEnable[4];  // TCS 3..6 CMD_ENABLE before disarm
+  uint32_t writes;
+  bool wrote;
+  uint32_t badReg;
+  uint32_t badSeen;
+  uint32_t badWant;
+};
+
+inline bool drv2LayoutOk (uint32_t major, uint32_t numTcs, uint32_t ncmd)
+{
+  return (major == 3u) && (numTcs >= (kDrv2TcsWakeStart + kDrv2TcsSetCount)) &&
+         (numTcs <= 16u) && (ncmd >= 1u) && (ncmd <= kDrv2TcsMaxCmds);
+}
+
+inline bool drv2ActiveTcsBusy (const Drv2Io &io, uint32_t tcs)
+{
+  return (io.read (io.context, tcsReg (tcs, kDrv2TcsStatus)) != 1u) ||
+         (io.read (io.context, tcsReg (tcs, kDrv2TcsControl)) != 0u) ||
+         (io.read (io.context, tcsReg (tcs, kDrv2TcsCmdEnable)) != 0u);
+}
+
+inline bool drv2WriteSync (const Drv2Io &io, uint32_t reg, uint32_t val, L3bFlushResult *out)
+{
+  if (!io.write || !io.read) { return false; }
+  io.write (io.context, reg, val);
+  if (out != nullptr) { out->writes++; }
+  uint32_t seen = 0;
+  for (uint32_t i = 0; i < kDrv2SyncTries; ++i) {
+    seen = io.read (io.context, reg);
+    if (seen == val) { return true; }
+    if (io.pause != nullptr) { io.pause (io.context); }
+  }
+  if (out != nullptr) {
+    out->badReg = reg;
+    out->badSeen = seen;
+    out->badWant = val;
+  }
+  return false;
+}
+
+// Strictly read-only 7-gate TZ-Safe pre-check (0 raw EL1 LLCC MMIO) before any DRV2 write or apps-pc (0x0200c354) call.
+inline L3bGateReason checkL3bGates (const L3bGateInput &in, const Drv2Io &io, L3bFlushResult *out)
+{
+  *out = {};
+  if (in.mode == 0u) { return out->reason = kL3bOff; }
+  if (in.stale) { return out->reason = kL3bStaleDisarm; }
+  if (!in.psciOk || !in.osiActive) { return out->reason = kL3bPsciOsi; }
+  if (!in.drv2Mapped || !io.read) { return out->reason = kL3bDrv2Unmapped; }
+
+  out->rscId = io.read (io.context, kDrv2RscId);
+  out->solverCfg = io.read (io.context, kDrv2SolverCfg);
+  const uint32_t cfg = io.read (io.context, kDrv2PrntChldCfg);
+  out->major = (out->rscId >> 16) & 0xffu;
+  out->minor = (out->rscId >> 8) & 0xffu;
+  out->numTcs = (cfg >> 12) & 0x3fu;
+  out->ncmd = (cfg >> 27) & 0x1fu;
+  if (!drv2LayoutOk (out->major, out->numTcs, out->ncmd)) { return out->reason = kL3bDrv2Layout; }
+  if ((out->solverCfg & kDrv2SolverHwBit) != 0u) { return out->reason = kL3bSolverHw; }
+
+  for (uint32_t t = kDrv2TcsSleepStart; t < kDrv2TcsFast; ++t) {
+    if (io.read (io.context, tcsReg (t, kDrv2TcsControl)) != 0u) { out->amcMask |= 1u << t; }
+    const uint32_t en = io.read (io.context, tcsReg (t, kDrv2TcsCmdEnable));
+    out->foundEnable[t - kDrv2TcsSleepStart] = en;
+    if (en != 0u) { out->foreignMask |= 1u << t; }
+  }
+  if (out->amcMask != 0u) { return out->reason = kL3bDrv2Layout; }
+
+  for (uint32_t t = kDrv2TcsActiveStart; t < kDrv2TcsSleepStart; ++t) {
+    if (drv2ActiveTcsBusy (io, t)) { out->busyMask |= 1u << t; }
+  }
+  if (out->busyMask != 0u) { return out->reason = kL3bActiveBusy; }
+  if ((out->foreignMask != 0u) && (in.mode != 2u)) { return out->reason = kL3bForeignTcs; }
+  if ((in.gpiDmaActive != 0) || (in.cl5Inhibit > 0) || !in.screenOff) { return out->reason = kL3bGpiDmaBusy; }
+  return out->reason = kL3bOk;
+}
+
+// Disarms SLEEP (TCS 3..4) and WAKE (TCS 5..6) CMD_ENABLE = 0 with readback sync. Never touches TCS 0..2 or TCS 7.
+inline bool disarmDrv2SleepWake (const Drv2Io &io, L3bFlushResult *out)
+{
+  bool ok = true;
+  for (uint32_t t = kDrv2TcsSleepStart; t < kDrv2TcsFast; ++t) {
+    ok = drv2WriteSync (io, tcsReg (t, kDrv2TcsCmdEnable), 0u, out) && ok;
+  }
+  return ok;
+}
+
+// Phase L3-B empty-set preparation: checks all 7 TZ-Safe gates, then guarantees TCS 3..6 CMD_ENABLE = 0 (0 votes written).
+inline L3bGateReason prepareEmptyDrv2Sets (const L3bGateInput &in, const Drv2Io &io, L3bFlushResult *out)
+{
+  if (checkL3bGates (in, io, out) != kL3bOk) { return out->reason; }
+  out->wrote = true;
+  if (!disarmDrv2SleepWake (io, out)) { return out->reason = kL3bDisarmWriteFail; }
+  return out->reason = kL3bOk;
+}
+
+struct AopDelta {
+  uint32_t statType;
+  uint32_t dCount;
+  uint64_t dAccumTicks;
+  uint64_t dAccumUs;
+};
+
+// Converts 19.2 MHz AOP ticks to microseconds using overflow-safe pure 64-bit integer math (0 FP/SIMD).
+constexpr uint64_t aopTicksToUs (uint64_t ticks)
+{
+  return (ticks / 96ull) * 5ull + ((ticks % 96ull) * 5ull) / 96ull;
+}
+
+inline AopDelta computeAopDelta (const AopStatRecord &before, const AopStatRecord &after)
+{
+  AopDelta d = {};
+  d.statType = after.statType;
+  d.dCount = (after.count >= before.count) ? (after.count - before.count) : 0u;
+  d.dAccumTicks = (after.accumulated >= before.accumulated) ? (after.accumulated - before.accumulated) : 0ull;
+  d.dAccumUs = aopTicksToUs (d.dAccumTicks);
+  return d;
+}
 }  // namespace eldenl3

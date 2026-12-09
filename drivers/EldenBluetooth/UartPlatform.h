@@ -58,6 +58,8 @@ int elden_wcn_uart_baud(EldenWcnUart *,uint32_t baud);
 int elden_wcn_uart_flow(EldenWcnUart *,bool ready);
 int elden_wcn_uart_write(EldenWcnUart *,const uint8_t *,size_t,unsigned timeout_ms);
 int elden_wcn_uart_read(EldenWcnUart *,uint8_t *,size_t,size_t *bytes);
+bool elden_wcn_uart_is_idle(const EldenWcnUart *);
+void elden_wcn_uart_ensure_cgc(EldenWcnUart *);
 /* Requires the same physical owner to verify radio-stopped. Outstanding RX
  * can then be discarded explicitly; unknown SE state retains every resource. */
 int elden_wcn_uart_release(EldenWcnUart *);

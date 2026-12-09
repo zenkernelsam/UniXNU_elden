@@ -23,6 +23,9 @@ extern "C" {
 void elden_usb_log_putc(char);
 void psignal(proc_t,int);
 int PE_parse_boot_argn(const char *,void *,int);
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+int elden_wcn_uart_backend_is_idle(void) __attribute__((weak_import));
+void elden_wcn_uart_backend_idle_hint(int enter) __attribute__((weak_import));
 }
 namespace {
 constexpr const char *ControlName="com.apple.uart.sk.bluetooth";
@@ -35,7 +38,25 @@ struct Host{
     OSData *address_property=nullptr,*le_property=nullptr;
     proc_t client_proc=nullptr;
     uint32_t kick=0,room=0;bool withdrawing=false;
+    uint8_t clk_gate_enabled=0,clk_gated=0;
+    uint64_t idle_since_ms=0;
+    uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
 };
+constexpr uint32_t kEldenBtClkGateDefault=0u; /* Wave 47-P38 default-off (+0 B boot-args); elden-bt-clk-gate=1 opt-in */
+constexpr uint64_t kEldenBtClkGateHoldMs=1000ULL;
+constexpr unsigned kEldenBtClkGateSleepMs=250u;
+static uint32_t bt_read_screen_off(void){
+    return (&elden_screen_off_state!=nullptr)
+        ?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;
+}
+static bool bt_uart_is_idle(void){
+    return (&elden_wcn_uart_backend_is_idle!=nullptr)?(elden_wcn_uart_backend_is_idle()!=0):false;
+}
+static void bt_clk_gate_exit(Host *h){
+    if(!h->clk_gated)return;
+    h->clk_gated=0u;h->idle_since_ms=0ULL;++h->gate_exits;
+    if(&elden_wcn_uart_backend_idle_hint!=nullptr)elden_wcn_uart_backend_idle_hint(0);
+}
 static Host *gEldenBtHost;
 static unsigned host_public_state;
 static void log(const char *line){for(const char *p=line;*p;p++)elden_usb_log_putc(*p);elden_usb_log_putc('\n');}
@@ -43,7 +64,9 @@ static uint64_t now_ms(void *){uint64_t ns;absolutetime_to_nanoseconds(mach_abso
 static uint64_t deadline(unsigned ms){uint64_t value;clock_interval_to_deadline(ms,kMillisecondScale,&value);return value;}
 static void lock(void *p,int take){Host *h=static_cast<Host *>(p);if(take)IOLockLock(h->lock);else IOLockUnlock(h->lock);}
 static int uart_write(void *p,const uint8_t *data,uint32_t bytes,unsigned timeout){
-    Host *h=static_cast<Host *>(p);return h->uart.write(h->uart.context,data,bytes,timeout);
+    Host *h=static_cast<Host *>(p);
+    if(h->clk_gated)bt_clk_gate_exit(h);
+    return h->uart.write(h->uart.context,data,bytes,timeout);
 }
 static uint32_t uart_read(void *p,uint8_t *data,uint32_t max){
     Host *h=static_cast<Host *>(p);size_t bytes=h->uart.read(h->uart.context,data,max);
@@ -174,6 +197,9 @@ extern "C" int elden_bt_host_publish(const EldenWcnStartupIo *uart,const uint8_t
     uint32_t bt_ibs=1u;
     (void)PE_parse_boot_argn("elden-bt-ibs",&bt_ibs,sizeof(bt_ibs));
     h->bridge.ibs.sleep_enabled=bt_ibs?1u:0u;
+    uint32_t bt_clk_gate=kEldenBtClkGateDefault;
+    (void)PE_parse_boot_argn("elden-bt-clk-gate",&bt_clk_gate,sizeof(bt_clk_gate));
+    h->clk_gate_enabled=(bt_clk_gate==1u)?1u:0u;
     pb_bridge_up(&h->bridge,rx,rest,(uint32_t)bytes);gEldenBtHost=h;
     if(!control(h)||!publish(h,address)){
         pb_bridge_fail(&h->bridge);finish(h);return -19;
@@ -200,8 +226,36 @@ extern "C" void elden_bt_host_run(void){
                 h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending,
                 (unsigned)h->bridge.ibs.sleep_enabled,h->bridge.ibs.sleeps_sent,h->bridge.ibs.wakes_sent,h->bridge.ibs.failures);log(b);
         }
-        if(ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline((unsigned)ms),THREAD_UNINT);h->kick=0;IOLockUnlock(h->lock);}
+        unsigned sleep_ms=(unsigned)ms;
+        if(h->clk_gate_enabled){
+            const bool screen_off=(bt_read_screen_off()!=0u);
+            const bool ibs_sleeping=(h->bridge.ibs.sleep_enabled!=0u &&
+                                     h->bridge.ibs.tx==PbIbsAsleep &&
+                                     h->bridge.ibs.peer_awake==0u);
+            const bool bridge_idle=(h->bridge.link==PbLinkUp && h->bridge.ready!=0u &&
+                                    h->bridge.pending==0u && sleep_ms>=PbBridgeIdlePollMs);
+            const bool uart_idle=bt_uart_is_idle();
+            if(screen_off && ibs_sleeping && bridge_idle && uart_idle){
+                if(h->idle_since_ms==0ULL)h->idle_since_ms=now;
+                if(now>=h->idle_since_ms+kEldenBtClkGateHoldMs){
+                    if(!h->clk_gated){
+                        h->clk_gated=1u;++h->gate_enters;
+                        if(&elden_wcn_uart_backend_idle_hint!=nullptr)elden_wcn_uart_backend_idle_hint(1);
+                        if(h->gate_enters<=4u){
+                            char gl[128];snprintf(gl,sizeof(gl),"\nELDEN_BT_CLK_GATE state=enter enters=%u sleep=%ums",h->gate_enters,kEldenBtClkGateSleepMs);log(gl);
+                        }
+                    }
+                    if(sleep_ms<kEldenBtClkGateSleepMs)sleep_ms=kEldenBtClkGateSleepMs;
+                    ++h->gated_sleeps;
+                }
+            }else{
+                h->idle_since_ms=0ULL;
+                if(h->clk_gated)bt_clk_gate_exit(h);
+            }
+        }
+        if(sleep_ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline(sleep_ms),THREAD_UNINT);bool kicked=(h->kick!=0u);h->kick=0;IOLockUnlock(h->lock);if(kicked&&h->clk_gated)bt_clk_gate_exit(h);}
     }
+    if(h->clk_gated)bt_clk_gate_exit(h);
     finish(h);
 }
 extern "C" unsigned elden_bt_host_state(void){return __atomic_load_n(&host_public_state,__ATOMIC_ACQUIRE);}

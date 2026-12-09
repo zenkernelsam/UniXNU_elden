@@ -85,7 +85,7 @@ bool g_portable_ready;
 bool g_station_native_started;
 bool g_chip_dead;
 bool g_wake_asserted;
-static constexpr uint32_t kEldenWifiDeepPsDefault = 0u; /* Default OFF (+0 B boot-args); 1=DTIM, 2=+MHI M2, 3=+PCIe0 L1SS */
+static constexpr uint32_t kEldenWifiDeepPsDefault = 3u; /* Default ON (Wave 47-Sprint 10, +0 B boot-args); 0=OFF kill-switch, 1=DTIM, 2=+MHI M2, 3=+PCIe0 L1SS */
 static constexpr uint32_t kEldenWifiDeepDtimDefault = 3u;
 uint32_t g_deep_ps_mode = kEldenWifiDeepPsDefault;
 uint32_t g_deep_ps_dtim = kEldenWifiDeepDtimDefault;

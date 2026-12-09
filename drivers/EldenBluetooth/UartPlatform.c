@@ -484,3 +484,22 @@ int elden_wcn_uart_release(EldenWcnUart *u){
     }
     u->acquired=false;u->quarantined=false;u->stage=4;return 0;
 }
+bool elden_wcn_uart_is_idle(const EldenWcnUart *u){
+    if(!u||!u->acquired||u->quarantined)return false;
+    EldenWcnUart *mu=(EldenWcnUart *)u;
+    if(rd(mu,EldenWcnUartSe,PB_SE_STATUS)&PB_STATUS_M_ACTIVE)return false;
+    if(u->dma_active){
+        if(u->dma_rx_ready!=0u)return false;
+        if(rd(mu,EldenWcnUartSe,DMA_TX_IRQ_STAT)&(DMA_IRQ_DONE|DMA_IRQ_EOT))return false;
+        if(rd(mu,EldenWcnUartSe,DMA_RX_IRQ_STAT)&(DMA_IRQ_DONE|DMA_IRQ_EOT))return false;
+        return true;
+    }
+    return (rd(mu,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC)==0u;
+}
+void elden_wcn_uart_ensure_cgc(EldenWcnUart *u){
+    if(!u||!u->acquired||u->quarantined)return;
+    uint32_t cgc=rd(u,EldenWcnUartSe,PB_SE_CGC_CTRL);
+    if((cgc&0x7fu)!=0x7fu)wr(u,EldenWcnUartSe,PB_SE_CGC_CTRL,cgc|0x7fu);
+    uint32_t dcfg=rd(u,EldenWcnUartSe,PB_SE_DMA_GENERAL_CFG);
+    if((dcfg&0xfu)!=0xfu)wr(u,EldenWcnUartSe,PB_SE_DMA_GENERAL_CFG,dcfg|0xfu);
+}

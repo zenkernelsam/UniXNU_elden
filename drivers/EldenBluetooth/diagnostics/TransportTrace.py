@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parents[3]
 HASHES={'BootstrapStatus.cpp':'d28f627fc522eace30b7bce8bc19caeee875a9dce35a1339aad73eb42f6bdeac',
-        'NativeHost.cpp':'591531700321ac037fb5f21819ad21441b3381eeabd8900da5f29ca126a5fc92'}
+        'NativeHost.cpp':'3bd7059eb4191c2a375a251a5e61f89433f962fdd3d093e8a3aeb0bb82edbf8e'}
 def source(name):
     data=(ROOT/'drivers/EldenBluetooth'/name).read_bytes()
     if hashlib.sha256(data).hexdigest()!=HASHES[name]:raise ValueError('Native transport source changed')

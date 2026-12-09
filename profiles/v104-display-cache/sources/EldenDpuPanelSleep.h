@@ -910,6 +910,10 @@ static bool restartScanoutWithFullPixelLatch() {
         if (((rdPa(intfReg(1u, kIntfStatus)) & kIntfStatusOn) != 0u) &&
             ((rdPa(intfReg(2u, kIntfStatus)) & kIntfStatusOn) != 0u)) {
             (void)wrPa(mdpReg(kTopIntrClear), kUnderrunBits);
+            // Wait 1 full VSync after INTF1/INTF2 status ON + CTL flush clear,
+            // then clear TOP_INTR_CLEAR underrun bits again for clean Direct Scanout handoff.
+            IOSleep(18u);
+            (void)wrPa(mdpReg(kTopIntrClear), kUnderrunBits);
             return true;
         }
         IOSleep(1u);

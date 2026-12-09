@@ -50,6 +50,7 @@ struct Context{
     Region regions[3];EldenWcnUart uart={};uint64_t epoch=0;
     IOBufferMemoryDescriptor *dma_mem=nullptr;uint8_t *dma_va=nullptr;uint64_t dma_pa=0;
     size_t dcache_line=64;bool dma_prepared=false;bool dma_pinned=false;
+    volatile uint32_t tx_in_flight=0;
     ~Context(){
         if(dma_mem&&!dma_pinned){
             if(dma_prepared)dma_mem->IOGeneralMemoryDescriptor::complete(kIODirectionInOut);
@@ -120,7 +121,10 @@ static int gcc_lock(void *,bool acquire){
     return EldenWcnUartBusy;
 }
 static int send(void *p,const uint8_t *data,size_t bytes,unsigned timeout){
-    Context *c=static_cast<Context *>(p);int rc=elden_wcn_uart_write(&c->uart,data,bytes,timeout);
+    Context *c=static_cast<Context *>(p);
+    __atomic_fetch_add(&c->tx_in_flight,1u,__ATOMIC_ACQ_REL);
+    int rc=elden_wcn_uart_write(&c->uart,data,bytes,timeout);
+    __atomic_fetch_sub(&c->tx_in_flight,1u,__ATOMIC_ACQ_REL);
     if(rc){
         log("\nELDEN_BT_UART tx error=%d stage=%u quarantine=%u\n",rc,c->uart.stage,c->uart.quarantined);
         if(c->uart.dma.enabled){
@@ -204,4 +208,16 @@ extern "C" int elden_wcn_uart_backend_close(void *handle){
         c->uart.first_discarded_rx);
     if(c->uart.dma.enabled&&rc)c->dma_pinned=true;
     if(!rc)dispose(c);return rc;
+}
+extern "C" int elden_wcn_uart_backend_is_idle(void){
+    Context *c=active_context;
+    if(!c)return 0;
+    if(__atomic_load_n(&c->tx_in_flight,__ATOMIC_ACQUIRE)!=0u)return 0;
+    return elden_wcn_uart_is_idle(&c->uart)?1:0;
+}
+extern "C" void elden_wcn_uart_backend_idle_hint(int enter){
+    Context *c=active_context;
+    if(!c||!enter)return;
+    if(__atomic_load_n(&c->tx_in_flight,__ATOMIC_ACQUIRE)!=0u)return;
+    elden_wcn_uart_ensure_cgc(&c->uart);
 }
