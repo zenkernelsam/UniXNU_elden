@@ -7,6 +7,9 @@ extern "C" unsigned native_legacy_fb_cache_mode(void);
 #include "EldenDpuSurvey.h"
 #include "EldenDpuPcc.h"
 #include "EldenDpuNightShift.h"
+#ifndef ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI
+#define ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI 1
+#endif
 extern "C" {
 #include "EldenDisplay165HzPacing.c"
 #include "EldenPeriodEstimator.c"
@@ -27,6 +30,7 @@ extern "C" {
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 #include "EldenDpuFlip.h"
+#include "EldenDpuDirectScanout.h"
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
@@ -721,9 +725,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         elden_dpu_flip::startIfEnabled();
+        elden_dpu_direct::startIfEnabled();
     }
     void stopPllAndFence() {
         elden_dpu_flip::stopIfRunning();
+        elden_dpu_direct::stopIfRunning();
         disarmFenceWatch();
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
         if(fenceWakeSource) {
@@ -946,12 +952,14 @@ public:
             cancelWakeBacklightTimer();
             updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
+            elden_dpu_direct::revertToSplash("power_off");
             dropSources();
             notifyBacklightDisplay(false);
         } else {
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
             elden_dpu::pcc::onDisplayWake();
+            elden_dpu_direct::onDisplayWake();
             if(backlightBlanked) {
                 if(wakeBacklightTimer) {
                     pendingWakeBacklight=true;
@@ -1068,6 +1076,7 @@ public:
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+2624,sizeof(surface));
         if(!surface) {
+            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("blank_swap");
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0,pw=0,ph=0;getDisplayDimensions(&bw,&bh);eldenPanelFromSystem(bw,bh,&pw,&ph);
@@ -1112,6 +1121,27 @@ public:
         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+        }
+        if(!gpuBypass && elden_dpu_direct::isActive()) {
+            if(turn!=0u) {
+                elden_dpu_direct::revertToSplash("rotated_fallback");
+            } else {
+                if(!gpuWrote(request,memory,allocation))return;
+                if(elden_dpu_direct::tryDirectScanout(surface,memory,width,height,sourceStride,allocation)) {
+                    const uint64_t doneAbs=mach_absolute_time();
+                    if(dispPacingReady) {
+                        uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
+                        dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
+                        (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
+                    }
+                    transferred=true;
+                    hasPresentedFrame=true;
+                    completeWakeBacklightIfPending();
+                    native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+                    finishTransfer(request);
+                    return;
+                }
+            }
         }
         if(!gpuBypass && elden_gpu_rotate_present) {
             if(!gpuWrote(request,memory,allocation))return;
@@ -1527,22 +1557,22 @@ public:
         return elden_dpu::pcc::handleSetColorRemapMode(mode);
     }
 #if defined(ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI) && ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI
-    // Direct 21H461 IOMobileFramebufferLegacy overrides: enable once 21H461
-    // vtable slots for set_matrix / set_color_remap_mode / setBrightnessCorrection
-    // are named in OriginalLegacyFramebufferABI.h (verified via llvm-objdump).
+    // Direct 21H461 IOMobileFramebufferLegacy overrides (verified via 21H461
+    // kernelcache + dyld_shared_cache IOMobileFramebuffer.framework):
+    //   slot 202 (+0x650) set_matrix, slot 205 (+0x668) set_color_remap_mode,
+    //   slot 207 (+0x678) setBrightnessCorrection.
+    // Base 21H461 stubs unconditionally return kIOReturnUnsupported (0xe00002c7);
+    // returning it directly avoids undefined base symbols against original-bindings.S.
     IOReturn set_matrix(unsigned int location,const unsigned long long (*matrix)[3][3]) override {
-        if(!elden_dpu::pcc::isNightShiftActive())
-            return IOMobileFramebufferLegacy::set_matrix(location,matrix);
+        if(!elden_dpu::pcc::isNightShiftActive()) return kIOReturnUnsupported;
         return eldenPccSetMatrix(location,matrix ? &((*matrix)[0][0]) : nullptr);
     }
     IOReturn set_color_remap_mode(uint32_t mode) override {
-        if(!elden_dpu::pcc::isNightShiftActive())
-            return IOMobileFramebufferLegacy::set_color_remap_mode(mode);
+        if(!elden_dpu::pcc::isNightShiftActive()) return kIOReturnUnsupported;
         return eldenPccSetColorRemapMode(mode);
     }
     IOReturn setBrightnessCorrection(unsigned int gainQ16) override {
-        if(!elden_dpu::pcc::isNightShiftActive())
-            return IOMobileFramebufferLegacy::setBrightnessCorrection(gainQ16);
+        if(!elden_dpu::pcc::isNightShiftActive()) return kIOReturnUnsupported;
         return eldenPccSetBrightnessCorrection(gainQ16);
     }
 #endif

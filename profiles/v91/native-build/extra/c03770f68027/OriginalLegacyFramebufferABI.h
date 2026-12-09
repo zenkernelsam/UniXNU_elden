@@ -96,12 +96,12 @@ public:
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque199();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque200();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque201();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque202();
+ virtual IOReturn set_matrix(unsigned int,const unsigned long long (*)[3][3]);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque203();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque204();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque205();
+ virtual IOReturn set_color_remap_mode(uint32_t);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque206();
- virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque207();
+ virtual IOReturn setBrightnessCorrection(unsigned int);
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque208();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque209();
  virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque210();

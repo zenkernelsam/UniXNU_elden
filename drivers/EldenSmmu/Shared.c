@@ -69,7 +69,7 @@ static int program_write32(void *p,size_t off,uint32_t value){struct shared *s=p
     uint32_t bank=s->leases[s->write_group].bank,cb=0x80000+4096*bank;int allowed=0;
     if(s->write_mode==1){
         allowed=off==0x1000+4*bank||off==0x1800+4*bank||off==cb||off==cb+0x10||off==cb+0x30||off==cb+0x38||off==cb+0x3c||off==cb+0x58||off==cb+0x610||off==cb+0x618||off==cb+0x7f0;
-        for(unsigned i=0;i<s->status.route_count;i++)if((s->routes[i].bank==bank||(s->routes[i].bank==0u&&s->write_group==EldenSmmuSharedSensor))&&(off==0x800+4*s->routes[i].slot||off==0xc00+4*s->routes[i].slot))allowed=1;
+        for(unsigned i=0;i<s->status.route_count;i++)if((s->routes[i].bank==bank||(s->routes[i].bank==0u&&(s->write_group==EldenSmmuSharedSensor||s->write_group==EldenSmmuSharedWifi)))&&(off==0x800+4*s->routes[i].slot||off==0xc00+4*s->routes[i].slot))allowed=1;
     }else if(s->write_mode==2)allowed=(off==cb&&!value)||off==cb+0x610||off==cb+0x7f0;
     if(!allowed)return -13;
     int rc=write_guard(s);if(rc)return rc;s->status.writes++;rc=result(s->ops.io.write32(s->ops.io.cookie,off,value));
@@ -326,19 +326,44 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
     __atomic_store_n(&g_bt_dma_route_ok,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&g_bt_dma_route_slot,0u,__ATOMIC_RELEASE);
     if(elden_bt_dma_boot_requested&&elden_bt_dma_boot_requested()){
-        unsigned slot=s->next_free_slot+(enabled_group(s,EldenSmmuSharedSensor)?4u:0u);
+        const uint32_t bt_sid=0x423u;
+        unsigned start_slot=s->next_free_slot+(enabled_group(s,EldenSmmuSharedSensor)?4u:0u);
+        if(start_slot<8u)start_slot=8u;
         unsigned idx=s->status.route_count;
-        uint32_t cur_smr=0,cur_s2cr=0;
-        if(slot>=8u&&slot<132u&&idx<EldenSmmuBootMaxRoutes){
-            int brc=rd(s,0x800+4*slot,&cur_smr);
-            if(!brc)brc=rd(s,0xc00+4*slot,&cur_s2cr);
-            if(!brc&&cur_smr==0u&&cur_s2cr==InvalidS2cr){
-                const uint32_t bt_sid=0x423u;
+        int already_mapped=0,scan_err=0;
+        for(unsigned cand=0u;cand<132u;cand++){
+            uint32_t cur_smr=0,cur_s2cr=0;
+            int brc=rd(s,0x800+4*cand,&cur_smr);
+            if(brc){scan_err=1;break;}
+            if(cur_smr&0x80000000u){
+                uint32_t smr_id=cur_smr&0x7fffu;
+                uint32_t smr_mask=(cur_smr>>16)&0x7fffu;
+                if((bt_sid&~smr_mask)==(smr_id&~smr_mask)){
+                    already_mapped=1;
+                    if(!rd(s,0xc00+4*cand,&cur_s2cr)&&cur_s2cr==0u){
+                        __atomic_store_n(&g_bt_dma_route_slot,cand,__ATOMIC_RELEASE);
+                        __atomic_store_n(&g_bt_dma_route_ok,1u,__ATOMIC_RELEASE);
+                    }
+                    break;
+                }
+            }
+        }
+        if(!already_mapped&&!scan_err&&idx<EldenSmmuBootMaxRoutes){
+            unsigned slot=132u;
+            for(unsigned cand=start_slot;cand<132u;cand++){
+                uint32_t cur_smr=0,cur_s2cr=0;
+                int brc=rd(s,0x800+4*cand,&cur_smr);
+                if(!brc)brc=rd(s,0xc00+4*cand,&cur_s2cr);
+                if(brc)break;
+                if(cur_smr==0u&&cur_s2cr==InvalidS2cr){slot=cand;break;}
+            }
+            if(slot>=8u&&slot<132u){
                 s->routes[idx]=(EldenSmmuBootRoute){slot,0u,0x80000000u|bt_sid,0u,0u,0u};
                 s->route_smr[idx]=0u;s->route_s2cr[idx]=InvalidS2cr;
                 s->status.route_count=idx+1u;
-                s->write_group=EldenSmmuSharedWifi;s->write_mode=1;
-                brc=put(s,0xc00+4*slot,0u);
+                s->write_group=enabled_group(s,EldenSmmuSharedSensor)?EldenSmmuSharedSensor:EldenSmmuSharedWifi;
+                s->write_mode=1;
+                int brc=put(s,0xc00+4*slot,0u);
                 if(!brc)brc=put(s,0x800+4*slot,0x80000000u|bt_sid);
                 s->write_mode=0;
                 if(!brc){
