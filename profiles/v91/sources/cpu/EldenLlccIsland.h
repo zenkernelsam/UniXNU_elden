@@ -336,4 +336,45 @@ inline char sanitizeAscii (uint8_t c)
   return (c >= 0x20u && c <= 0x7eu) ? static_cast<char> (c) : '.';
 }
 
+// Wave 47 Pack #28: TZ-Safe L3-0 read-only probe sub-modes.
+// Retail TB322FC blocks raw NS-EL1 LLCC broadcast MMIO (0x26864000 / 0x26841300)
+// via Gunyah Stage-2 / XPU. Split probes into non-coupled modes with 0 LLCC MMIO.
+enum ProbeMode : uint32_t {
+  kProbeOff = 0u,
+  kProbeAopOnly = 1u,      // Read-only AOP RPMh Sleep Stats SRAM (0x0c3f0048) only
+  kProbeAopAndDrv2 = 2u,   // Read-only AOP (0x0c3f0048) + APPS RSC DRV2 (0x16520000)
+  kProbeDrv2Only = 3u,     // Read-only APPS RSC DRV2 (0x16520000) only
+};
+
+static constexpr uint32_t kProbeWaitStepMs = 500u;
+static constexpr uint32_t kProbeWaitMaxMs = 45000u;
+static constexpr uint32_t kProbePostCdcSettleMs = 1000u;
+static constexpr uint32_t kProbeFallbackDelayMs = 15000u;
+
+inline bool probeWantsAop (uint32_t mode)
+{
+  return (mode == kProbeAopOnly) || (mode == kProbeAopAndDrv2);
+}
+
+inline bool probeWantsDrv2 (uint32_t mode)
+{
+  return (mode == kProbeAopAndDrv2) || (mode == kProbeDrv2Only);
+}
+
+inline bool probeWantsLlcc (uint32_t)
+{
+  return false;
+}
+
+inline const char *probeModeName (uint32_t mode)
+{
+  switch (mode) {
+    case kProbeOff: return "off";
+    case kProbeAopOnly: return "aop_only";
+    case kProbeAopAndDrv2: return "aop_and_drv2";
+    case kProbeDrv2Only: return "drv2_only";
+    default: return "unknown";
+  }
+}
+
 }  // namespace eldenl3

@@ -45,6 +45,7 @@ static constexpr uint32_t kDarkDbDefault      = 1u;    // 1=SunUEFI (+0x1EC/+0x1
 static constexpr uint32_t kBaseHz             = 120u;
 static constexpr uint32_t kExpectHtotal       = 424u;
 static constexpr uint32_t kExpectVtotal120    = 3400u; // vsync=4, vbp=330, vactive=3040, vfp=26
+static constexpr uint32_t kExpectVactiveEnd   = 3374u; // vsync(4) + vbp(330) + vactive(3040)
 static constexpr uint32_t kWindowLo           = 400u;  // safely inside active lines (334..3374)
 static constexpr uint32_t kWindowHi           = 2600u;
 static constexpr uint32_t kWindowIrqLo        = 380u;
@@ -100,6 +101,7 @@ static constexpr uint32_t kIntfVsyncPeriod    = 0x00Cu;
 static constexpr uint32_t kIntfCountEn        = 0x0A8u;
 static constexpr uint32_t kIntfFrameCount     = 0x0ACu;
 static constexpr uint32_t kIntfLineCount      = 0x0B0u;
+static constexpr uint32_t kIntfProgFetch      = 0x170u;
 static constexpr uint32_t kIntfAvrControl     = 0x270u;
 static constexpr uint32_t kIntfProgFetchBit   = 1u << 31;
 
@@ -120,6 +122,9 @@ struct DarkVfpState {
     uint32_t origHtotal;
     uint32_t origVtotal;
     uint32_t origDsiTotal[2];
+    uint32_t progFetchEn;
+    uint32_t origIntfCfg[2];
+    uint32_t origProgFetch[2];
     uint32_t downCount;
     uint32_t upCount;
     uint32_t failCount;
@@ -195,7 +200,9 @@ static inline bool mdpOffsetAllowed(uint32_t off) {
            off == (kIntf1Base + kIntfCountEn) ||
            off == (kIntf2Base + kIntfCountEn) ||
            off == (kIntf1Base + kIntfVsyncPeriod) ||
-           off == (kIntf2Base + kIntfVsyncPeriod);
+           off == (kIntf2Base + kIntfVsyncPeriod) ||
+           off == (kIntf1Base + kIntfProgFetch) ||
+           off == (kIntf2Base + kIntfProgFetch);
 }
 
 static inline bool dsiOffsetAllowed(uint32_t off) {
@@ -330,12 +337,16 @@ static __attribute__((noinline)) const char *preflightCheck(DarkVfpState &st) {
 
     const uint32_t cfg1 = rd32(st.mdp, kIntf1Base + kIntfConfig);
     const uint32_t cfg2 = rd32(st.mdp, kIntf2Base + kIntfConfig);
-    if (((cfg1 | cfg2) & kIntfProgFetchBit) != 0u) return "prog_fetch_on";
+    const uint32_t pf1  = rd32(st.mdp, kIntf1Base + kIntfProgFetch);
+    const uint32_t pf2  = rd32(st.mdp, kIntf2Base + kIntfProgFetch);
+    IOLog("\nELDEN_DPU_DARK_VFP preflight intf_cfg=0x%x/0x%x prog_fetch=0x%x/0x%x\n",
+          cfg1, cfg2, pf1, pf2);
 
     const uint32_t avr1 = rd32(st.mdp, kIntf1Base + kIntfAvrControl);
     const uint32_t avr2 = rd32(st.mdp, kIntf2Base + kIntfAvrControl);
     if (((avr1 | avr2) & 1u) != 0u) return "avr_active";
 
+    if ((cfg1 & kIntfProgFetchBit) != (cfg2 & kIntfProgFetchBit)) return "prog_fetch_asym";
     const uint32_t hctl1 = rd32(st.mdp, kIntf1Base + kIntfHsyncCtl);
     const uint32_t hctl2 = rd32(st.mdp, kIntf2Base + kIntfHsyncCtl);
     const uint32_t h1 = hctl1 >> 16;
@@ -346,6 +357,21 @@ static __attribute__((noinline)) const char *preflightCheck(DarkVfpState &st) {
     if (per1 != per2 || (per1 % h1) != 0u) return "period_mismatch";
     const uint32_t vt = per1 / h1;
     if (vt != kExpectVtotal120) return "vtotal_not_120hz";
+
+    if ((cfg1 & kIntfProgFetchBit) != 0u) {
+        if (pf1 != pf2 || pf1 == 0u) return "prog_fetch_invalid";
+        const uint32_t pfLine = (pf1 - 1u) / h1;
+        if (pfLine < kExpectVactiveEnd || pfLine >= vt) return "prog_fetch_oob";
+        st.progFetchEn = 1u;
+        st.origProgFetch[0] = pf1;
+        st.origProgFetch[1] = pf2;
+    } else {
+        st.progFetchEn = 0u;
+        st.origProgFetch[0] = 0u;
+        st.origProgFetch[1] = 0u;
+    }
+    st.origIntfCfg[0] = cfg1;
+    st.origIntfCfg[1] = cfg2;
 
     const uint32_t dCtrl0 = rd32(st.dsi[0], kDsiCtrl);
     const uint32_t dCtrl1 = rd32(st.dsi[1], kDsiCtrl);
@@ -411,6 +437,8 @@ struct SwitchOutcome {
     uint32_t latchUs;
     uint32_t underrun;
     uint32_t measuredMilliHz;
+    uint32_t targetVtotal;
+    uint32_t targetProgFetch;
 };
 
 static __attribute__((noinline)) SwitchOutcome executeSwitch(
@@ -421,6 +449,13 @@ static __attribute__((noinline)) SwitchOutcome executeSwitch(
     const uint32_t targetPeriod = toVtotal * st.origHtotal;
     const uint32_t targetDsi0 = ((toVtotal - 1u) << 16) | (st.origDsiTotal[0] & 0xFFFFu);
     const uint32_t targetDsi1 = ((toVtotal - 1u) << 16) | (st.origDsiTotal[1] & 0xFFFFu);
+    // SM8750 DPU 12.0 programmable fetch start (+0x170): start = (vtotal - fetch_lines) * htotal + 1 + offset.
+    // Stretching VFP keeps the exact same fetch_lines before VSYNC: orig + (toVtotal - origVtotal) * htotal.
+    const uint32_t pfDelta = (toVtotal >= st.origVtotal) ? (toVtotal - st.origVtotal) * st.origHtotal : 0u;
+    const uint32_t targetPf0 = st.progFetchEn ? (st.origProgFetch[0] + pfDelta) : 0u;
+    const uint32_t targetPf1 = st.progFetchEn ? (st.origProgFetch[1] + pfDelta) : 0u;
+    out.targetVtotal = toVtotal;
+    out.targetProgFetch = targetPf0;
     uint32_t dbEnOff = 0u, dbFlushOff = 0u;
     dbOffsets(st.dbMode, dbEnOff, dbFlushOff);
 
@@ -458,6 +493,10 @@ static __attribute__((noinline)) SwitchOutcome executeSwitch(
             if (ok && dbFlushOff != 0u) {
                 ok = wrDsiGuarded(st, l, dbFlushOff, 1u);
             }
+        }
+        if (ok && st.progFetchEn != 0u) {
+            ok = wrMdpGuarded(st, kIntf1Base + kIntfProgFetch, targetPf0) &&
+                 wrMdpGuarded(st, kIntf2Base + kIntfProgFetch, targetPf1);
         }
         if (ok) {
             ok = wrMdpGuarded(st, kIntf1Base + kIntfVsyncPeriod, targetPeriod) &&
@@ -527,6 +566,12 @@ static __attribute__((noinline)) SwitchOutcome executeSwitch(
     if (rd32(st.dsi[0], kDsiTotal) != targetDsi0 ||
         rd32(st.dsi[1], kDsiTotal) != targetDsi1) {
         out.why = "dsi_total_readback";
+        return out;
+    }
+    if (st.progFetchEn != 0u &&
+        (rd32(st.mdp, kIntf1Base + kIntfProgFetch) != targetPf0 ||
+         rd32(st.mdp, kIntf2Base + kIntfProgFetch) != targetPf1)) {
+        out.why = "prog_fetch_readback";
         return out;
     }
 
@@ -629,8 +674,9 @@ static __attribute__((noinline)) void onDisplayOff() {
     if (sw.ok) {
         gDarkVfp.currentHz = gDarkVfp.darkHz;
         gDarkVfp.downCount++;
-        IOLog("\nELDEN_DPU_DARK_VFP down=1 hz=%u->%u latch_us=%u mhz=%u underrun=0x%x cnt=%u\n",
-              kBaseHz, gDarkVfp.darkHz, sw.latchUs, sw.measuredMilliHz, sw.underrun, gDarkVfp.downCount);
+        IOLog("\nELDEN_DPU_DARK_VFP down=1 hz=%u->%u vtotal=%u pf=0x%x latch_us=%u mhz=%u underrun=0x%x cnt=%u\n",
+              kBaseHz, gDarkVfp.darkHz, sw.targetVtotal, sw.targetProgFetch,
+              sw.latchUs, sw.measuredMilliHz, sw.underrun, gDarkVfp.downCount);
         return;
     }
 
@@ -664,8 +710,9 @@ static __attribute__((noinline)) void onDisplayOn() {
     if (sw.ok) {
         gDarkVfp.currentHz = kBaseHz;
         gDarkVfp.upCount++;
-        IOLog("\nELDEN_DPU_DARK_VFP up=1 hz=%u->%u latch_us=%u underrun=0x%x cnt=%u\n",
-              fromHz, kBaseHz, sw.latchUs, sw.underrun, gDarkVfp.upCount);
+        IOLog("\nELDEN_DPU_DARK_VFP up=1 hz=%u->%u vtotal=%u pf=0x%x latch_us=%u underrun=0x%x cnt=%u\n",
+              fromHz, kBaseHz, sw.targetVtotal, sw.targetProgFetch,
+              sw.latchUs, sw.underrun, gDarkVfp.upCount);
     } else {
         gDarkVfp.bootBlocked = 1u;
         gDarkVfp.failCount++;

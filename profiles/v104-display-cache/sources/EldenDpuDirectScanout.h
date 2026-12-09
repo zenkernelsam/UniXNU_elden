@@ -668,10 +668,11 @@ static inline bool isActive() {
 }
 
 static __attribute__((noinline)) void startIfEnabled() {
-    unsigned mode = 0u;
+    unsigned mode = 1u; // Wave 47-S7: promoted default-on (+0 B boot-args; elden-dpu-direct=0 kill-switch)
     PE_parse_boot_argn("elden-dpu-direct", &mode, sizeof(mode));
     if (mode == 0u) {
-        return; // Default-off: 0 MMIO, 0 page-table alloc, 0 IRQ, +0 B boot-args
+        IOLog("\nELDEN_DPU_DIRECT disabled via boot-arg elden-dpu-direct=0\n");
+        return; // Explicit 0-B fuse: 0 MMIO, 0 page-table alloc, 0 IRQ
     }
     if (__atomic_exchange_n(&gDirect.started, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return;

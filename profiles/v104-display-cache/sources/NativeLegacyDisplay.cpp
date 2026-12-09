@@ -5,6 +5,7 @@ extern "C" unsigned native_legacy_fb_cache_mode(void);
 #include "NativeLatchSchedule.h"
 #include "EldenMdpLineWaiter.h"
 #include "EldenDpuSurvey.h"
+#include "EldenDpuCphyProbe.h"
 #include "EldenDpuPcc.h"
 #include "EldenDpuNightShift.h"
 #ifndef ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI
@@ -1028,6 +1029,7 @@ public:
         dpuRotRingEnabled=(dpuRotRing!=0);
         mdpLineWaiter.start();
         elden_dpu::runBootSurveyIfEnabled();
+        elden_dpu::cphy_probe::runStage0CphyProbeIfEnabled();
         elden_dpu::pcc::startIfEnabled();
         startPllAndFence();
         startVsync();return true;
