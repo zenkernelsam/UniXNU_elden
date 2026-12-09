@@ -32,7 +32,7 @@ extern "C" void native_adreno_gpu_fence_irq(uint32_t hwDone) __attribute__((weak
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
-static constexpr uint32_t kEldenGpuIdleVotesDefault=0u; /* default-off (+0 B boot-args); elden-gpu-idle-votes=1 opt-in */
+static constexpr uint32_t kEldenGpuIdleVotesDefault=1u; /* Wave 47-S4 promoted default-on (+0 B boot-args); elden-gpu-idle-votes=0 fuse */
 static constexpr uint64_t kEldenGpuIdleVotesDelayUs=1000000ULL; /* > 1000 ms screen-off + outstanding==0 */
 static constexpr uint32_t kEldenGpuIdleVotesRailVlvl=0x140u;    /* SM8750 NOM_L1 (safe floor for MMCX/UFS/USB/PCIe) */
 static constexpr uint32_t kEldenGpuIdleVotesDdrIndex=3u;        /* 6.07 GB/s >= 2x 2.78 GB/s 120Hz scanout, ACV perfmode=0 */

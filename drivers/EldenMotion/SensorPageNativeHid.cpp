@@ -55,6 +55,41 @@ void elden_usb_log_putc(char);
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 boolean_t ml_at_interrupt_context(void);
 void elden_sensor_page_hid_static_init(void) __asm__("__GLOBAL__sub_I_SensorPageNativeHid.cpp");
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+}
+
+namespace {
+static constexpr uint32_t kEldenSensorBackoffDefault = 0u; /* default-off (+0 B); elden-sensor-backoff=1 opt-in */
+static constexpr uint32_t kEldenSensorBindNormalMs = 50u;
+static constexpr uint32_t kEldenSensorBindDarkMs = 500u;
+static constexpr uint32_t kEldenSensorWaitNormalMs = 200u;
+static constexpr uint32_t kEldenSensorWaitDarkMs = 500u;
+static volatile uint32_t gEldenSensorBackoffMode = 2u; /* 2=unparsed, 0=off, 1=on */
+static volatile uint32_t gEldenSensorDarkHits = 0u;
+
+static inline bool eldenSensorBackoffEnabled(void) {
+    uint32_t mode = __atomic_load_n(&gEldenSensorBackoffMode, __ATOMIC_ACQUIRE);
+    if (mode == 2u) {
+        uint32_t val = kEldenSensorBackoffDefault;
+        PE_parse_boot_argn("elden-sensor-backoff", &val, sizeof(val));
+        mode = (val != 0u) ? 1u : 0u;
+        __atomic_store_n(&gEldenSensorBackoffMode, mode, __ATOMIC_RELEASE);
+    }
+    return mode != 0u;
+}
+
+static inline bool eldenSensorScreenOff(void) {
+    return (&elden_screen_off_state != nullptr) &&
+           ((__atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+}
+
+static inline uint32_t eldenSensorPollMs(uint32_t normalMs, uint32_t darkMs) {
+    if (eldenSensorBackoffEnabled() && eldenSensorScreenOff()) {
+        __atomic_add_fetch(&gEldenSensorDarkHits, 1u, __ATOMIC_RELAXED);
+        return darkMs;
+    }
+    return normalMs;
+}
 }
 
 class EldenSensorPageHid;
@@ -564,7 +599,7 @@ public:
         auto *self = OSDynamicCast(EldenSensorPageHid, owner);
         if (!self || __atomic_load_n(&self->closed, __ATOMIC_ACQUIRE)) return;
         if (!self->ensureDriverBound()) {
-            src->setTimeoutMS(50);
+            src->setTimeoutMS(eldenSensorPollMs(kEldenSensorBindNormalMs, kEldenSensorBindDarkMs));
             return;
         }
         if (self->kind == ELDEN_SENSOR_HID_ORIENT &&
@@ -572,7 +607,7 @@ public:
             uint64_t baseMs = __atomic_load_n(&gMotionFirstSampleMs, __ATOMIC_ACQUIRE);
             uint64_t tickNowMs = now_ms_monotonic();
             if (baseMs == 0) {
-                src->setTimeoutMS(200);
+                src->setTimeoutMS(eldenSensorPollMs(kEldenSensorWaitNormalMs, kEldenSensorWaitDarkMs));
                 return;
             }
             if (!__atomic_load_n(&gOrientDelivered, __ATOMIC_ACQUIRE)) {
@@ -624,7 +659,7 @@ public:
             IOHIDDevice::stop(provider);
             return false;
         }
-        timer->setTimeoutMS(50);
+        timer->setTimeoutMS(eldenSensorPollMs(kEldenSensorBindNormalMs, kEldenSensorBindDarkMs));
         return true;
     }
 

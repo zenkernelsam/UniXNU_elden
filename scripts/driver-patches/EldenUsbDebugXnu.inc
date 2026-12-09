@@ -41,7 +41,7 @@ extern "C" int elden_recovery_rpc_schedule(void);
 static volatile unsigned gEldenUserFaultEnabled, gEldenUserFaultCount;
 static volatile unsigned gEldenUsbWriteEnabled, gEldenUsbRingEnabled;
 static volatile unsigned gEldenUsbDualCdcEnabled, gEldenDiagCacheLogEnabled;
-static constexpr unsigned kEldenUsbIdleDefault=0u; /* default-off (+0 B boot-args); eusb-idle=1 opt-in */
+static constexpr unsigned kEldenUsbIdleDefault=1u; /* Wave 47-S4 promoted default-on (+0 B boot-args); eusb-idle=0 fuse */
 static constexpr uint32_t kEldenUsbIdleBusyMs=1u, kEldenUsbIdleOpenMs=20u;
 static constexpr uint32_t kEldenUsbIdleAttachedMs=50u, kEldenUsbIdleDeepMs=250u;
 static constexpr uint64_t kEldenUsbIdleBusyHoldMs=200ULL, kEldenUsbIdleQuietMs=3000ULL;

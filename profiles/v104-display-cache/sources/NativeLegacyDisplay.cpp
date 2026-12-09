@@ -32,6 +32,7 @@ extern "C" {
 #include <pexpert/pexpert.h>
 #include "EldenDpuFlip.h"
 #include "EldenDpuDirectScanout.h"
+#include "EldenDpuDarkVfp.h"
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
@@ -828,8 +829,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         elden_dpu_flip::startIfEnabled();
         elden_dpu_direct::startIfEnabled();
+        elden_dpu_dark_vfp::initIfEnabled();
     }
     void stopPllAndFence() {
+        elden_dpu_dark_vfp::shutdown();
         elden_dpu_flip::stopIfRunning();
         elden_dpu_direct::stopIfRunning();
         releaseRotRing();
@@ -1061,7 +1064,9 @@ public:
             presentIsRotRing=false;presentRotRingSlot=0;
             dropSources();
             notifyBacklightDisplay(false);
+            elden_dpu_dark_vfp::onDisplayOff();
         } else {
+            elden_dpu_dark_vfp::onDisplayOn();
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
             elden_dpu::pcc::onDisplayWake();

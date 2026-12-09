@@ -781,7 +781,7 @@ void nw_wifi_control_stats_get(void *out) { if (out) memset(out, 0, 64); }
 int nw_wifi_control_transport_set(const void *) { return 0; }
 void nw_wifi_control_writable(uint64_t) {}
 
-static constexpr uint32_t kEldenWifiAspmDefault = 0u; /* default-off (+0 B boot-args); =1 explore, =2 dark-idle */
+static constexpr uint32_t kEldenWifiAspmDefault = 1u; /* Wave 47-S4 promoted default-on (+0 B boot-args); =0 fuse, =2 dark-idle */
 static eldenwifi::AspmState g_aspm = {};
 static uint32_t g_aspm_mode = kEldenWifiAspmDefault;
 static uint32_t g_aspm_root_exp = 0u;

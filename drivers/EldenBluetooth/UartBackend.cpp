@@ -121,7 +121,15 @@ static int gcc_lock(void *,bool acquire){
 }
 static int send(void *p,const uint8_t *data,size_t bytes,unsigned timeout){
     Context *c=static_cast<Context *>(p);int rc=elden_wcn_uart_write(&c->uart,data,bytes,timeout);
-    if(rc)log("\nELDEN_BT_UART tx error=%d stage=%u quarantine=%u\n",rc,c->uart.stage,c->uart.quarantined);
+    if(rc){
+        log("\nELDEN_BT_UART tx error=%d stage=%u quarantine=%u\n",rc,c->uart.stage,c->uart.quarantined);
+        if(c->uart.dma.enabled){
+            Region &se=c->regions[EldenWcnUartSe];
+            log("\nELDEN_BT_UART tx-dma-diag st=%08x mode=%08x if=%08x ti=%08x tlen=%08x mi=%08x ios=%08x\n",
+                se.read(PB_SE_STATUS),se.read(PB_SE_DMA_MODE),se.read(0x2004u),
+                se.read(0xc40u),se.read(0xc54u),se.read(PB_SE_M_IRQ_STATUS),se.read(PB_SE_IOS));
+        }
+    }
     return rc;
 }
 static size_t receive(void *p,uint8_t *data,size_t capacity){

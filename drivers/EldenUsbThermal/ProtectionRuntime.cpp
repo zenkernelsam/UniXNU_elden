@@ -14,6 +14,7 @@ extern "C" {
 void elden_usb_log_putc(char);
 __attribute__((weak)) volatile uint32_t sm8750_adc_owner;
 unsigned elden_recovery_deadline_remaining(void) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 }
 namespace {
 using namespace elden_thermal_native;
@@ -21,6 +22,25 @@ constexpr uint32_t ProtectionOwner=0x54484d35;
 static volatile unsigned running,stopRequested;
 static volatile unsigned pulseState;
 static volatile uint64_t coldToken;
+constexpr uint32_t kEldenThermalBackoffDefault=0u; /* default-off (+0 B); elden-sensor-backoff=1 opt-in */
+constexpr uint32_t kEldenThermalPauseTotalMs=5000u;
+constexpr uint32_t kEldenThermalStepNormalMs=100u;
+constexpr uint32_t kEldenThermalStepDarkMs=1000u;
+static volatile uint32_t thermalBackoffMode=2u; /* 2=unparsed, 0=off, 1=on */
+static volatile uint32_t thermalDarkSteps=0u;
+bool thermalBackoffEnabled(){
+    uint32_t mode=__atomic_load_n(&thermalBackoffMode,__ATOMIC_ACQUIRE);
+    if(mode==2u){
+        uint32_t val=kEldenThermalBackoffDefault;
+        PE_parse_boot_argn("elden-sensor-backoff",&val,sizeof(val));
+        mode=(val!=0u)?1u:0u;
+        __atomic_store_n(&thermalBackoffMode,mode,__ATOMIC_RELEASE);
+    }
+    return mode!=0u;
+}
+bool thermalScreenOff(){
+    return (&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
+}
 void report(const char *format,...){
     char text[352];va_list a;va_start(a,format);vsnprintf(text,sizeof(text),format,a);va_end(a);
     for(const char *p=text;*p;p++)elden_usb_log_putc(*p);
@@ -51,7 +71,19 @@ int closeInputs(Protection *p){
     int first=elden_thermal_pin_set(&p->pins,1,1),second=elden_thermal_pin_set(&p->pins,2,1);
     report("\nELDEN_THERMAL fail-closed port1=%d port2=%d\n",first,second);return first?first:second;
 }
-bool pause(){for(unsigned n=0;n<50&&!__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE);n++)IOSleep(100);return !__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE);}
+bool pause(){
+    uint32_t elapsedMs=0u;
+    while(elapsedMs<kEldenThermalPauseTotalMs&&!__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE)){
+        const bool dark=thermalBackoffEnabled()&&thermalScreenOff();
+        uint32_t step=dark?kEldenThermalStepDarkMs:kEldenThermalStepNormalMs;
+        const uint32_t rem=kEldenThermalPauseTotalMs-elapsedMs;
+        if(step>rem)step=rem;
+        if(dark)__atomic_add_fetch(&thermalDarkSteps,1u,__ATOMIC_RELAXED);
+        IOSleep(step);
+        elapsedMs+=step;
+    }
+    return !__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE);
+}
 bool pulseCold(const EldenThermalInput &in,const EldenThermalAction &action){
     return action.armed&&!action.fault_latched&&action.level[0]==0&&action.level[1]==0&&in.battery_valid&&
         in.connector_valid[0]&&in.connector_valid[1]&&in.connector_mc[0]>=10000&&in.connector_mc[0]<40000&&

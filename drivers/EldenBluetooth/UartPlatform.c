@@ -124,7 +124,9 @@ static void cancel_tx(EldenWcnUart *u);
 #define DMA_RX_IRQ_CLR_EN 0xd50u
 #define DMA_RX_LEN_IN 0xd54u
 #define DMA_RX_FSM_RST 0xd58u
-#define DMA_IF_EN 0xe00u
+#define DMA_IF_EN 0x2004u
+#define DMA_TX_ATTR_EOT_BUF 1u
+#define DMA_UART_PARAM_RFR_OPEN (1u<<7)
 #define DMA_IRQ_DONE 1u
 #define DMA_IRQ_EOT 2u
 #define DMA_IRQ_SBE 4u
@@ -133,7 +135,7 @@ static void cancel_tx(EldenWcnUart *u);
 #define DMA_PACK_4X8_0 0x4380eu
 #define DMA_PACK_4X8_1 0xc3e0eu
 #define DMA_RX_STALE_160 160u
-#define DMA_RFR_OFF 3u
+#define DMA_RFR_OFF (PB_UART_RFR_MANUAL|PB_UART_RFR_NOT_READY)
 static bool dma_valid_cfg(const EldenWcnUartDma *d){
     if(!d||!d->enabled||!d->cache_sync||!d->tx_va||!d->tx_pa||d->tx_size<ELDEN_BT_DMA_TX_SIZE||(d->tx_pa&63u)||d->rx_size<ELDEN_BT_DMA_RX_SIZE)return false;
     for(unsigned i=0;i<ELDEN_BT_DMA_RX_COUNT;i++){
@@ -142,9 +144,17 @@ static bool dma_valid_cfg(const EldenWcnUartDma *d){
     return true;
 }
 static void dma_rfr(EldenWcnUart *u,bool ready){
-    /* de1b1411: stopped flow deasserts RTS across baud changes */
-    wr(u,EldenWcnUartSe,PB_SE_UART_TX_TRANS_CFG,ready?0u:2u);
+    /* Keep CTS hardware flow enabled; deassert RTS via MANUAL_RFR when paused. */
+    wr(u,EldenWcnUartSe,PB_SE_UART_TX_TRANS_CFG,0u);
     wr(u,EldenWcnUartSe,PB_SE_UART_MANUAL_RFR,ready?0u:DMA_RFR_OFF);
+}
+static int dma_rx_start(EldenWcnUart *u){
+    if(!u->engine.ready)return EldenWcnUartProtocol;
+    if(u->engine.rx_running)return 0;
+    wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,0xffffffffu);
+    wr(u,EldenWcnUartSe,PB_SE_S_CMD0,PB_UART_START_RX|DMA_UART_PARAM_RFR_OPEN);
+    u->engine.rx_running=1;
+    return 0;
 }
 static void dma_rx_arm(EldenWcnUart *u){
     if(!u->dma_active||u->dma_rx_busy||u->dma_rx_ready>=ELDEN_BT_DMA_RX_COUNT)return;
@@ -163,7 +173,9 @@ static void dma_rx_arm(EldenWcnUart *u){
 static int dma_rx_stop(EldenWcnUart *u){
     if(!u->dma_active)return 0;
     dma_rfr(u,false);
+    if(stop_rx(u))return u->error;
     if(u->dma_rx_busy){
+        wr(u,EldenWcnUartSe,DMA_RX_IRQ_SET,DMA_IRQ_RESET_DONE);
         wr(u,EldenWcnUartSe,DMA_RX_FSM_RST,1u);
         bool done=false;
         for(unsigned n=0;n<2000;n++){
@@ -174,18 +186,18 @@ static int dma_rx_stop(EldenWcnUart *u){
         if(!done)return fail(u,EldenWcnUartTimeout,true);
         u->dma_rx_busy=false;
     }
-    if(stop_rx(u))return u->error;
     u->dma_rx_head=0;u->dma_rx_ready=0;u->dma_rx_off=0;
     return 0;
 }
 static void dma_tx_cancel(EldenWcnUart *u){
+    cancel_tx(u);
+    wr(u,EldenWcnUartSe,DMA_TX_IRQ_SET,DMA_IRQ_RESET_DONE);
     wr(u,EldenWcnUartSe,DMA_TX_FSM_RST,1u);
     for(unsigned n=0;n<2000;n++){
         if(rd(u,EldenWcnUartSe,DMA_TX_IRQ_STAT)&DMA_IRQ_RESET_DONE)break;
         delay(u,10);
     }
     wr(u,EldenWcnUartSe,DMA_TX_IRQ_CLR,0xffffffffu);
-    cancel_tx(u);
 }
 /* stop_rx + DMA helpers defined above */
 int elden_wcn_uart_acquire(EldenWcnUart *u){
@@ -236,14 +248,17 @@ int elden_wcn_uart_acquire(EldenWcnUart *u){
         wr(u,EldenWcnUartSe,DMA_TX_IRQ_CLR,0xffffffffu);
         wr(u,EldenWcnUartSe,DMA_RX_IRQ_CLR,0xffffffffu);
         wr(u,EldenWcnUartSe,PB_SE_DMA_MODE,1u);
-        wr(u,EldenWcnUartSe,DMA_IF_EN,rd(u,EldenWcnUartSe,DMA_IF_EN)|1u);
+        if((rd(u,EldenWcnUartSe,DMA_IF_EN)&1u)==0u)
+            wr(u,EldenWcnUartSe,DMA_IF_EN,rd(u,EldenWcnUartSe,DMA_IF_EN)|1u);
+        wr(u,EldenWcnUartSe,PB_SE_S_IRQ_EN,
+           rd(u,EldenWcnUartSe,PB_SE_S_IRQ_EN)&~(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST));
         wr(u,EldenWcnUartSe,PB_SE_TX_PACK0,DMA_PACK_4X8_0);wr(u,EldenWcnUartSe,PB_SE_TX_PACK1,DMA_PACK_4X8_1);
         wr(u,EldenWcnUartSe,PB_SE_RX_PACK0,DMA_PACK_4X8_0);wr(u,EldenWcnUartSe,PB_SE_RX_PACK1,DMA_PACK_4X8_1);
         wr(u,EldenWcnUartSe,PB_SE_UART_RX_STALE,DMA_RX_STALE_160);
         if(u->engine.rx_depth>2)wr(u,EldenWcnUartSe,PB_SE_RFR_WATERMARK,u->engine.rx_depth-2u);
         if(rd(u,EldenWcnUartSe,PB_SE_DMA_MODE)!=1u||
            rd(u,EldenWcnUartSe,PB_SE_TX_PACK0)!=DMA_PACK_4X8_0)return fail(u,EldenWcnUartProtocol,true);
-        if(pb_geni_rx_start(&u->engine))return fail(u,EldenWcnUartProtocol,true);
+        if(dma_rx_start(u))return fail(u,EldenWcnUartProtocol,true);
         u->dma_active=true;u->rfr_ready=true;u->baud=115200;
         dma_rfr(u,true);dma_rx_arm(u);
         u->stage=3;u->acquired=true;return 0;
@@ -273,8 +288,10 @@ int elden_wcn_uart_baud(EldenWcnUart *u,uint32_t baud){
     else if(stop_rx(u))return u->error;
     if((rc=apply_rate(u,rate))||pb_geni_set_clock(&u->engine,rate->div,u->level))
         return fail(u,rc?rc:EldenWcnUartProtocol,true);
-    if(pb_geni_rx_start(&u->engine))return fail(u,EldenWcnUartProtocol,true);
-    if(u->dma_active)dma_rx_arm(u);
+    if(u->dma_active){
+        if(dma_rx_start(u))return fail(u,EldenWcnUartProtocol,true);
+        dma_rx_arm(u);
+    }else if(pb_geni_rx_start(&u->engine))return fail(u,EldenWcnUartProtocol,true);
     u->baud=baud;return 0;
 }
 static void cancel_tx(EldenWcnUart *u){
@@ -308,7 +325,7 @@ int elden_wcn_uart_write(EldenWcnUart *u,const uint8_t *data,size_t size,unsigne
             wr(u,EldenWcnUartSe,PB_SE_M_CMD0,PB_UART_START_TX);
             wr(u,EldenWcnUartSe,DMA_TX_PTR_L,(uint32_t)u->dma.tx_pa);
             wr(u,EldenWcnUartSe,DMA_TX_PTR_H,(uint32_t)(u->dma.tx_pa>>32));
-            wr(u,EldenWcnUartSe,DMA_TX_ATTR,0u);
+            wr(u,EldenWcnUartSe,DMA_TX_ATTR,DMA_TX_ATTR_EOT_BUF);
             wr(u,EldenWcnUartSe,DMA_TX_LEN,(uint32_t)chunk);
             rc=EldenWcnUartTimeout;
             for(unsigned n=0;n<timeout*40u+1000u;n++){
