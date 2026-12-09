@@ -230,10 +230,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             OSSafeReleaseNULL(backlightSvc);
             return;
         }
+        const bool wasBlanked=backlightBlanked;
         backlightBlanked=!on;
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
         if(!on)elden_dpu_dark_vfp::onDisplayOff();
+        if(on && wasBlanked)elden_dpu::pcc::onDisplayWake();
     }
     static void wakeBacklightFired(OSObject *owner,IOTimerEventSource *) {
         static_cast<NativeLegacyDisplay *>(owner)->wakeBacklightTimeout();

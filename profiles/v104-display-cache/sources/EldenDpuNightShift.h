@@ -8,14 +8,16 @@
 //   - 0 __DATA,__mod_init_func (trivial zero-init POD singleton in __DATA,__bss)
 //   - +0 B added to sizeof(NativeLegacyDisplay)
 //   - Every function stack frame << 512 B (scratch buffers live in static POD)
-//   - Default-off (`elden-dpu-pcc=0`): 0 MMIO, 0 alloc, +0 B boot-args
+//   - Default-on (`kEldenDpuPccDefault = kModeNightShift = 1u`, +0 B boot-args;
+//     explicit `elden-dpu-pcc=0` 0-B kill-switch: 0 MMIO, 0 alloc)
 //   - `elden-dpu-pcc=test`: warm test diagonal (R=1.00, G=0.82, B=0.62) + 60ms verify
 //   - `elden-dpu-pcc=1`: system Night Shift (`set_matrix` / `set_color_remap_mode`
-//     / `setBrightnessCorrection` / `callPlatformFunction`) + `setPowerState(1)` wake replay
+//     / `setBrightnessCorrection` / `callPlatformFunction`) + dual-path wake replay
 
 #include "EldenDpuPcc.h"
 
 #ifndef ELDEN_DPU_PCC_HOST_TEST
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #endif
@@ -26,6 +28,9 @@ namespace pcc {
 static constexpr uint8_t kModeOff        = 0u;
 static constexpr uint8_t kModeNightShift = 1u;
 static constexpr uint8_t kModeTestWarm   = 2u;
+// Wave 47 Pack #26: promote Night Shift hardware PCC default to ON (+0 B boot-args).
+// Retain explicit `elden-dpu-pcc=0` 0-B kill-switch (0 MMIO, 0 alloc).
+static constexpr uint8_t kEldenDpuPccDefault = kModeNightShift;
 
 // TB322FC DPU-1 verified panel DSPP mask (DSPP0 + DSPP1)
 static constexpr uint8_t kDefaultPanelDspps = 0x3u;
@@ -326,6 +331,7 @@ static __attribute__((noinline)) bool updatePanelPcc(
 #ifndef ELDEN_DPU_PCC_HOST_TEST
 
 struct PccController {
+    IOLock     *lock;           // leaf lock (never nests with DirectScanout or DarkVfp)
     uint8_t     mode;           // 0=off, 1=nightshift, 2=test
     uint8_t     initialized;
     uint8_t     ready;
@@ -345,9 +351,20 @@ struct PccController {
 
 static PccController gPcc = {};
 
+static inline void lockPcc() {
+    if (gPcc.lock) IOLockLock(gPcc.lock);
+}
+
+static inline void unlockPcc() {
+    if (gPcc.lock) IOLockUnlock(gPcc.lock);
+}
+
 static __attribute__((noinline)) uint8_t parsePccBootArg() {
     char val[16] = {};
     if (!PE_parse_boot_argn("elden-dpu-pcc", val, sizeof(val))) {
+        return kEldenDpuPccDefault;
+    }
+    if (val[0] == '0' && val[1] == '\0') {
         return kModeOff;
     }
     if (val[0] == 't' && val[1] == 'e' && val[2] == 's' && val[3] == 't' && val[4] == '\0') {
@@ -413,12 +430,19 @@ static __attribute__((noinline)) bool commitWanted(const char *tag, bool forceRe
 }
 
 // Entry point called from NativeLegacyDisplay::start() after runBootSurveyIfEnabled().
-// Default-off (`elden-dpu-pcc=0`): returns immediately with 0 MMIO, 0 alloc.
+// Default-on (`kEldenDpuPccDefault=1u`, +0 B boot-args): read-only boot capture (0 MMIO writes).
+// Explicit `elden-dpu-pcc=0` kill-switch: returns immediately with 0 MMIO, 0 alloc.
 static __attribute__((noinline)) void startIfEnabled() {
     if (gPcc.initialized) return;
     gPcc.initialized = 1u;
     gPcc.mode = parsePccBootArg();
     if (gPcc.mode == kModeOff) {
+        return;
+    }
+    gPcc.lock = IOLockAlloc();
+    if (!gPcc.lock) {
+        IOLog("\nELDEN_DPU_PCC init mode=%u default=%u ready=0 why=lock_alloc_failed\n",
+              unsigned(gPcc.mode), unsigned(kEldenDpuPccDefault));
         return;
     }
     gPcc.nightShift.reset();
@@ -429,27 +453,30 @@ static __attribute__((noinline)) void startIfEnabled() {
     gPcc.path = probeLivePath(io);
     if (!gPcc.path.ok) {
         io.close();
-        IOLog("\nELDEN_DPU_PCC init mode=%u ready=0 why=%s ver=0x%x ctl=%d video=%u dspp=0x%x\n",
-              unsigned(gPcc.mode), gPcc.path.why ? gPcc.path.why : "?",
+        IOLog("\nELDEN_DPU_PCC init mode=%u default=%u ready=0 why=%s ver=0x%x ctl=%d video=%u dspp=0x%x\n",
+              unsigned(gPcc.mode), unsigned(kEldenDpuPccDefault),
+              gPcc.path.why ? gPcc.path.why : "?",
               gPcc.path.mdssVer, int(gPcc.path.ctl),
               unsigned(gPcc.path.videoMode), unsigned(gPcc.path.dspps));
         return;
     }
     if (!capturePanelPcc(io, gPcc.path, gPcc.bootBase)) {
         io.close();
-        IOLog("\nELDEN_DPU_PCC init mode=%u ready=0 why=capture_failed\n", unsigned(gPcc.mode));
+        IOLog("\nELDEN_DPU_PCC init mode=%u default=%u ready=0 why=capture_failed\n",
+              unsigned(gPcc.mode), unsigned(kEldenDpuPccDefault));
         return;
     }
     io.close();
 
     gPcc.lastApplied = gPcc.bootBase;
     gPcc.ready = 1u;
-    IOLog("\nELDEN_DPU_PCC init mode=%u ready=1 ver=0x%x ctl=%d video=%u dspp=0x%x base_en=%u/%u\n",
-          unsigned(gPcc.mode), gPcc.path.mdssVer, int(gPcc.path.ctl),
+    IOLog("\nELDEN_DPU_PCC init mode=%u default=%u ready=1 ver=0x%x ctl=%d video=%u dspp=0x%x base_en=%u/%u\n",
+          unsigned(gPcc.mode), unsigned(kEldenDpuPccDefault), gPcc.path.mdssVer, int(gPcc.path.ctl),
           unsigned(gPcc.path.videoMode), unsigned(gPcc.path.dspps),
           unsigned(gPcc.bootBase.dspp[0].enabled), unsigned(gPcc.bootBase.dspp[1].enabled));
 
     if (gPcc.mode == kModeTestWarm) {
+        lockPcc();
         buildTestWarmPrograms(gPcc.bootBase, gPcc.path.dspps, gPcc.wantedScratch);
         IOLog("\nELDEN_DPU_PCC test_warm linear_milli=%d/%d/%d words=0x%x/0x%x/0x%x\n",
               kTestWarmR, kTestWarmG, kTestWarmB,
@@ -457,6 +484,7 @@ static __attribute__((noinline)) void startIfEnabled() {
               gPcc.wantedScratch.dspp[0].words.w[1][1],
               gPcc.wantedScratch.dspp[0].words.w[2][2]);
         (void)commitWanted("test_warm", true);
+        unlockPcc();
     }
 }
 
@@ -464,57 +492,90 @@ static __attribute__((noinline)) void startIfEnabled() {
 static __attribute__((noinline)) IOReturn handleSetMatrix(uint32_t location, const uint64_t raw[9]) {
     if (!isNightShiftActive()) return kIOReturnUnsupported;
     if (!raw) return kIOReturnBadArgument;
+    lockPcc();
+    if (!isNightShiftActive()) {
+        unlockPcc();
+        return kIOReturnUnsupported;
+    }
     ++gPcc.matrixCallCount;
     const MatrixInput r = gPcc.nightShift.setMatrix(raw, true);
     if (r == MatrixInput::Invalid) {
-        IOLog("\nELDEN_DPU_PCC set_matrix #%u loc=%u invalid\n", gPcc.matrixCallCount, location);
+        const uint32_t callNo = gPcc.matrixCallCount;
+        unlockPcc();
+        IOLog("\nELDEN_DPU_PCC set_matrix #%u loc=%u invalid\n", callNo, location);
         return kIOReturnBadArgument;
     }
     if (r == MatrixInput::Blank) {
-        IOLog("\nELDEN_DPU_PCC set_matrix #%u loc=%u blank_ignored\n", gPcc.matrixCallCount, location);
+        const uint32_t callNo = gPcc.matrixCallCount;
+        unlockPcc();
+        IOLog("\nELDEN_DPU_PCC set_matrix #%u loc=%u blank_ignored\n", callNo, location);
         return kIOReturnSuccess;
+    }
+    if (gPcc.matrixCallCount == 1u) {
+        IOLog("\nELDEN_DPU_PCC set_matrix #1 loc=%u ref=%u neutral=%u\n",
+              location, unsigned(gPcc.nightShift.haveReference),
+              gPcc.nightShift.neutral() ? 1u : 0u);
     }
     buildNightShiftPrograms(gPcc.bootBase, gPcc.nightShift, gPcc.path.dspps, gPcc.wantedScratch);
     const bool ok = commitWanted("set_matrix", false);
     if (!ok) gPcc.replay.require();
+    unlockPcc();
     return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
 // CoreBrightness / IOMobileFramebuffer setBrightnessCorrection (Q16.16 gain)
 static __attribute__((noinline)) IOReturn handleSetBrightnessCorrection(uint32_t gainQ16) {
     if (!isNightShiftActive()) return kIOReturnUnsupported;
+    lockPcc();
+    if (!isNightShiftActive()) {
+        unlockPcc();
+        return kIOReturnUnsupported;
+    }
     gPcc.nightShift.setCorrection(gainQ16);
     buildNightShiftPrograms(gPcc.bootBase, gPcc.nightShift, gPcc.path.dspps, gPcc.wantedScratch);
     const bool ok = commitWanted("set_corr", false);
     if (!ok) gPcc.replay.require();
+    unlockPcc();
     return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
 // IOMobileFramebuffer set_color_remap_mode (0 = normal/bypass, non-zero = active remap)
 static __attribute__((noinline)) IOReturn handleSetColorRemapMode(uint32_t mode) {
     if (!isNightShiftActive()) return kIOReturnUnsupported;
+    lockPcc();
+    if (!isNightShiftActive()) {
+        unlockPcc();
+        return kIOReturnUnsupported;
+    }
     ++gPcc.remapCallCount;
     gPcc.nightShift.setColorRemapMode(mode);
     IOLog("\nELDEN_DPU_PCC set_remap #%u mode=%u neutral=%u\n",
           gPcc.remapCallCount, mode, gPcc.nightShift.neutral() ? 1u : 0u);
+    bool ok = true;
     if (mode == 0u) {
         buildNightShiftPrograms(gPcc.bootBase, gPcc.nightShift, gPcc.path.dspps, gPcc.wantedScratch);
-        const bool ok = commitWanted("remap_reset", false);
+        ok = commitWanted("remap_reset", false);
         if (!ok) gPcc.replay.require();
-        return ok ? kIOReturnSuccess : kIOReturnError;
     }
-    return kIOReturnSuccess;
+    unlockPcc();
+    return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
-// Called from NativeLegacyDisplay::setPowerState(ordinal != 0) on display wake.
+// Called from NativeLegacyDisplay::setPowerState(ordinal != 0) and unblank wake path.
 static __attribute__((noinline)) void onDisplayWake() {
     if (!isEnabled()) return;
+    lockPcc();
+    if (!isEnabled()) {
+        unlockPcc();
+        return;
+    }
     gPcc.replay.require();
     if (gPcc.mode == kModeTestWarm) {
         buildTestWarmPrograms(gPcc.bootBase, gPcc.path.dspps, gPcc.wantedScratch);
     } else {
         if (gPcc.nightShift.neutral()) {
             gPcc.replay.verified();
+            unlockPcc();
             return;
         }
         buildNightShiftPrograms(gPcc.bootBase, gPcc.nightShift, gPcc.path.dspps, gPcc.wantedScratch);
@@ -528,6 +589,7 @@ static __attribute__((noinline)) void onDisplayWake() {
         gPcc.replay.defer(io.nowUs() / 1000ull);
         io.close();
     }
+    unlockPcc();
 }
 
 #endif // !ELDEN_DPU_PCC_HOST_TEST

@@ -254,10 +254,15 @@ static __attribute__((noinline)) bool checkClockGate() {
     if (!readPhys32(kDispCcPhys + kCcPclk1, pclk1)) return false;
     if (!readPhys32(kDispCcPhys + kCcByte0, byte0)) return false;
     if (!readPhys32(kDispCcPhys + kCcByte1, byte1)) return false;
-    // GDSC bit 31 = PWR_ON; CBCR bit 31 = CLK_OFF (must be 0)
-    if ((gccAhb & (1u << 31)) != 0u) return false;
-    if ((gdsc & (1u << 31)) == 0u) return false;
-    if (((ahb | mdp | pclk0 | pclk1 | byte0 | byte1) & (1u << 31)) != 0u) return false;
+    // SM8750 TB322FC: GCC_DISP_AHB_CBCR (0x00127004) reads 0x88000003 (bit 31=1,
+    // CLK_ENABLE/HW_CTL=0x3); match EldenDpuDirectScanout.h by checking (gccAhb & 1u) != 0u.
+    // GDSC bit 31 = PWR_ON; DISP_CC CBCR bit 31 = CLK_OFF (must be 0).
+    if ((gccAhb & 1u) == 0u || (gdsc & (1u << 31)) == 0u ||
+        ((ahb | mdp | pclk0 | pclk1 | byte0 | byte1) & (1u << 31)) != 0u) {
+        IOLog("\nELDEN_DPU_DARK_VFP clock_gate gcc=0x%x gdsc=0x%x ahb=0x%x mdp=0x%x pclk=0x%x/0x%x byte=0x%x/0x%x\n",
+              gccAhb, gdsc, ahb, mdp, pclk0, pclk1, byte0, byte1);
+        return false;
+    }
     return true;
 }
 
