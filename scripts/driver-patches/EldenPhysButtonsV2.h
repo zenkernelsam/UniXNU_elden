@@ -17,7 +17,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-static constexpr unsigned kEldenPhysBtnDefault = 0u;
+static constexpr unsigned kEldenPhysBtnDefault = 1u; // Wave 48-S1 promoted default-ON (elden-phys-btn=0 fuse)
 static constexpr uint32_t kEldenPhysBtnMaskValid = 0x0eu;
 static constexpr uint32_t kEldenPhysBtnReportPower = (1u << 1);
 static constexpr uint32_t kEldenPhysBtnReportVolUp = (1u << 2);

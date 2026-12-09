@@ -1,6 +1,6 @@
 {
   "schema": "elden-stage7-repro-closure-v1",
-  "wave": "47s11",
+  "wave": "48s1",
   "live_champion_baseline": {
     "wave": "47s9",
     "commit": "5be25c7",
@@ -116,6 +116,6 @@
     "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h": "68e876211ec916a13f4b3f5ec6f720898fbf410fa579f2e83cacbb61000fe290",
     "profiles/v104-display-cache/sources/EldenDpuPcc.h": "0ce0e0fd49aa6441fad215844d9756b62fc4f1c570e3576d79ff3cc0b50a0c40",
     "profiles/v91/sources/cpu/EldenLlccIsland.h": "aa8c526ddf2f7ab8f33fcbbfd82e0f60934a665515802decdcd6ae0f7093b0c4",
-    "scripts/driver-patches/EldenUsbDebugXnu.inc": "a712b4dc33a078b2a60d5be725417706393d4290f7deca1aa2059688eb96b307"
+    "scripts/driver-patches/EldenUsbDebugXnu.inc": "0cd197392321714a609f8864d79275888798751806f170ed4f85326654da17ce"
   }
 }

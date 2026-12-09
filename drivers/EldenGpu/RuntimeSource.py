@@ -45,7 +45,7 @@ static constexpr uint32_t kEldenGpuSleepFloorPanelOffDdrIndex=0u; /* 0 kB/s keep
 static constexpr uint32_t kEldenGpuSleepFloorPanelOffRailVlvl=0x80u; /* SM8750 SVS (matches GMU OPP 650 MHz level 128) */
 static constexpr uint32_t kEldenGpuGmuP1Default=1u;             /* Wave 47 Pack #34 default-OFF (+0 B): 1=GMU HFI idle perf/bw floor */
 static constexpr uint32_t kEldenGpuGmuP1IdleOpp=1u;
-static constexpr uint32_t kEldenGpuDcvsTuneDefault=0u;          /* Wave 47 Pack #40 default-OFF (+0 B): A830Dcvs anti-top-pin + 6+2 lease */
+static constexpr uint32_t kEldenGpuDcvsTuneDefault=1u;          /* Wave 48-S1 promoted default-ON (+0 B, elden-gpu-dcvs-tune=0 fuse): A830Dcvs anti-top-pin + 6+2 lease */
 static constexpr uint32_t kEldenGpuDcvsDisplayTopDefault=0u;    /* UniXNU-sheng db44dde: gpu-dcvs-display-top=0 */
 static constexpr uint32_t kEldenGpuDcvsActiveMinDefault=3u;     /* UniXNU-sheng f1fb88d: gpu-dcvs-active-min=3 */
 static constexpr uint32_t kEldenGpuDcvsTopBusyPctDefault=85u;   /* UniXNU-sheng cef3848: kGpuTop 75% -> 85% */

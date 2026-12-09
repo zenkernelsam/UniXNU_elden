@@ -42,7 +42,7 @@ static volatile unsigned gEldenUserFaultEnabled, gEldenUserFaultCount;
 static volatile unsigned gEldenUsbWriteEnabled, gEldenUsbRingEnabled;
 static volatile unsigned gEldenUsbDualCdcEnabled, gEldenDiagCacheLogEnabled;
 static constexpr unsigned kEldenUsbIdleDefault=1u; /* Wave 47-S4 promoted default-on (+0 B boot-args); eusb-idle=0 fuse */
-static constexpr unsigned kEldenUsbPhySleepDefault=0u; /* Wave 47-P38 default-off (+0 B boot-args); elden-usb-phy-sleep=1 opt-in */
+static constexpr unsigned kEldenUsbPhySleepDefault=1u; /* Wave 48-S1 promoted default-on (+0 B boot-args); elden-usb-phy-sleep=0 fuse */
 static constexpr uint32_t kEldenUsbIdleBusyMs=1u, kEldenUsbIdleOpenMs=20u;
 static constexpr uint32_t kEldenUsbIdleAttachedMs=50u, kEldenUsbIdleDeepMs=250u;
 static constexpr uint64_t kEldenUsbIdleBusyHoldMs=200ULL, kEldenUsbIdleQuietMs=3000ULL;
