@@ -84,6 +84,8 @@ static constexpr uint32_t kSsppSrcFormat      = 0x00000030u;
 static constexpr uint32_t kSrcFormatRot90Bit  = 1u << 11;
 static constexpr uint32_t kVig0Src0AddrOff    = kVig0Base + kSsppSrc0Addr; // 0x04014
 static constexpr uint32_t kVig1Src0AddrOff    = kVig1Base + kSsppSrc0Addr; // 0x06014
+static constexpr uint32_t kVig0YStride0Off    = kVig0Base + kSsppYStride0; // 0x04024
+static constexpr uint32_t kVig1YStride0Off    = kVig1Base + kSsppYStride0; // 0x06024
 
 // CTL0 (MDP-relative)
 static constexpr uint32_t kCtl0Base           = 0x00015000u;
@@ -109,9 +111,11 @@ static constexpr uint32_t kIntidMdss          = 32u + kSpiMdss; // 115
 static constexpr uint32_t kSplashPhys         = 0xFC800000u;
 static constexpr uint32_t kPanelWidth         = 1904u;
 static constexpr uint32_t kPanelHeight        = 3040u;
-static constexpr uint32_t kPanelStride        = 7616u;           // 1904 * 4
+static constexpr uint32_t kPanelStride        = 7616u;           // 1904 * 4 (compact / rot-ring)
+static constexpr uint32_t kMaxPanelStride     = 8192u;           // covers 7680 B (128/256B-aligned IOSurface)
 static constexpr uint32_t kVig1RightBytes     = 952u * 4u;       // 3808 B (0xEE0)
 static constexpr uint64_t kFrameBytes         = static_cast<uint64_t>(kPanelHeight) * kPanelStride; // 23,152,640 B
+static constexpr uint64_t kMaxFrameBytes      = static_cast<uint64_t>(elden_dpu_smmu::kMaxSurfacePages) * 4096ull;
 
 // Timing & storm safety budgets
 static constexpr uint32_t kLatchTimeoutUs     = 50000u; // 50 ms (>= 6 frames @ 120 Hz)
@@ -121,10 +125,10 @@ static constexpr uint32_t kStormWindowMs      = 100u;
 static constexpr uint32_t kStormStrayLimit    = 2000u;
 
 static inline bool eligibleDirectSurface(uint32_t width, uint32_t height, uint64_t stride, uint64_t allocation) {
-    return width == kPanelWidth &&
-           height == kPanelHeight &&
-           stride == kPanelStride &&
-           allocation >= kFrameBytes;
+    if (width != kPanelWidth || height != kPanelHeight) return false;
+    if (stride < kPanelStride || stride > kMaxPanelStride || (stride & 0xFu) != 0ull) return false;
+    const uint64_t frameBytes = static_cast<uint64_t>(height) * stride;
+    return frameBytes <= kMaxFrameBytes && allocation >= frameBytes;
 }
 
 static inline bool storeAllowedMdpOff(uint32_t off) {
@@ -132,7 +136,9 @@ static inline bool storeAllowedMdpOff(uint32_t off) {
            off == kTopIntrClear ||
            off == kCtlFlush ||
            off == kVig0Src0AddrOff ||
-           off == kVig1Src0AddrOff;
+           off == kVig1Src0AddrOff ||
+           off == kVig0YStride0Off ||
+           off == kVig1YStride0Off;
 }
 
 static inline uint32_t dpuRd32(uintptr_t addr) {
@@ -184,6 +190,7 @@ struct SurfaceSlot {
     void               *cpuAlias;
 #endif
     uintptr_t           aliasVa;
+    uint64_t            frameBytes;
     uint32_t            mappedPages;
     uint64_t            lastUsed;
     uint8_t             prepMode;
@@ -211,6 +218,9 @@ struct DirectRuntime {
     uint32_t            vig0OrigAddr;
     uint32_t            vig1OrigAddr;
     uint32_t            vig1Delta;
+    uint32_t            vig0OrigStrideReg;
+    uint32_t            vig1OrigStrideReg;
+    uint32_t            curStride;
     uint64_t            mdpStores;
     uint64_t            refusedStores;
 
@@ -456,6 +466,7 @@ static __attribute__((noinline)) void releaseSlotLocked(DirectRuntime &rt, uint3
         sl.surface = nullptr;
     }
     sl.aliasVa = 0;
+    sl.frameBytes = 0ull;
     sl.mappedPages = 0u;
     sl.lastUsed = 0ull;
     sl.prepMode = kPrepNone;
@@ -475,8 +486,13 @@ static __attribute__((noinline)) bool revertToSplashLocked(DirectRuntime &rt, co
     if (rt.shownSlot < 0) return true;
     wrMdpGuarded(rt, kVig0Src0AddrOff, rt.vig0OrigAddr);
     wrMdpGuarded(rt, kVig1Src0AddrOff, rt.vig1OrigAddr);
+    if (rt.curStride != kPanelStride) {
+        wrMdpGuarded(rt, kVig0YStride0Off, rt.vig0OrigStrideReg);
+        wrMdpGuarded(rt, kVig1YStride0Off, rt.vig1OrigStrideReg);
+    }
     uint32_t latchUs = 0u;
     const bool latched = flushAndWaitLatchLocked(rt, &latchUs);
+    rt.curStride = kPanelStride;
     rt.shownSlot = -1;
     releaseAllSlotsLocked(rt);
     rt.revertsToSplash++;
@@ -497,6 +513,11 @@ static __attribute__((noinline)) void emergencyRevertAndDisableLocked(DirectRunt
     if (rt.mdpVa) {
         wrMdpGuarded(rt, kVig0Src0AddrOff, rt.vig0OrigAddr);
         wrMdpGuarded(rt, kVig1Src0AddrOff, rt.vig1OrigAddr);
+        if (rt.vig0OrigStrideReg != 0u) {
+            wrMdpGuarded(rt, kVig0YStride0Off, rt.vig0OrigStrideReg);
+            wrMdpGuarded(rt, kVig1YStride0Off, rt.vig1OrigStrideReg);
+            rt.curStride = kPanelStride;
+        }
         (void)flushAndWaitLatchLocked(rt, nullptr);
         wrMdpGuarded(rt, kTopIntrEn, 0u);
         wrMdpGuarded(rt, kTopIntrClear, kVsyncIntf1Bit | kUnderrunBits);
@@ -519,10 +540,10 @@ static __attribute__((noinline)) uint8_t prepareSurfaceMemory(IOMemoryDescriptor
     return kPrepNone;
 }
 
-static inline int32_t findSlotLocked(DirectRuntime &rt, OSObject *surface, IOMemoryDescriptor *memory) {
+static inline int32_t findSlotLocked(DirectRuntime &rt, OSObject *surface, IOMemoryDescriptor *memory, uint64_t frameBytes) {
     for (uint32_t i = 0u; i < elden_dpu_smmu::kSlots; ++i) {
         SurfaceSlot &sl = rt.slots[i];
-        if (sl.occupied && sl.surface == surface && sl.memory == memory) {
+        if (sl.occupied && sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes) {
             sl.lastUsed = ++rt.lruClock;
             return static_cast<int32_t>(i);
         }
@@ -584,8 +605,10 @@ static __attribute__((noinline)) bool verifyLockedTopology(DirectRuntime &rt) {
     const uint32_t intf2En  = rdMdp(rt, kIntf2Base + kIntfTimingEn);
     const uint32_t v0Addr   = rdMdp(rt, kVig0Src0AddrOff);
     const uint32_t v1Addr   = rdMdp(rt, kVig1Src0AddrOff);
-    const uint32_t v0Stride = rdMdp(rt, kVig0Base + kSsppYStride0) & 0xFFFFu;
-    const uint32_t v1Stride = rdMdp(rt, kVig1Base + kSsppYStride0) & 0xFFFFu;
+    const uint32_t v0StrideReg = rdMdp(rt, kVig0YStride0Off);
+    const uint32_t v1StrideReg = rdMdp(rt, kVig1YStride0Off);
+    const uint32_t v0Stride = v0StrideReg & 0xFFFFu;
+    const uint32_t v1Stride = v1StrideReg & 0xFFFFu;
     const uint32_t v0Fmt    = rdMdp(rt, kVig0Base + kSsppSrcFormat);
     const uint32_t v1Fmt    = rdMdp(rt, kVig1Base + kSsppSrcFormat);
 
@@ -599,9 +622,12 @@ static __attribute__((noinline)) bool verifyLockedTopology(DirectRuntime &rt) {
     const bool addrOk   = (v0Addr == kSplashPhys) &&
                           (v1Addr == v0Addr || v1Addr == kSplashPhys + kVig1RightBytes);
 
-    rt.vig0OrigAddr = v0Addr;
-    rt.vig1OrigAddr = v1Addr;
-    rt.vig1Delta    = (v1Addr >= v0Addr) ? (v1Addr - v0Addr) : 0u;
+    rt.vig0OrigAddr      = v0Addr;
+    rt.vig1OrigAddr      = v1Addr;
+    rt.vig1Delta         = (v1Addr >= v0Addr) ? (v1Addr - v0Addr) : 0u;
+    rt.vig0OrigStrideReg = v0StrideReg;
+    rt.vig1OrigStrideReg = v1StrideReg;
+    rt.curStride         = kPanelStride;
 
     const bool ok = verOk && videoOk && intfOk && pipeOk && rotOk && strideOk && addrOk;
     IOLog("\nELDEN_DPU_DIRECT topo_ok=%u ver=0x%08x video=%u intf=0x%x fetch=0x%x vig0=0x%08x vig1=0x%08x stride=%u/%u\n",
@@ -740,30 +766,43 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         return false;
     }
 
+    auto logFallback = [&](const char *reason) {
+        rt.fallbacks++;
+        if (rt.fallbacks == 1ull || rt.fallbacks == 16ull || rt.fallbacks == 64ull || (rt.fallbacks & 255ull) == 0ull) {
+            IOLog("\nELDEN_DPU_DIRECT fallback=%llu reason=%s w=%u h=%u stride=%llu alloc=%llu\n",
+                  static_cast<unsigned long long>(rt.fallbacks), reason ? reason : "unknown",
+                  width, height, static_cast<unsigned long long>(stride),
+                  static_cast<unsigned long long>(allocation));
+        }
+    };
+
     // 1. Strict geometry/stride gate; ineligible frames seamlessly revert to splash & fallback
     if (!surface || !memory || !eligibleDirectSurface(width, height, stride, allocation)) {
         if (rt.shownSlot >= 0) {
             (void)revertToSplashLocked(rt, "ineligible_surface");
         }
-        rt.fallbacks++;
+        logFallback("ineligible_surface");
         IOLockUnlock(rt.lock);
         return false;
     }
 
+    const uint64_t frameBytes = static_cast<uint64_t>(height) * stride;
+    const uint32_t wantStride = static_cast<uint32_t>(stride);
+
     // 2. Find cached IOVA window or allocate LRU victim (never evicting shownSlot)
-    int32_t slot = findSlotLocked(rt, surface, memory);
+    int32_t slot = findSlotLocked(rt, surface, memory, frameBytes);
     if (slot >= 0) {
         rt.cacheHits++;
         SurfaceSlot &sl = rt.slots[slot];
         if (sl.aliasVa) {
             elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(sl.aliasVa),
-                                            static_cast<size_t>(kFrameBytes));
+                                            static_cast<size_t>(sl.frameBytes));
         }
     } else {
         slot = pickVictimSlotLocked(rt);
         if (slot < 0) {
             if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "no_slot");
-            rt.fallbacks++;
+            logFallback("no_slot");
             IOLockUnlock(rt.lock);
             return false;
         }
@@ -773,7 +812,7 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         const uint8_t prep = prepareSurfaceMemory(memory);
         if (prep == kPrepNone) {
             if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "prep_failed");
-            rt.fallbacks++;
+            logFallback("prep_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
@@ -781,20 +820,20 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         IOMemoryMap *alias = memory->map(kIOMapAnywhere | kIOMapReadOnly);
         uint32_t mappedPages = 0u;
         const char *why = nullptr;
-        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < kFrameBytes ||
-            !elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, kFrameBytes, &mappedPages, &why)) {
+        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < frameBytes ||
+            !elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, frameBytes, &mappedPages, &why)) {
             if (alias) alias->release();
             if (prep == kPrepShared) memory->complete(kIODirectionNone);
             else memory->complete(kIODirectionOut);
             if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, why ? why : "map_failed");
-            rt.fallbacks++;
+            logFallback(why ? why : "map_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
 
         const uintptr_t aliasVa = static_cast<uintptr_t>(alias->getVirtualAddress());
         elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(aliasVa),
-                                        static_cast<size_t>(kFrameBytes));
+                                        static_cast<size_t>(frameBytes));
 
         surface->retain();
         memory->retain();
@@ -803,17 +842,22 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         sl.memory      = memory;
         sl.cpuAlias    = alias;
         sl.aliasVa     = aliasVa;
+        sl.frameBytes  = frameBytes;
         sl.mappedPages = mappedPages;
         sl.lastUsed    = ++rt.lruClock;
         sl.prepMode    = prep;
         sl.occupied    = true;
     }
 
-    // 3. Program VIG0/VIG1 SRC0_ADDR to slot IOVA and trigger CTL0_FLUSH
+    // 3. Program VIG0/VIG1 SRC0_ADDR (+ YSTRIDE0 when changed) and trigger CTL0_FLUSH
     const uint32_t iova0 = elden_dpu_smmu::slotIova(static_cast<uint32_t>(slot));
     const uint32_t iova1 = iova0 + rt.vig1Delta;
     wrMdpGuarded(rt, kVig0Src0AddrOff, iova0);
     wrMdpGuarded(rt, kVig1Src0AddrOff, iova1);
+    if (wantStride != rt.curStride) {
+        wrMdpGuarded(rt, kVig0YStride0Off, (rt.vig0OrigStrideReg & 0xFFFF0000u) | wantStride);
+        wrMdpGuarded(rt, kVig1YStride0Off, (rt.vig1OrigStrideReg & 0xFFFF0000u) | wantStride);
+    }
 
     uint32_t latchUs = 0u;
     const bool latched = flushAndWaitLatchLocked(rt, &latchUs);
@@ -830,6 +874,7 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
     }
 
     // 4. Latch confirmed by SPI 83 VSync IRQ: promote new slot and release previous frame
+    rt.curStride = wantStride;
     const int32_t prevSlot = rt.shownSlot;
     rt.shownSlot = slot;
     if (prevSlot >= 0 && prevSlot != slot && rt.eagerRelease) {
@@ -837,8 +882,8 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
     }
     rt.flipsShown++;
     if (rt.flipsShown <= 4u || (rt.flipsShown & 255u) == 0u) {
-        IOLog("\nELDEN_DPU_DIRECT flip=%llu slot=%d iova=0x%08x/0x%08x latch_us=%u hits=%llu rel=%llu fb=%llu\n",
-              static_cast<unsigned long long>(rt.flipsShown), slot, iova0, iova1, latchUs,
+        IOLog("\nELDEN_DPU_DIRECT flip=%llu slot=%d stride=%u iova=0x%08x/0x%08x latch_us=%u hits=%llu rel=%llu fb=%llu\n",
+              static_cast<unsigned long long>(rt.flipsShown), slot, wantStride, iova0, iova1, latchUs,
               static_cast<unsigned long long>(rt.cacheHits),
               static_cast<unsigned long long>(rt.prevReleased),
               static_cast<unsigned long long>(rt.fallbacks));

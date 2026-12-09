@@ -210,6 +210,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void notifyBacklightDisplay(bool on) {
         if(!on && !hasPresentedFrame)return;
         updateScreenPowerState(on);
+        if(on)elden_dpu_dark_vfp::onDisplayOn();
         if(!backlightSvc) {
             OSDictionary *matching=IOService::serviceMatching("AppleARMBacklight");
             if(matching) {
@@ -232,6 +233,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backlightBlanked=!on;
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
+        if(!on)elden_dpu_dark_vfp::onDisplayOff();
     }
     static void wakeBacklightFired(OSObject *owner,IOTimerEventSource *) {
         static_cast<NativeLegacyDisplay *>(owner)->wakeBacklightTimeout();

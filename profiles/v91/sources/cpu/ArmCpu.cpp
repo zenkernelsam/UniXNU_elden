@@ -8,6 +8,7 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IOLib.h>
 #include "PsciIdle.h"
+#include "EldenLlccIsland.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -46,6 +47,8 @@ volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
 volatile int32_t armcpu_smp_psci_rc[8];
 // elden-psci-idle status: 0 not configured/off, 1 probing/self-test, 2 active, 3 failed/fused-off.
 volatile uint32_t armcpu_idle_state = 0;
+// Phase L3-A LLCC ISLAND1 (SCID 12) state: 0 off, 1 already_reserved, 2 programmed, 3 refused/blocked.
+volatile uint32_t armcpu_l3_llcc_state = 0, armcpu_l3_llcc_blocked = 0;
 }
 
 #define ARMCPU_SMP_SLOTS 8
@@ -568,6 +571,204 @@ void idleStart (void)
   if (kernel_thread_start (&idleThread, nullptr, &thread) != KERN_SUCCESS) { idleLog ("idle: no log thread"); return; }
   thread_deallocate (thread);
 }
+
+// Phase L3-0 (elden-l3-probe=1, 0 MMIO writes) + Phase L3-A (elden-l3-llcc=1, SCID 12 safe unlock).
+// Both flags default to 0 (+0 B boot-args). Never modifies kDefaultIdleMode or calls PSCI apps-pc.
+struct L3MmioWindow {
+  OSSharedPtr<IOMemoryDescriptor> desc;
+  OSSharedPtr<IOMemoryMap> map;
+  uintptr_t va;
+  uint32_t size;
+
+  bool open (uint64_t phys, uint32_t bytes, IODirection dir)
+  {
+    va = 0;
+    size = 0;
+    desc = OSSharedPtr<IOMemoryDescriptor> (
+        IOMemoryDescriptor::withPhysicalAddress (static_cast<IOPhysicalAddress> (phys), bytes, dir), OSNoRetain);
+    if (!desc) { return false; }
+    map = OSSharedPtr<IOMemoryMap> (desc->map (kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    if (!map) {
+      desc.reset ();
+      return false;
+    }
+    va = static_cast<uintptr_t> (map->getVirtualAddress ());
+    size = bytes;
+    return va != 0;
+  }
+
+  uint32_t rd32 (uint32_t off) const
+  {
+    return *reinterpret_cast<const volatile uint32_t *> (va + off);
+  }
+
+  void wr32 (uint32_t off, uint32_t val) const
+  {
+    *reinterpret_cast<volatile uint32_t *> (va + off) = val;
+  }
+};
+
+struct L3LlccCtx {
+  bool allowWrite;
+};
+
+static bool l3LlccResolve (eldenl3::Block block, uint32_t offset, uint64_t *physOut)
+{
+  uint64_t base = 0;
+  switch (block) {
+    case eldenl3::kOr: base = eldenl3::kLlccOrBase; break;
+    case eldenl3::kAnd: base = eldenl3::kLlccAndBase; break;
+    case eldenl3::kChannel0: base = eldenl3::kLlccCh0Base; break;
+    default: return false;
+  }
+  *physOut = base + static_cast<uint64_t> (offset);
+  return true;
+}
+
+static bool l3LlccRead (void *, eldenl3::Block block, uint32_t offset, uint32_t *value)
+{
+  uint64_t phys = 0;
+  if (!l3LlccResolve (block, offset, &phys)) { return false; }
+  L3MmioWindow win = {};
+  if (!win.open (phys & ~0xfffull, 0x1000u, kIODirectionIn)) { return false; }
+  *value = win.rd32 (static_cast<uint32_t> (phys & 0xfffu));
+  return true;
+}
+
+static bool l3LlccWrite (void *ctxPtr, eldenl3::Block block, uint32_t offset, uint32_t value)
+{
+  const L3LlccCtx *ctx = static_cast<const L3LlccCtx *> (ctxPtr);
+  if ((ctx == nullptr) || !ctx->allowWrite || (block != eldenl3::kOr)) { return false; }
+  uint64_t phys = 0;
+  if (!l3LlccResolve (block, offset, &phys)) { return false; }
+  L3MmioWindow win = {};
+  if (!win.open (phys & ~0xfffull, 0x1000u, kIODirectionInOut)) { return false; }
+  win.wr32 (static_cast<uint32_t> (phys & 0xfffu), value);
+  return true;
+}
+
+static void l3MmioBarrier (void *)
+{
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+__attribute__ ((noinline))
+static void l3ProbeLlccReadOnly (void)
+{
+  L3LlccCtx ctx = {false};
+  const eldenl3::LlccIo io = {&ctx, l3LlccRead, nullptr, nullptr};
+  const eldenl3::LlccReading r = eldenl3::readLlcc (io);
+  const eldenl3::LlccState st = eldenl3::judgeLlcc (r);
+  kprintf ("ELDEN_L3_PROBE llcc ok=%u hw=0x%08x status12=0x%08x banks=%u "
+           "or=[0x%08x,0x%08x,0x%08x,0x%08x] and=[0x%08x,0x%08x,0x%08x,0x%08x] state=%s\n",
+           r.ok ? 1u : 0u, r.hwInfo, r.status, r.banks,
+           r.attrOr[0], r.attrOr[1], r.attrOr[2], r.attrOr[3],
+           r.attrAnd[0], r.attrAnd[1], r.attrAnd[2], r.attrAnd[3],
+           eldenl3::stateName (st));
+}
+
+__attribute__ ((noinline))
+static void l3ProbeDrv2ReadOnly (void)
+{
+  L3MmioWindow win = {};
+  if (!win.open (eldenl3::kDrv2Base, eldenl3::kDrv2MapSize, kIODirectionIn)) {
+    kprintf ("ELDEN_L3_PROBE drv2 ok=0 map_fail\n");
+    return;
+  }
+  const uint32_t id = win.rd32 (eldenl3::kDrv2RscId);
+  const uint32_t solver = win.rd32 (eldenl3::kDrv2SolverCfg);
+  const uint32_t cfg = win.rd32 (eldenl3::kDrv2PrntChldCfg);
+  const uint32_t irqEn = win.rd32 (eldenl3::kDrv2IrqEnable);
+  const uint32_t irqSt = win.rd32 (eldenl3::kDrv2IrqStatus);
+  kprintf ("ELDEN_L3_PROBE drv2 ok=1 id=0x%08x(v%u.%u) solver=0x%08x(hw=%u) "
+           "cfg=0x%08x(tcs=%u,ncmd=%u) irq_en=0x%08x irq_st=0x%08x\n",
+           id, (id >> 16) & 0xffu, (id >> 8) & 0xffu,
+           solver, (solver >> 24) & 1u,
+           cfg, (cfg >> 12) & 0x3fu, (cfg >> 27) & 0x1fu,
+           irqEn, irqSt);
+  for (uint32_t t = 0; t < eldenl3::kDrv2ProbeTcsCount; ++t) {
+    const uint32_t base = eldenl3::kDrv2TcsBase + t * eldenl3::kDrv2TcsStride;
+    kprintf ("ELDEN_L3_PROBE drv2 tcs%u ctl=0x%08x st=0x%08x en=0x%08x\n",
+             t, win.rd32 (base + eldenl3::kDrv2TcsControl),
+             win.rd32 (base + eldenl3::kDrv2TcsStatus),
+             win.rd32 (base + eldenl3::kDrv2TcsCmdEnable));
+  }
+}
+
+__attribute__ ((noinline))
+static void l3ProbeAopReadOnly (void)
+{
+  L3MmioWindow win = {};
+  if (!win.open (eldenl3::kAopSramBase, eldenl3::kAopMapSize, kIODirectionIn)) {
+    kprintf ("ELDEN_L3_PROBE aop ok=0 map_fail\n");
+    return;
+  }
+  for (uint32_t i = 0; i < eldenl3::kAopRecordCount; ++i) {
+    const uint32_t off = eldenl3::kAopStatsOffset + i * eldenl3::kAopRecordStride;
+    const uint32_t st = win.rd32 (off + 0x00u);
+    const uint32_t cnt = win.rd32 (off + 0x04u);
+    const uint64_t ent = static_cast<uint64_t> (win.rd32 (off + 0x08u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x0cu)) << 32);
+    const uint64_t ext = static_cast<uint64_t> (win.rd32 (off + 0x10u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x14u)) << 32);
+    const uint64_t acc = static_cast<uint64_t> (win.rd32 (off + 0x18u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x1cu)) << 32);
+    kprintf ("ELDEN_L3_PROBE aop[%u] type=%c%c%c%c(0x%08x) cnt=%u ent=0x%llx ext=0x%llx acc=0x%llx\n",
+             i,
+             eldenl3::sanitizeAscii (static_cast<uint8_t> (st & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 8) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 16) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 24) & 0xffu)),
+             st, cnt,
+             static_cast<unsigned long long> (ent),
+             static_cast<unsigned long long> (ext),
+             static_cast<unsigned long long> (acc));
+  }
+}
+
+__attribute__ ((noinline))
+static void l3RunLlccUnlock (void)
+{
+  L3LlccCtx ctx = {true};
+  const eldenl3::LlccIo io = {&ctx, l3LlccRead, l3LlccWrite, l3MmioBarrier};
+  const eldenl3::LlccProgram p = eldenl3::programLlcc (io);
+  if (p.outcome == eldenl3::kAlreadyReserved) {
+    armcpu_l3_llcc_state = 1u;
+    armcpu_l3_llcc_blocked = 0u;
+  } else if (p.outcome == eldenl3::kProgrammed) {
+    armcpu_l3_llcc_state = 2u;
+    armcpu_l3_llcc_blocked = 0u;
+  } else {
+    armcpu_l3_llcc_state = 3u;
+    armcpu_l3_llcc_blocked = 1u;
+  }
+  kprintf ("ELDEN_L3_LLCC outcome=%s writes=%u banks=%u w2=%u w3=%u "
+           "before_or=[0x%08x,0x%08x,0x%08x,0x%08x] after_or=[0x%08x,0x%08x,0x%08x,0x%08x] "
+           "and0=0x%08x bad_off=0x%x bad_val=0x%08x bad_exp=0x%08x restored=%u llcc_blocked=%u\n",
+           eldenl3::outcomeName (p.outcome), p.writes, p.banks,
+           p.wroteAttr2 ? 1u : 0u, p.wroteAttr3 ? 1u : 0u,
+           p.before.attrOr[0], p.before.attrOr[1], p.before.attrOr[2], p.before.attrOr[3],
+           p.after.attrOr[0], p.after.attrOr[1], p.after.attrOr[2], p.after.attrOr[3],
+           p.after.attrAnd[0], p.badOffset, p.badValue, p.badExpect,
+           p.restored ? 1u : 0u, armcpu_l3_llcc_blocked);
+}
+
+__attribute__ ((noinline))
+static void l3ProbeAndLlccStart (void)
+{
+  unsigned probeFlag = 0, llccFlag = 0;
+  PE_parse_boot_argn ("elden-l3-probe", &probeFlag, sizeof (probeFlag));
+  PE_parse_boot_argn ("elden-l3-llcc", &llccFlag, sizeof (llccFlag));
+  if ((probeFlag == 0u) && (llccFlag == 0u)) { return; }
+  if (probeFlag != 0u) {
+    l3ProbeLlccReadOnly ();
+    l3ProbeDrv2ReadOnly ();
+    l3ProbeAopReadOnly ();
+  }
+  if (llccFlag != 0u) {
+    l3RunLlccUnlock ();
+  }
+}
 }  // namespace
 
 extern "C" void elden_psci_inhibit_cl5 (int delta)
@@ -649,6 +850,7 @@ bool ArmCpu::start (IOService *provider)
   gController = controller;
   initCPU (true);
   idleStart ();
+  l3ProbeAndLlccStart ();
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();

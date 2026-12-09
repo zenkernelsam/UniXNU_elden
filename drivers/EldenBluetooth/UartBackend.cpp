@@ -171,7 +171,7 @@ extern "C" int elden_wcn_uart_backend_open(uint64_t epoch,EldenWcnStartupIo *out
     c->epoch=epoch;
     if(!c->map()){dispose(c);return -12;}
     c->uart.io={c,read,write,now_us,delay_us,admit,parent,gcc_lock};
-    uint32_t bt_dma=0u;(void)PE_parse_boot_argn("elden-bt-dma",&bt_dma,sizeof(bt_dma));
+    uint32_t bt_dma=1u;(void)PE_parse_boot_argn("elden-bt-dma",&bt_dma,sizeof(bt_dma));
     if(bt_dma){
         if(!elden_smmu_bt_dma_ready()){
             log("\nELDEN_BT_UART dma-requested=1 smmu-ready=0 fallback=fifo\n");

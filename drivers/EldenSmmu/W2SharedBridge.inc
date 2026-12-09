@@ -49,7 +49,7 @@ extern "C" int elden_smmu_bt_dma_ready(void);
 extern "C" uint32_t elden_smmu_bt_dma_slot(void);
 extern "C" uint32_t elden_smmu_bt_dma_diag(void);
 extern "C" int elden_bt_dma_boot_requested(void) {
-    uint32_t v = 0u;
+    uint32_t v = 1u;
     (void)PE_parse_boot_argn("elden-bt-dma", &v, sizeof(v));
     return v != 0u ? 1 : 0;
 }
