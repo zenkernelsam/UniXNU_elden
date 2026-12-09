@@ -721,6 +721,14 @@ static __attribute__((noinline)) void onDisplayOn() {
     }
 }
 
+static inline uint32_t currentRefreshHz() {
+    const uint32_t dark = __atomic_load_n(&gDarkVfp.darkHz, __ATOMIC_ACQUIRE);
+    const uint32_t hz = __atomic_load_n(&gDarkVfp.currentHz, __ATOMIC_ACQUIRE);
+    if (dark == 0u || hz == 0u || __atomic_load_n(&gDarkVfp.bootBlocked, __ATOMIC_ACQUIRE) != 0u)
+        return kBaseHz;
+    return hz;
+}
+
 static __attribute__((noinline)) void shutdown() {
     onDisplayOn();
     unmapAll(gDarkVfp);

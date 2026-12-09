@@ -54,6 +54,8 @@ static bool ps_upper_req,ps_screen_off;
 static uint8_t ps_output[128];
 static constexpr uint32_t kPsScreenOffDelayMs=2000u;
 static constexpr uint32_t kPsDefaultInactivityMs=200u;
+static uint32_t ps_deep_dtim,ps_dtim_applied,ps_dtim_changes;
+static constexpr uint32_t kWmiVdevParamListenInterval=0x04u;
 
 struct Reply {uint64_t session;uint32_t seq,type,generation,detail;int error;};
 static Reply replies[16];
@@ -152,7 +154,7 @@ static void follow(uint64_t now){
     if(!current&&live){
         live=false;dpTxStop(dp);link_sent=false;
         lock();query_pending=true;netKeysReset(keys);group_completed=false;netQueueClear(tx_queue);unlock();
-        ps_applied=0;ps_step=0;
+        ps_applied=0;ps_step=0;ps_dtim_applied=1u;
         if(told_up&&callbacks.link_lost)callbacks.link_lost((int)sta.disconnectReason);
         told_up=false;network_notified=0;
     }
@@ -230,8 +232,10 @@ static void ps_turn(uint64_t now){
     const uint32_t gen=generation,mode=ps_mode,idle_ms=ps_inactivity_ms?ps_inactivity_ms:kPsDefaultInactivityMs;
     const bool scr=ps_screen_off,upper=ps_upper_req;
     const uint64_t scr_since=ps_screen_off_since;
+    const uint32_t deep_dtim=ps_deep_dtim;
     unlock();
-    if(ps_generation!=gen){ps_generation=gen;ps_applied=0;ps_step=0;}
+    if(ps_generation!=gen){ps_generation=gen;ps_applied=0;ps_step=0;ps_dtim_applied=1u;}
+    if(!ps_dtim_applied)ps_dtim_applied=1u;
     if(scr&&!scr_since){lock();if(ps_screen_off&&!ps_screen_off_since)ps_screen_off_since=now;unlock();return;}
     uint32_t want=0;
     if(mode==1u){
@@ -239,7 +243,28 @@ static void ps_turn(uint64_t now){
     }else if(mode>=2u){
         if(upper||(scr&&now>=scr_since&&now-scr_since>=kPsScreenOffDelayMs))want=1u;
     }
-    if(want==ps_applied&&ps_step==0)return;
+    /* Guarantee DTIM=1 is restored BEFORE exiting BMPS/CAM on wake. */
+    const uint32_t want_dtim=(want&&scr&&deep_dtim>=3u)?deep_dtim:1u;
+    if(!want&&ps_dtim_applied>1u){
+        WmiWriter dw;
+        const uint32_t dn=assocBuildVdevSetParam(dw,ps_output,sizeof(ps_output),link.options.vdevId,kWmiVdevParamListenInterval,1u);
+        const int drc=dn?linkSendWmi(link,ps_output,dn):-1;
+        if(drc==0)return;
+        ps_dtim_applied=1u;if(drc==1)++ps_dtim_changes;
+        notice(804,drc==1?"station power save deep DTIM restored to 1":"station power save deep DTIM restore failed");
+        return;
+    }
+    if(want==ps_applied&&ps_step==0){
+        if(want&&want_dtim!=ps_dtim_applied){
+            WmiWriter dw;
+            const uint32_t dn=assocBuildVdevSetParam(dw,ps_output,sizeof(ps_output),link.options.vdevId,kWmiVdevParamListenInterval,want_dtim);
+            const int drc=dn?linkSendWmi(link,ps_output,dn):-1;
+            if(drc==0)return;
+            ps_dtim_applied=want_dtim;if(drc==1)++ps_dtim_changes;
+            notice(804,drc==1?"station power save deep DTIM enabled":"station power save deep DTIM send failed");
+        }
+        return;
+    }
     WmiWriter w;uint32_t n=0;
     if(want&&ps_step==0){
         n=assocBuildStaPsParam(w,ps_output,sizeof(ps_output),link.options.vdevId,kWmiStaPsParamInactivityTime,idle_ms);
@@ -535,4 +560,28 @@ extern "C" void elden_wifi_station_set_screen_off(int screen_off){
         ps_screen_off_since=0;
     }
     unlock();
+}
+extern "C" void elden_wifi_station_set_deep_dtim(uint32_t dtim_val){
+    if(!port.context)return;
+    if(dtim_val!=0u&&(dtim_val<3u||dtim_val>5u))dtim_val=3u;
+    lock();
+    ps_deep_dtim=dtim_val;
+    if(!ps_dtim_applied)ps_dtim_applied=1u;
+    unlock();
+}
+extern "C" int elden_wifi_station_is_idle(void){
+    if(!port.context||!prepared||stopping||disabled)return 0;
+    lock();
+    bool idle=live&&sta.authorized&&ps_applied!=0u&&ps_step==0u&&
+        sta.outLength==0u&&!keys.inFlight&&!authorize_pending&&
+        !leave_pending&&!profile_pending&&!scan_pending&&
+        netQueuePeek(tx_queue)==nullptr;
+    if(idle&&ps_deep_dtim>=3u&&ps_screen_off&&ps_dtim_applied!=ps_deep_dtim)idle=false;
+    if(idle){
+        for(unsigned i=0;i<kDpTxBuffers;++i){
+            if(dp.tx[i].busy){idle=false;break;}
+        }
+    }
+    unlock();
+    return idle?1:0;
 }

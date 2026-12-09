@@ -28,6 +28,8 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern "C" volatile uint32_t elden_dpu_panel_scanout_stopped;
+extern "C" volatile uint32_t elden_dpu_panel_sleep_in;
 #endif
 
 namespace elden_dpu_panel_sleep {
@@ -47,6 +49,10 @@ static constexpr uint32_t kCbcrHwCtl             = 1u << 1;
 
 static constexpr uint64_t kMdpPhys               = 0x0AE01000ull;
 static constexpr uint32_t kMdpBytes              = 0x00093000u;
+
+// MDP TOP0 interrupt clear (W1C underrun status bits latched during INTF stop/restart)
+static constexpr uint32_t kTopIntrClear          = 0x00000018u;
+static constexpr uint32_t kUnderrunBits          = (1u << 26) | (1u << 28); // INTF1 | INTF2 (0x14000000)
 
 // MDP CTL0 (0x0AE01000 + 0x15000 = 0x0AE16000)
 static constexpr uint32_t kCtl0Base              = 0x00015000u;
@@ -177,6 +183,10 @@ static constexpr PipeBitMap kPipeMap[10] = {
 
 static constexpr uint8_t kLmFlushBit[8] = {6u, 7u, 8u, 9u, 10u, 20u, 21u, 27u};
 
+static inline uint64_t mdpReg(uint32_t off) {
+    return kMdpPhys + off;
+}
+
 static inline uint64_t ctl0Reg(uint32_t off) {
     return kMdpPhys + kCtl0Base + off;
 }
@@ -293,6 +303,10 @@ static inline PixelLatchMask computePixelLatch(uint32_t pipeAct, uint32_t fetchA
 static inline bool storeAllowed(uint64_t pa, uint32_t val) {
     if ((pa & 3ull) != 0ull) {
         return false;
+    }
+    // MDP TOP0 underrun W1C clear only (INTF1 | INTF2)
+    if (pa == mdpReg(kTopIntrClear)) {
+        return val != 0u && (val & ~kUnderrunBits) == 0u;
     }
     // CTL0 allowed registers
     if (pa == ctl0Reg(kCtlSwReset) || pa == ctl0Reg(kCtlStart)) {
@@ -895,6 +909,7 @@ static bool restartScanoutWithFullPixelLatch() {
     while (nowUs() - t0 < kEngineStopTimeoutUs) {
         if (((rdPa(intfReg(1u, kIntfStatus)) & kIntfStatusOn) != 0u) &&
             ((rdPa(intfReg(2u, kIntfStatus)) & kIntfStatusOn) != 0u)) {
+            (void)wrPa(mdpReg(kTopIntrClear), kUnderrunBits);
             return true;
         }
         IOSleep(1u);
@@ -903,6 +918,8 @@ static bool restartScanoutWithFullPixelLatch() {
 }
 
 static void latchFallback(const char *reason) {
+    __atomic_store_n(&elden_dpu_panel_scanout_stopped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
     gState.bootLatchedDisabled = true;
     gState.phase = kPhaseFallback;
     ++gState.fallbackCount;
@@ -954,7 +971,9 @@ static __attribute__((noinline)) void onDisplayOff(bool directScanoutActive) {
     }
 
     // Step 1: Dual-DSI LP FIFO DCS 0x28 (Display Off, 20ms) + 0x10 (Sleep In, 100ms)
+    __atomic_store_n(&elden_dpu_panel_sleep_in, 1u, __ATOMIC_RELEASE);
     if (!sendBondedDcs(kDcsDisplayOff, false)) {
+        __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
         latchFallback("dcs_28_fail");
         return;
     }
@@ -964,6 +983,7 @@ static __attribute__((noinline)) void onDisplayOff(bool directScanoutActive) {
         // Safe rollback: re-enable display immediately
         (void)sendBondedDcs(kDcsDisplayOn, false);
         IOSleep(kDelayDisplayOnMs);
+        __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
         latchFallback("dcs_10_fail");
         return;
     }
@@ -1003,11 +1023,14 @@ static __attribute__((noinline)) void onDisplayOff(bool directScanoutActive) {
         IOSleep(kDelaySleepOutMs);
         (void)sendBondedDcs(kDcsDisplayOn, false);
         IOSleep(kDelayDisplayOnMs);
+        __atomic_store_n(&elden_dpu_panel_scanout_stopped, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
         latchFallback("stop_scanout_fail");
         return;
     }
 
     gState.phase = kPhaseScanoutOff;
+    __atomic_store_n(&elden_dpu_panel_scanout_stopped, 1u, __ATOMIC_RELEASE);
     ++gState.sleepOkCount;
     IOLog("\nELDEN_L2B_PANEL off=1 mode=2 dcs=28_10 scanout=stopped cphy=0x%x/0x%x count=%u\n",
           gState.savedCphy[0], gState.savedCphy[1], gState.sleepOkCount);
@@ -1037,6 +1060,7 @@ static __attribute__((noinline)) void onDisplayOn() {
             return;
         }
         gState.phase = kPhaseAwake;
+        __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
         ++gState.wakeOkCount;
         IOLog("\nELDEN_L2B_PANEL on=1 mode=1 dcs=11_29 count=%u\n", gState.wakeOkCount);
         return;
@@ -1044,6 +1068,7 @@ static __attribute__((noinline)) void onDisplayOn() {
 
     // Mode=2 full wake: DSI reset + C-PHY guard -> CMD-only 0x11(120ms)/0x29(40ms) ->
     // pure Video Mode -> CTL0_SW_RESET + full pixelLatch -> lockstep INTF1/INTF2.
+    __atomic_store_n(&elden_dpu_panel_scanout_stopped, 0u, __ATOMIC_RELEASE);
     if (!resetDsiHostsWithCphyGuard() || !setDsiHostsMode(true)) {
         (void)setDsiHostsMode(false);
         (void)restartScanoutWithFullPixelLatch();
@@ -1065,6 +1090,7 @@ static __attribute__((noinline)) void onDisplayOn() {
         return;
     }
     gState.phase = kPhaseAwake;
+    __atomic_store_n(&elden_dpu_panel_sleep_in, 0u, __ATOMIC_RELEASE);
     ++gState.wakeOkCount;
     IOLog("\nELDEN_L2B_PANEL on=1 mode=2 dcs=11_29 platch=1 cphy_fix=%u count=%u\n",
           gState.cphyRestoredCount, gState.wakeOkCount);

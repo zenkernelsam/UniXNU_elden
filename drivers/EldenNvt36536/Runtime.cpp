@@ -38,6 +38,8 @@ int elden_hid_stop_ready(void);
 extern volatile uint32_t native_touch_hid_reports;
 extern volatile uint32_t native_touch_edge_stats[4];
 extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+extern volatile uint32_t elden_dpu_panel_scanout_stopped __attribute__((weak_import));
+extern volatile uint32_t elden_dpu_panel_sleep_in __attribute__((weak_import));
 int elden_hid_request_wake_only(uint32_t expected_screen_off_gen) __attribute__((weak_import));
 }
 namespace {
@@ -444,7 +446,32 @@ static void run(unsigned mode){
     c->streaming=true;
     uint32_t idle_polls=0,last_irq=c->region[EldenTouchIrq].read(4)&1u;
     uint32_t screen_off_ms=0;bool screen_backed_off=false;
+    bool panel_sleep_paused=false;
+    unsigned panel_wake_grace=0;
+    auto panel_is_asleep=[]()->bool{
+        if(&elden_dpu_panel_scanout_stopped!=nullptr&&
+           __atomic_load_n(&elden_dpu_panel_scanout_stopped,__ATOMIC_ACQUIRE)!=0u)return true;
+        if(&elden_dpu_panel_sleep_in!=nullptr&&
+           __atomic_load_n(&elden_dpu_panel_sleep_in,__ATOMIC_ACQUIRE)!=0u)return true;
+        return false;
+    };
     while(elden_touch_run_state(&run_control)==EldenTouchRunning){
+        if(panel_is_asleep()){
+            if(!panel_sleep_paused){
+                release_contacts(c);
+                panel_sleep_paused=true;
+                log("\nELDEN_TOUCH panel-sleep pause frames=%u\n",c->frames);
+            }
+            IOSleep(50);
+            continue;
+        }
+        if(panel_sleep_paused){
+            panel_sleep_paused=false;
+            c->errors=0;
+            panel_wake_grace=10u;
+            log("\nELDEN_TOUCH panel-sleep resume frames=%u\n",c->frames);
+            IOSleep(20);
+        }
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);
         if(error){finish(c,error);return;}
@@ -455,10 +482,17 @@ static void run(unsigned mode){
             snprintf(raw+at,sizeof(raw)-at,"\n");log("%s",raw);
         }
         if(error){
+            if(panel_is_asleep()||panel_wake_grace>0u){
+                if(panel_wake_grace>0u)panel_wake_grace--;
+                release_contacts(c);
+                IOSleep(10);
+                continue;
+            }
             c->invalid++;c->errors++;release_contacts(c);
             log("\nELDEN_TOUCH bad-frame=%d consecutive=%u\n",error,c->errors);
             if(c->errors>=3){finish(c,error);return;}
         }else{
+            panel_wake_grace=0;
             c->errors=0;c->frames++;
             if(c->frames<=2||c->frames%256==0)log("\nELDEN_TOUCH frames=%u reports=%u contacts=%u hid=%u irq=%u ready=%u edge=%u,%u,%u,%u\n",
                 c->frames,c->reports,frame.count,native_touch_hid_reports,c->region[EldenTouchIrq].read(4)&1,elden_touch_hid_ready(),

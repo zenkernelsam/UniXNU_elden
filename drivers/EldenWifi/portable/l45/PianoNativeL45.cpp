@@ -19,6 +19,7 @@ int elden_wifi_runtime_bind(void *consumer);
 int elden_wifi_runtime_unbind(void *consumer);
 int elden_wifi_runtime_enable_master(void);
 int elden_wifi_runtime_aspm_caps(uint32_t *root_exp, uint32_t *ep_exp, uint32_t *ep_id) __attribute__((weak_import));
+int elden_wifi_runtime_l1ss_caps(uint32_t *root_l1ss, uint32_t *ep_l1ss) __attribute__((weak_import));
 int elden_wifi_runtime_aspm_root_read(uint32_t off, uint32_t *value) __attribute__((weak_import));
 int elden_wifi_runtime_aspm_root_write(uint32_t off, uint32_t value) __attribute__((weak_import));
 int elden_wifi_runtime_aspm_ep_read(uint32_t off, uint32_t *value) __attribute__((weak_import));
@@ -31,6 +32,7 @@ extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 #include "../PortableApi.h"
 #include "../station/StationApi.h"
 #include "EldenWifiAspm.h"
+#include "EldenWifiDeepPs.h"
 
 /* Isolate PianoWifi's QRTR symbols from EldenPower/EldenMotion's QcomQrtr. */
 #define qcom_qrtr_init         elden_pw_qrtr_init
@@ -83,6 +85,16 @@ bool g_portable_ready;
 bool g_station_native_started;
 bool g_chip_dead;
 bool g_wake_asserted;
+static constexpr uint32_t kEldenWifiDeepPsDefault = 0u; /* Default OFF (+0 B boot-args); 1=DTIM, 2=+MHI M2, 3=+PCIe0 L1SS */
+static constexpr uint32_t kEldenWifiDeepDtimDefault = 3u;
+uint32_t g_deep_ps_mode = kEldenWifiDeepPsDefault;
+uint32_t g_deep_ps_dtim = kEldenWifiDeepDtimDefault;
+bool g_deep_ps_allow_m2;
+eldenwifi::MhiWakeState g_mhi_wake;
+eldenwifi::L1ssState g_l1ss;
+uint32_t g_l1ss_root_cap;
+uint32_t g_l1ss_ep_cap;
+static bool mhi_ensure_awake();
 
 void *g_l45_cpu;
 uint64_t g_l45_bus;
@@ -157,6 +169,7 @@ static void bar_wr(void *, uint32_t off, uint32_t value)
 
 static uint32_t chip_read(void *, uint32_t address)
 {
+    if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
     if (address < kChipWindowStart) return bar_rd(nullptr, address);
     bar_wr(nullptr, kChipWindowReg, kChipWindowEnable | ((address >> kChipWindowShift) & kChipWindowMask));
     (void)bar_rd(nullptr, kChipWindowReg);
@@ -165,6 +178,7 @@ static uint32_t chip_read(void *, uint32_t address)
 
 static void chip_write(void *, uint32_t address, uint32_t value)
 {
+    if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
     if (address < kChipWindowStart) {
         bar_wr(nullptr, address, value);
         return;
@@ -234,6 +248,9 @@ static bool wlfw_find(uint32_t *node, uint32_t *port)
 
 static int qrtr_send_cb(void *, const uint8_t *packet, uint32_t length)
 {
+    if (g_mhi_wake.released || g_mhi_wake.inM2) {
+        if (!mhi_ensure_awake()) return -1;
+    }
     const MhiIo io = mhi_io();
     for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
         if (g_ipcr.tx[i].va == packet) return ipcrSubmitTx(g_ipcr, io, i, length) ? 0 : -1;
@@ -265,9 +282,18 @@ static unsigned pump_mhi(bool &stop)
                     ipcrRingAll(g_ipcr, g_contexts, io);
                 } else if (code == kStateM1) {
                     ++g_m1_answers;
-                    mhiSetState(io, kStateM2);
-                    mhiDevWake(io, g_boot.reglen, false);
-                    mhiDevWake(io, g_boot.reglen, true);
+                    const eldenwifi::MhiWakeIo wio = {
+                        nullptr, nullptr,
+                        [](void *, uint32_t st) { mhiSetState(mhi_io(), st); },
+                        nullptr, nullptr, nullptr, nullptr, nullptr
+                    };
+                    if (eldenwifi::mhiDeepPsOnM1(g_mhi_wake, wio, g_deep_ps_mode >= 2u && g_deep_ps_allow_m2)) {
+                        g_wake_asserted = false;
+                    } else {
+                        mhiSetState(io, kStateM2);
+                        mhiDevWake(io, g_boot.reglen, false);
+                        mhiDevWake(io, g_boot.reglen, true);
+                    }
                 } else if (code == kStateSysErr) {
                     fatal = true;
                 }
@@ -279,13 +305,47 @@ static unsigned pump_mhi(bool &stop)
                 break;
             }
         });
-    if (seen) ipcrPostRx(g_ipcr, io);
+    if (seen) {
+        if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
+        ipcrPostRx(g_ipcr, io);
+    }
     qcom_qrtr_poll(&g_router);
-    const MhiHealth h = mhiHealth(io, g_boot.bhi);
-    if (h.dead()) fatal = true;
+    if (!g_mhi_wake.inM2 || g_wake_asserted || seen) {
+        const MhiHealth h = mhiHealth(io, g_boot.bhi);
+        if (h.dead()) fatal = true;
+    }
     if (fatal) g_chip_dead = true;
     stop = fatal;
     return seen;
+}
+
+__attribute__((noinline)) static bool mhi_ensure_awake()
+{
+    if (!g_mhi_wake.released && !g_mhi_wake.inM2) return true;
+    if (!g_bar_va || !g_boot.reglen) return false;
+    const eldenwifi::MhiWakeIo wio = {
+        nullptr,
+        [](void *, bool on) -> bool {
+            const bool ok = mhiDevWake(mhi_io(), g_boot.reglen, on);
+            if (ok) g_wake_asserted = on;
+            return ok;
+        },
+        [](void *, uint32_t st) { mhiSetState(mhi_io(), st); },
+        [](void *) -> uint32_t { return mhiStateRead(g_boot); },
+        [](void *) -> bool { return mhiHealth(mhi_io(), g_boot.bhi).dead(); },
+        [](void *) -> uint64_t { return now_ms(); },
+        [](void *, unsigned ms) { sleep_ms(ms); },
+        [](void *) {
+            bool s = false;
+            (void)pump_mhi(s);
+        }
+    };
+    const bool ok = eldenwifi::mhiDeepPsEnsureAwake(g_mhi_wake, wio, eldenwifi::kMhiDeepPsWakeTimeoutMs);
+    if (!ok) {
+        l45_log(3, "ELDEN_WIFI_DEEP_PS mhi_wake_timeout state=%#x blocked=1 wakes=%u to=%u",
+                g_mhi_wake.lastState, g_mhi_wake.wakes, g_mhi_wake.wakeTimeouts);
+    }
+    return ok;
 }
 
 static void dump_rddm_crash(const char *when)
@@ -808,6 +868,71 @@ static const eldenwifi::AspmIo g_aspm_io = {
     nullptr, elden_aspm_root_rd, elden_aspm_root_wr, elden_aspm_ep_rd, elden_aspm_ep_wr
 };
 
+static const eldenwifi::L1ssIo g_l1ss_io = {
+    nullptr, elden_aspm_root_rd, elden_aspm_root_wr, elden_aspm_ep_rd, elden_aspm_ep_wr
+};
+
+__attribute__((noinline)) static void elden_wifi_deep_ps_stop(void)
+{
+    g_deep_ps_allow_m2 = false;
+    if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
+    if (g_l1ss.applied && g_l1ss_root_cap) {
+        eldenwifi::l1ssRootOff(g_l1ss, g_l1ss_io, g_l1ss_root_cap);
+        l45_log(4, "ELDEN_WIFI_L1SS stop root_off rctl1=%08x", g_l1ss.rootCtl1);
+    }
+    g_l1ss_root_cap = 0u;
+    g_l1ss_ep_cap = 0u;
+}
+
+__attribute__((noinline)) static void elden_wifi_deep_ps_turn(int scr_off, int active_work, uint64_t t)
+{
+    if (g_deep_ps_mode < 2u && !g_mhi_wake.released && !g_mhi_wake.inM2 && !g_l1ss.applied) return;
+    const bool ready = (nw_wifi_stats.stage >= 4);
+    const bool sta_idle = ready && (elden_wifi_station_is_idle() != 0);
+    if (active_work || !scr_off || !sta_idle) {
+        g_deep_ps_allow_m2 = false;
+        g_mhi_wake.lastActivityMs = t;
+        if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
+    } else if (g_deep_ps_mode >= 2u && !g_mhi_wake.blocked) {
+        g_deep_ps_allow_m2 = true;
+        if (eldenwifi::mhiDeepPsCanSleep(g_mhi_wake, true, scr_off != 0, sta_idle,
+                                         active_work != 0, t, eldenwifi::kMhiDeepPsIdleDelayMs)) {
+            const eldenwifi::MhiWakeIo wio = {
+                nullptr,
+                [](void *, bool on) -> bool {
+                    const bool ok = mhiDevWake(mhi_io(), g_boot.reglen, on);
+                    if (ok) g_wake_asserted = on;
+                    return ok;
+                },
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
+            };
+            (void)eldenwifi::mhiDeepPsReleaseWake(g_mhi_wake, wio);
+        }
+    }
+    if (g_deep_ps_mode >= 3u || g_l1ss.applied) {
+        const bool want_l1ss = (g_deep_ps_mode >= 3u) && ready && (scr_off != 0) && (g_aspm.applied != 0u);
+        if (eldenwifi::l1ssDue(g_l1ss, want_l1ss)) {
+            if ((!g_aspm_root_exp || !g_aspm_ep_exp || !g_aspm_ep_id) &&
+                &elden_wifi_runtime_aspm_caps != nullptr) {
+                (void)elden_wifi_runtime_aspm_caps(&g_aspm_root_exp, &g_aspm_ep_exp, &g_aspm_ep_id);
+            }
+            if ((!g_l1ss_root_cap || !g_l1ss_ep_cap) && &elden_wifi_runtime_l1ss_caps != nullptr) {
+                (void)elden_wifi_runtime_l1ss_caps(&g_l1ss_root_cap, &g_l1ss_ep_cap);
+            }
+            if (g_aspm_root_exp && g_aspm_ep_exp && g_aspm_ep_id && g_l1ss_root_cap && g_l1ss_ep_cap) {
+                const bool restore_l1 = (g_aspm_mode == 1u) || (g_aspm_mode == 2u && scr_off != 0);
+                const uint32_t r = eldenwifi::l1ssApply(
+                    g_l1ss, g_l1ss_io, g_aspm_root_exp, g_aspm_ep_exp,
+                    g_l1ss_root_cap, g_l1ss_ep_cap, g_aspm_ep_id, want_l1ss, restore_l1);
+                l45_log(4, "ELDEN_WIFI_L1SS req=%u outcome=%s applied=%u blocked=%u en=%x rcap=%08x ecap=%08x rctl1=%08x ectl1=%08x",
+                        want_l1ss ? 1u : 0u, eldenwifi::l1ssOutcomeName(r), g_l1ss.applied, g_l1ss.blocked,
+                        g_l1ss.enabledBits, g_l1ss.rootCap, g_l1ss.endpointCap,
+                        g_l1ss.rootCtl1, g_l1ss.endpointCtl1);
+            }
+        }
+    }
+}
+
 __attribute__((noinline)) static void elden_wifi_aspm_stop(void)
 {
     if (g_aspm.applied && g_aspm_root_exp) {
@@ -847,6 +972,7 @@ __attribute__((noinline)) static void elden_wifi_aspm_turn(int scr_off)
 
 void nw_wifi_stop(void)
 {
+    elden_wifi_deep_ps_stop();
     elden_wifi_aspm_stop();
     if (g_portable_ready) {
         const uint64_t deadline = now_ms() + 1000u;
@@ -1008,6 +1134,24 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     g_aspm_ep_id = 0u;
     eldenwifi::aspmNewPass(g_aspm);
     l45_log(4, "ELDEN_WIFI_ASPM init mode=%u default=%u", g_aspm_mode, kEldenWifiAspmDefault);
+    uint32_t deep_ps_mode = kEldenWifiDeepPsDefault;
+    uint32_t deep_ps_dtim = kEldenWifiDeepDtimDefault;
+    if (&PE_parse_boot_argn != nullptr) {
+        (void)PE_parse_boot_argn("elden-wifi-deep-ps", &deep_ps_mode, sizeof(deep_ps_mode));
+        (void)PE_parse_boot_argn("elden-wifi-dtim", &deep_ps_dtim, sizeof(deep_ps_dtim));
+    }
+    if (deep_ps_mode > 3u) deep_ps_mode = kEldenWifiDeepPsDefault;
+    if (deep_ps_dtim < 3u || deep_ps_dtim > 5u) deep_ps_dtim = kEldenWifiDeepDtimDefault;
+    g_deep_ps_mode = deep_ps_mode;
+    g_deep_ps_dtim = deep_ps_dtim;
+    g_deep_ps_allow_m2 = false;
+    g_l1ss_root_cap = 0u;
+    g_l1ss_ep_cap = 0u;
+    eldenwifi::mhiDeepPsReset(g_mhi_wake, now_ms());
+    eldenwifi::l1ssNewPass(g_l1ss);
+    elden_wifi_station_set_deep_dtim((g_deep_ps_mode >= 1u) ? g_deep_ps_dtim : 0u);
+    l45_log(4, "ELDEN_WIFI_DEEP_PS init mode=%u default=%u dtim=%u",
+            g_deep_ps_mode, kEldenWifiDeepPsDefault, g_deep_ps_dtim);
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     nw_wifi_stats.stage = 3;
     g_started = true;
@@ -1021,6 +1165,10 @@ int nw_wifi_step(void)
     const int scr_off = (&elden_screen_off_state != nullptr)
         ? (int)(__atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) : 0;
     elden_wifi_station_set_screen_off(scr_off);
+    if ((g_mhi_wake.released || g_mhi_wake.inM2) && (!scr_off || !elden_wifi_station_is_idle())) {
+        g_deep_ps_allow_m2 = false;
+        (void)mhi_ensure_awake();
+    }
     bool stop = false;
     const unsigned mhi_ev = pump_mhi(stop);
     const uint64_t t = now_ms();
@@ -1044,6 +1192,7 @@ int nw_wifi_step(void)
         }
     }
     elden_wifi_aspm_turn(scr_off);
+    elden_wifi_deep_ps_turn(scr_off, (busy || mhi_ev) ? 1 : 0, t);
     nw_wifi_stats.bss_seen = g_port_status.bss;
     nw_wifi_stats.last_err = g_port_status.error;
     if (t - g_last_report_ms >= 1000u) {
@@ -1068,6 +1217,12 @@ int nw_wifi_step(void)
                     g_aspm_mode, g_aspm.applied, g_aspm.blocked, g_aspm.lastLtssm,
                     (unsigned long long)g_aspm.samples, (unsigned long long)g_aspm.l1,
                     (unsigned long long)g_aspm.l0, (unsigned long long)g_aspm.other);
+        }
+        if (g_deep_ps_mode != 0u || g_mhi_wake.released || g_mhi_wake.inM2 || g_l1ss.applied) {
+            l45_log(4, "ELDEN_WIFI_DEEP_PS_STAT mode=%u dtim=%u mhi_rel=%u m2=%u mhi_blk=%u wakes=%u wake_ms=%u/%u l1ss=%u l1ss_blk=%u l1ss_en=%x",
+                    g_deep_ps_mode, g_deep_ps_dtim, g_mhi_wake.released, g_mhi_wake.m2Entries,
+                    g_mhi_wake.blocked, g_mhi_wake.wakes, g_mhi_wake.lastWakeMs, g_mhi_wake.maxWakeMs,
+                    g_l1ss.applied, g_l1ss.blocked, g_l1ss.enabledBits);
         }
     }
     return (busy || mhi_ev) ? 1 : 0;

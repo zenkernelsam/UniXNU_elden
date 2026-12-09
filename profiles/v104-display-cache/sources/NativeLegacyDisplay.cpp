@@ -64,6 +64,10 @@ extern "C" void native_legacy_gpu_fallback_observed(int status);
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
 extern "C" {
 volatile uint32_t elden_screen_off_state=0;
+volatile uint32_t elden_dpu_panel_scanout_stopped=0;
+volatile uint32_t elden_dpu_panel_sleep_in=0;
+uint32_t elden_dpu_dark_vfp_active_hz(void) {return elden_dpu_dark_vfp::currentRefreshHz();}
+void elden_gpu_idle_votes_wake(void) __attribute__((weak_import));
 void elden_usb_log_putc(char) __attribute__((weak_import));
 void elden_touch_screen_state_changed(void) __attribute__((weak_import));
 }
@@ -213,6 +217,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!on && !hasPresentedFrame)return;
         updateScreenPowerState(on);
         if(on) {
+            if(&elden_gpu_idle_votes_wake)elden_gpu_idle_votes_wake();
             elden_dpu_panel_sleep::onDisplayOn();
             elden_dpu_dark_vfp::onDisplayOn();
         }
@@ -1099,6 +1104,7 @@ public:
             if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
             else elden_dpu_dark_vfp::onDisplayOff();
         } else {
+            if(&elden_gpu_idle_votes_wake)elden_gpu_idle_votes_wake();
             elden_dpu_panel_sleep::onDisplayOn();
             elden_dpu_dark_vfp::onDisplayOn();
             updateScreenPowerState(true);

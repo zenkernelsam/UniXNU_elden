@@ -717,6 +717,11 @@ static __attribute__((noinline)) void revertToSplash(const char *reason) {
 static __attribute__((noinline)) void onDisplayWake() {
     if (__atomic_load_n(&gDirect.started, __ATOMIC_ACQUIRE) == 0u || !gDirect.lock) return;
     IOLockLock(gDirect.lock);
+    if (gDirect.mdpVa) {
+        wrMdpGuarded(gDirect, kTopIntrClear, kUnderrunBits);
+        elden_dpu_smmu::dsbSy();
+    }
+    __atomic_store_n(&gDirect.irqStickyBits, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDirect.paused, 0u, __ATOMIC_RELEASE);
     IOLockUnlock(gDirect.lock);
 }

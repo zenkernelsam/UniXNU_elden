@@ -49,6 +49,8 @@ void elden_wifi_station_set_ps_config(int mode,uint32_t inactivity_ms);
 void elden_wifi_station_set_powersave(int requested);
 int elden_wifi_station_get_powersave(void);
 void elden_wifi_station_set_screen_off(int screen_off);
+void elden_wifi_station_set_deep_dtim(uint32_t dtim_val);
+int elden_wifi_station_is_idle(void);
 #ifdef __cplusplus
 }
 #endif

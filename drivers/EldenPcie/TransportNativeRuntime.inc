@@ -61,6 +61,7 @@ static void transport_run(Context *c){
     c->transport_result=rc;c->transport_ready=!rc;
     log("\nELDEN_WIFI_TRANSPORT rc=%d stage=%u cfg=%x/%x msi=%u BM=0 MHI=0\n",rc,c->transport_stage,c->config.pcie_cap,c->config.msi_cap,c->msi.state);
 }
+static uint32_t g_l1ss_root_cap=0u,g_l1ss_ep_cap=0u;
 static int transport_stop(Context *c,uint64_t deadline){
     if(!c->transport_requested)return 0;
     bool locked=false;
@@ -76,6 +77,12 @@ static int transport_stop(Context *c,uint64_t deadline){
         if(!c->maps[EldenPcieDbi].read(c->root.root_pcie_cap+0x10u,&lctl)&&(lctl&3u))
             (void)c->maps[EldenPcieDbi].write(c->root.root_pcie_cap+0x10u,lctl&0xfffcu);
     }
+    if(g_l1ss_root_cap>=0x100u&&g_l1ss_root_cap<=0xff0u&&!(g_l1ss_root_cap&3u)){
+        uint32_t ctl1=0u;
+        if(!c->maps[EldenPcieDbi].read(g_l1ss_root_cap+0x08u,&ctl1)&&(ctl1&0xfu))
+            (void)c->maps[EldenPcieDbi].write(g_l1ss_root_cap+0x08u,ctl1&~0xfu);
+    }
+    g_l1ss_root_cap=0u;g_l1ss_ep_cap=0u;
     /* The worker is already terminal when this callback is reached. Keep DBI
      * and the cookie until reset; an entered IRQ must finish before PERST. */
     int rc=0;
