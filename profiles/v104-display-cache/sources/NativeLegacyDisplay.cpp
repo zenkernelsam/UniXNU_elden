@@ -1113,11 +1113,37 @@ public:
                     uint64_t drainNs=0;
                     if(presentDrainSinceAbs)absolutetime_to_nanoseconds(mach_absolute_time()-presentDrainSinceAbs,&drainNs);
                     const bool drainTimeout=(drainNs>=200000000ull);
-                    const int drc=elden_gpu_rotate_present_poll(presentDrainFence,drainTimeout);
-                    if(drc==kIOReturnBusy && !drainTimeout) {
-                        if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                    if(presentDrainFence!=0) {
+                        const int drc=elden_gpu_rotate_present_poll(presentDrainFence,drainTimeout);
+                        if(drc==kIOReturnBusy && !drainTimeout) {
+                            if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
+                                fenceWatchArmed=true;
+                                native_adreno_arm_display_watch(0,0,presentDrainFence,false);
+                                fenceTimer->setTimeoutUS(2000);
+                            } else {
+                                fenceTimer->setTimeoutUS(250);
+                            }
+                            return;
+                        }
+                    }
+                    presentDrainWaiting=false;presentDrainFence=0;
+                    if(drainTimeout)presentDrainSinceAbs=0;
+                }
+                uint32_t outFence=0,outDrainFence=0;
+                int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
+                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
+                    &outFence,&outDrainFence);
+                if(subRc==kIOReturnBusy) {
+                    if(!presentDrainSinceAbs)presentDrainSinceAbs=mach_absolute_time();
+                    uint64_t busyNs=0;
+                    absolutetime_to_nanoseconds(mach_absolute_time()-presentDrainSinceAbs,&busyNs);
+                    if(busyNs<200000000ull) {
+                        presentDrainWaiting=true;
+                        presentDrainFence=outDrainFence;
+                        ++presentDrainDefers;
+                        if(outDrainFence!=0 && gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
                             fenceWatchArmed=true;
-                            native_adreno_arm_display_watch(0,0,presentDrainFence,false);
+                            native_adreno_arm_display_watch(0,0,outDrainFence,false);
                             fenceTimer->setTimeoutUS(2000);
                         } else {
                             fenceTimer->setTimeoutUS(250);
@@ -1126,25 +1152,8 @@ public:
                     }
                     presentDrainWaiting=false;presentDrainFence=0;presentDrainSinceAbs=0;
                 }
-                uint32_t outFence=0,outDrainFence=0;
-                int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
-                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
-                    &outFence,&outDrainFence);
-                if(subRc==kIOReturnBusy && outDrainFence!=0) {
-                    presentDrainWaiting=true;
-                    presentDrainFence=outDrainFence;
-                    presentDrainSinceAbs=mach_absolute_time();
-                    ++presentDrainDefers;
-                    if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
-                        fenceWatchArmed=true;
-                        native_adreno_arm_display_watch(0,0,outDrainFence,false);
-                        fenceTimer->setTimeoutUS(2000);
-                    } else {
-                        fenceTimer->setTimeoutUS(250);
-                    }
-                    return;
-                }
                 if(subRc==0) {
+                    presentDrainSinceAbs=0;
                     ++presentAsyncSubmitted;
                     if(elden_gpu_rotate_present_poll(outFence,false)==0) {
                         ++presentAsyncIrqDone;

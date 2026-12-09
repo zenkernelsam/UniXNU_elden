@@ -463,16 +463,17 @@ void idleNoteCpu (uint32_t logical, uint64_t mpidr)
 
 processor_idle_t idleConfigure (bool skipGic)
 {
-  unsigned mode = kDefaultIdleMode, c4Us = 0, clUs = 0, logSeconds = 30;
+  unsigned mode = kDefaultIdleMode, c4Us = 0, clUs = 0, logSeconds = 30, screenOnCl5 = 0;
   PE_parse_boot_argn ("elden-psci-idle", &mode, sizeof (mode));
   if (mode == psciidle::kModeOff) { return nullptr; }
   PE_parse_boot_argn ("elden-psci-idle-c4-us", &c4Us, sizeof (c4Us));
   PE_parse_boot_argn ("elden-psci-idle-cl-us", &clUs, sizeof (clUs));
   PE_parse_boot_argn ("elden-psci-idle-log", &logSeconds, sizeof (logSeconds));
+  PE_parse_boot_argn ("elden-psci-screenon-cl5", &screenOnCl5, sizeof (screenOnCl5));
   gIdleLogSeconds = logSeconds > 3600 ? 3600 : logSeconds;
   uint64_t hz;
   __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
-  if (skipGic || !psciidle::configure (&gIdle, mode, hz, c4Us, clUs)) {
+  if (skipGic || !psciidle::configure (&gIdle, mode, hz, c4Us, clUs, screenOnCl5 != 0)) {
     gIdle.mode = psciidle::kModeOff;
     armcpu_idle_state = 3;
     idleLog (skipGic ? "idle: off: armcpu-skip-gic" : "idle: off: elden-psci-idle must be 0, 1, or 2");

@@ -127,6 +127,7 @@ struct Control {
   uint32_t on;              // 1 while the hook may suspend (acquire/release)
   uint32_t disabled;        // bit per state that is off
   int32_t cl5Inhibit;       // >0 inhibits cl5 (c4 only) during latency-sensitive I/O (e.g. 8 Mbps BT UART FW download)
+  uint32_t allowScreenOnCl5; // 0 (default): screen-on caps at c4, screen-off unlocks cl5; 1: elden-psci-screenon-cl5=1
   uint32_t cause[kStates];
   uint64_t hz, lateTicks;
   uint64_t threshold[kStates][2];
@@ -201,10 +202,11 @@ inline uint32_t clampUs (uint32_t us)
 
 // pagani-idle, pagani-idle-c4-us and pagani-idle-cl-us (0: the defaults), the counter frequency. False (and the mode off) for a
 // mode other than 1 or 2 or no counter frequency: nothing must then run.
-inline bool configure (Control *c, uint32_t mode, uint64_t hz, uint32_t c4Us, uint32_t clUs)
+inline bool configure (Control *c, uint32_t mode, uint64_t hz, uint32_t c4Us, uint32_t clUs, bool allowScreenOnCl5 = false)
 {
   c->mode = kModeOff;
   c->hz = hz;
+  c->allowScreenOnCl5 = allowScreenOnCl5 ? 1u : 0u;
   if ((mode != kModeCore && mode != kModeCluster) || hz == 0) { return false; }
   c->mode = mode;
   for (unsigned cluster = 0; cluster < 2; cluster++) {
@@ -306,7 +308,7 @@ inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cv
   const int64_t left = static_cast<int64_t> (cval - now);
   if (left <= 0 || static_cast<uint64_t> (left) < c->threshold[kC4][cluster]) { return -1; }
   if ((off & (1u << kCl5)) == 0 && __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE) <= 0 &&
-      screenOff () && static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
+      (c->allowScreenOnCl5 != 0u || screenOff ()) && static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
   return kC4;
 }
 
@@ -512,6 +514,7 @@ inline void configLine (const Control *c, char *out, size_t size)
     put (&t, "us");
     if (!usable (c, s)) { put (&t, " (off: "); put (&t, causeName (load (&c->cause[s]))); put (&t, ')'); }
   }
+  if (c->mode == kModeCluster) { put (&t, c->allowScreenOnCl5 != 0u ? ", screen-on cl5" : ", screen-on c4"); }
   put (&t, ", late "); putDec (&t, kLateMs); put (&t, "ms");
 }
 

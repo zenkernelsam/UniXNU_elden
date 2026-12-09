@@ -25,9 +25,20 @@ extern "C" IOReturn native_adreno_quiesce_for_reboot(uint32_t);
 extern "C" void native_adreno_close_gate(void);
 extern "C" void elden_gpu_framebuffer_block_for_reboot(void);
 extern "C" volatile int32_t native_adsp_stats[16];
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid,bool masked) __attribute__((weak_import));
+extern "C" void native_adreno_gpu_fence_irq(uint32_t hwDone) __attribute__((weak_import));
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
 static volatile uint32_t ifpcActive=0,ifpcLock=0,ifpcFenceTimeouts=0,ifpcKeepaliveHits=0;
+static constexpr uint32_t kEldenGpuGicIntid=332u;        /* SM8750 GIC_SPI 300 (level-high) */
+static constexpr uint32_t kEldenGpuRbbmClearReg=0x61u;   /* A8XX_RBBM_INT_CLEAR_CMD */
+static constexpr uint32_t kEldenGpuRbbmMaskReg=0x62u;    /* A8XX_RBBM_INT_0_MASK */
+static constexpr uint32_t kEldenGpuRbbmStatusReg=0x6au;  /* A8XX_RBBM_INT_0_STATUS */
+static constexpr uint32_t kEldenGpuFenceIrqBit=1u<<20;   /* CP_CACHE_FLUSH_TS */
+static constexpr uint32_t kEldenGpuIrqStormLimit=16u;
+static volatile uint32_t eldenGpuIrqActive=0,eldenGpuIrqStuckRun=0,eldenGpuIrqStormTrips=0;
+static volatile uint64_t eldenGpuIrqCount=0,eldenGpuFenceIrqCount=0;
 static constexpr uint32_t kEldenGpuIfpcDefault=0u; /* opt-in =1 for 1/1 silicon probe; =0 kill-switch */
 static constexpr uint32_t kGmuPwrColKeepalive=0x1f7e4u; /* A8XX_GMUCX_PWR_COL_KEEPALIVE */
 static constexpr uint32_t kGmuAhbFenceCtrl=0x23b10u;    /* A8XX_GMUAO_AHB_FENCE_CTRL (0 = ALLOW) */
@@ -165,7 +176,60 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
               '        if(oob_rel) __atomic_store_n(&ifpcActive,0u,__ATOMIC_RELEASE);\n'
               '        IOLog("ELDEN_GPU_IFPC enabled=%u oob_rel=%d active=%u timeouts=%u\\n",g.startup.enable_ifpc,oob_rel,__atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE),__atomic_load_n(&ifpcFenceTimeouts,__ATOMIC_RELAXED));\n'
               '    }\n'
-              '    stage("GPU Metal service");int metal_rc=metal();\n    IOLog("Elden GPU metal rc=%d\\n",metal_rc);\n    return metal_rc;')
+              '    eldenGpuIrqAttach();\n    stage("GPU Metal service");int metal_rc=metal();\n    IOLog("Elden GPU metal rc=%d\\n",metal_rc);\n    return metal_rc;')
+    s=once(s,'    if(g.irq_ready && !g.faulted) {',
+              '    if(g.irq_ready && !g.faulted && !__atomic_load_n(&eldenGpuIrqActive,__ATOMIC_ACQUIRE)) {')
+    s=once(s,'int start() {',
+              'static void eldenGpuIrqStop() {\n'
+              '    if(!__atomic_exchange_n(&eldenGpuIrqActive,0u,__ATOMIC_ACQ_REL))return;\n'
+              '    State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);\n'
+              '    if(st)(void)st->core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmMaskReg)*4u,0u);\n'
+              '    if(&armcpu_spi_mask)(void)armcpu_spi_mask(kEldenGpuGicIntid,true);\n'
+              '}\n'
+              'static void eldenGpuFenceIsr(void *) {\n'
+              '    if(!__atomic_load_n(&eldenGpuIrqActive,__ATOMIC_ACQUIRE))return;\n'
+              '    State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);\n'
+              '    if(!st || __atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE))return;\n'
+              '    __atomic_fetch_add(&eldenGpuIrqCount,1ULL,__ATOMIC_RELAXED);\n'
+              '    uint32_t status=0,reread=0;\n'
+              '    if(st->core[Sm8750GmuGpu].read(size_t(kEldenGpuRbbmStatusReg)*4u,&status))status=0;\n'
+              '    if(status)(void)st->core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmClearReg)*4u,status);\n'
+              '    if(st->core[Sm8750GmuGpu].read(size_t(kEldenGpuRbbmStatusReg)*4u,&reread))reread=status;\n'
+              '    const bool stuck=(status==0u) || ((reread&status)==status);\n'
+              '    if(stuck) {\n'
+              '        if(__atomic_add_fetch(&eldenGpuIrqStuckRun,1u,__ATOMIC_RELAXED)>=kEldenGpuIrqStormLimit) {\n'
+              '            __atomic_fetch_add(&eldenGpuIrqStormTrips,1u,__ATOMIC_RELAXED);\n'
+              '            eldenGpuIrqStop();\n'
+              '        }\n'
+              '    } else {\n'
+              '        __atomic_store_n(&eldenGpuIrqStuckRun,0u,__ATOMIC_RELAXED);\n'
+              '    }\n'
+              '    if((status&kEldenGpuFenceIrqBit) && st->gpu_memory[2].cpu) {\n'
+              '        __atomic_fetch_add(&eldenGpuFenceIrqCount,1ULL,__ATOMIC_RELAXED);\n'
+              '        __asm__ volatile("dsb sy":::"memory");\n'
+              '        const uint32_t hwDone=reinterpret_cast<const volatile uint32_t *>(st->gpu_memory[2].cpu)[1];\n'
+              '        if(&native_adreno_gpu_fence_irq)native_adreno_gpu_fence_irq(hwDone);\n'
+              '    }\n'
+              '}\n'
+              'static void eldenGpuIrqAttach() {\n'
+              '    uint32_t wantIrq=1u;\n'
+              '    PE_parse_boot_argn("elden-gpu-irq",&wantIrq,sizeof(wantIrq));\n'
+              '    if(!wantIrq || g.startup.enable_ifpc || !&armcpu_spi_attach || !&native_adreno_gpu_fence_irq) {\n'
+              '        IOLog("ELDEN_GPU_IRQ polled want=%u ifpc=%u\\n",wantIrq,g.startup.enable_ifpc);\n'
+              '        return;\n'
+              '    }\n'
+              '    (void)g.core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmMaskReg)*4u,0u);\n'
+              '    (void)g.core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmClearReg)*4u,~0u);\n'
+              '    uint32_t cfg=0;uint64_t router=0;\n'
+              '    IOReturn irc=armcpu_spi_attach(kEldenGpuGicIntid,false,eldenGpuFenceIsr,nullptr,&cfg,&router);\n'
+              '    if(irc==kIOReturnSuccess) {\n'
+              '        __atomic_store_n(&eldenGpuIrqStuckRun,0u,__ATOMIC_RELAXED);\n'
+              '        __atomic_store_n(&eldenGpuIrqActive,1u,__ATOMIC_RELEASE);\n'
+              '        (void)g.core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmMaskReg)*4u,kEldenGpuFenceIrqBit);\n'
+              '    }\n'
+              '    IOLog("ELDEN_GPU_IRQ attach intid=%u rc=0x%x cfg=0x%x router=0x%llx mask=0x%x\\n",kEldenGpuGicIntid,unsigned(irc),cfg,(unsigned long long)router,kEldenGpuFenceIrqBit);\n'
+              '}\n'
+              'int start() {')
     s=once(s,'g.gpucc.open(0x3d90000,0xa000)','g.gpucc.open(0x3d90000,0x9800)')
     # TB322FC Linux arm-smmu-qcom: PREFETCH_DEEP|CPRE|CMTLB for both
     # qcom,adreno and qcom,adreno-gmu. Do not inherit the phone's extra bits.
@@ -203,6 +267,7 @@ extern "C" int elden_gpu_quiesce_for_reboot(uint32_t budget) {
     if(state!=EldenGpuReady)return kIOReturnBusy;
     unsigned ready=EldenGpuReady;
     if(!__atomic_compare_exchange_n(&runtimeState,&ready,EldenGpuClosing,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return kIOReturnBusy;
+    eldenGpuIrqStop();
     int rc=native_adreno_quiesce_for_reboot(budget);
     if(!rc)elden_gpu_framebuffer_block_for_reboot();
     __atomic_store_n(&runtimeResult,uint32_t(rc),__ATOMIC_RELAXED);

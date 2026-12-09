@@ -572,6 +572,8 @@ extern "C" int elden_gpu_rotate_present_submit(
             gEldenLastSubmitVm = gRotatePresent.vm->vm();
             if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
                 gRotatePresent.slots[srcSlot].lastFence = fence;
+        } else if (rc == kIOReturnBusy && drainFence == 0 && g.ring) {
+            drainFence = g.ring->lastSubmitted();
         }
     }
     IOLockUnlock(g.lock);
@@ -584,7 +586,7 @@ extern "C" int elden_gpu_rotate_present_submit(
         IOLockUnlock(g.lock);
     }
 
-    if (rc == kIOReturnBusy && drainFence != 0) {
+    if (rc == kIOReturnBusy) {
         if (outDrainFence) *outDrainFence = drainFence;
         return kIOReturnBusy;
     }
