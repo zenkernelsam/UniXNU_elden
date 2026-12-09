@@ -34,6 +34,7 @@ extern "C" {
 #include "EldenDpuFlip.h"
 #include "EldenDpuDirectScanout.h"
 #include "EldenDpuDarkVfp.h"
+#include "EldenDpuPanelSleep.h"
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
@@ -211,7 +212,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void notifyBacklightDisplay(bool on) {
         if(!on && !hasPresentedFrame)return;
         updateScreenPowerState(on);
-        if(on)elden_dpu_dark_vfp::onDisplayOn();
+        if(on) {
+            elden_dpu_panel_sleep::onDisplayOn();
+            elden_dpu_dark_vfp::onDisplayOn();
+        }
         if(!backlightSvc) {
             OSDictionary *matching=IOService::serviceMatching("AppleARMBacklight");
             if(matching) {
@@ -231,12 +235,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             OSSafeReleaseNULL(backlightSvc);
             return;
         }
+        if(!on) {
+            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("backlight_off");
+            presentIsRotRing=false;presentRotRingSlot=0;
+        }
         const bool wasBlanked=backlightBlanked;
         backlightBlanked=!on;
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
-        if(!on)elden_dpu_dark_vfp::onDisplayOff();
-        if(on && wasBlanked)elden_dpu::pcc::onDisplayWake();
+        if(!on) {
+            if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
+            else elden_dpu_dark_vfp::onDisplayOff();
+        }
+        if(on && wasBlanked) {
+            elden_dpu::pcc::onDisplayWake();
+            elden_dpu_direct::onDisplayWake();
+        }
     }
     static void wakeBacklightFired(OSObject *owner,IOTimerEventSource *) {
         static_cast<NativeLegacyDisplay *>(owner)->wakeBacklightTimeout();
@@ -320,7 +334,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t presentDrainFence=0;
     uint64_t presentDrainSinceAbs=0;
     uint64_t presentAsyncSubmitted=0,presentAsyncIrqDone=0,presentAsyncTimerDone=0,presentAsyncTimeouts=0,presentDrainDefers=0;
-    // Wave 47 Pack #16: Path B-1 DPU landscape 3-slot offscreen A2D portrait ring (default-off; opt-in via elden-dpu-rot-ring=1).
+    // Wave 47 Pack #31: Path B-1 DPU landscape 3-slot offscreen A2D portrait ring
+    // (default-on with true on-demand lazy alloc: 0 MiB in portrait; explicit fuse elden-dpu-rot-ring=0).
+    static constexpr unsigned kEldenDpuRotRingDefault=1u;
     static constexpr uint32_t kRotRingSlots=3u;
     static constexpr uint32_t kRotRingWidth=1904u;
     static constexpr uint32_t kRotRingHeight=3040u;
@@ -343,7 +359,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             OSSafeReleaseNULL(rotRingBufs[i]);
         }
     }
-    __attribute__((noinline)) bool ensureRotRingAllocated() {
+    static inline bool needsLandscapeRotation(
+        unsigned turn,uint32_t srcW,uint32_t srcH,uint32_t panelW,uint32_t panelH) {
+        return (turn==1u || turn==3u) &&
+               srcW==kRotRingHeight && srcH==kRotRingWidth &&
+               panelW==kRotRingWidth && panelH==kRotRingHeight;
+    }
+    __attribute__((noinline)) bool ensureRotRingAllocated(
+        unsigned turn,uint32_t srcW,uint32_t srcH,uint32_t panelW,uint32_t panelH) {
+        if(!dpuRotRingEnabled || !needsLandscapeRotation(turn,srcW,srcH,panelW,panelH))return false;
         if(rotRingReady)return true;
         if(rotRingFailed)return false;
         PE_Video v={};
@@ -370,7 +394,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         rotRingReady=true;
         rotRingNextSlot=0;
-        IOLog("\nELDEN_DPU_ROT_RING init ok slots=%u bytes_each=%llu total_mib=69.5\n",
+        IOLog("\nELDEN_DPU_ROT_RING init ok lazy=1 slots=%u bytes_each=%llu total_mib=69.5\n",
             kRotRingSlots,(unsigned long long)kRotRingAllocBytes);
         return true;
     }
@@ -1025,8 +1049,10 @@ public:
         gopAsyncPresent=(asyncPresent!=0);
         unsigned vsyncPause=1;PE_parse_boot_argn("elden-vsync-pause",&vsyncPause,sizeof(vsyncPause));
         gopVsyncPauseOnOff=(vsyncPause!=0);
-        unsigned dpuRotRing=0;PE_parse_boot_argn("elden-dpu-rot-ring",&dpuRotRing,sizeof(dpuRotRing));
+        unsigned dpuRotRing=kEldenDpuRotRingDefault;PE_parse_boot_argn("elden-dpu-rot-ring",&dpuRotRing,sizeof(dpuRotRing));
         dpuRotRingEnabled=(dpuRotRing!=0);
+        IOLog("\nELDEN_DPU_ROT_RING config enabled=%u default=%u lazy=1 alloc_mib=0 turn=%u\n",
+            dpuRotRingEnabled?1u:0u,kEldenDpuRotRingDefault,eldenRotateMode());
         mdpLineWaiter.start();
         elden_dpu::runBootSurveyIfEnabled();
         elden_dpu::cphy_probe::runStage0CphyProbeIfEnabled();
@@ -1070,8 +1096,10 @@ public:
             presentIsRotRing=false;presentRotRingSlot=0;
             dropSources();
             notifyBacklightDisplay(false);
-            elden_dpu_dark_vfp::onDisplayOff();
+            if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
+            else elden_dpu_dark_vfp::onDisplayOff();
         } else {
+            elden_dpu_panel_sleep::onDisplayOn();
             elden_dpu_dark_vfp::onDisplayOn();
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
@@ -1194,6 +1222,7 @@ public:
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+2624,sizeof(surface));
         if(!surface) {
             if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("blank_swap");
+            presentIsRotRing=false;presentRotRingSlot=0;
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0,pw=0,ph=0;getDisplayDimensions(&bw,&bh);eldenPanelFromSystem(bw,bh,&pw,&ph);
@@ -1239,10 +1268,11 @@ public:
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
-        const bool useRotRing=(!gpuBypass && dpuRotRingEnabled && turn!=0u && !vsyncPausedOff &&
+        const bool wantRotRing=needsLandscapeRotation(turn,width,height,panelWidth,panelHeight);
+        const bool useRotRing=(!gpuBypass && dpuRotRingEnabled && wantRotRing && !vsyncPausedOff &&
             elden_dpu_direct::isActive() && gopAsyncPresent &&
             &elden_gpu_rotate_present_submit_to_desc && &elden_gpu_rotate_present_poll &&
-            fenceTimer && ensureRotRingAllocated());
+            fenceTimer && ensureRotRingAllocated(turn,width,height,panelWidth,panelHeight));
         if(!gpuBypass && elden_dpu_direct::isActive()) {
             if(turn!=0u) {
                 if(!useRotRing) {

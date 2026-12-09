@@ -22,7 +22,7 @@ constexpr uint32_t ProtectionOwner=0x54484d35;
 static volatile unsigned running,stopRequested;
 static volatile unsigned pulseState;
 static volatile uint64_t coldToken;
-constexpr uint32_t kEldenThermalBackoffDefault=0u; /* default-off (+0 B); elden-sensor-backoff=1 opt-in */
+constexpr uint32_t kEldenThermalBackoffDefault=1u; /* Wave 47-S8: default-on (+0 B); elden-sensor-backoff=0 fuse */
 constexpr uint32_t kEldenThermalPauseTotalMs=5000u;
 constexpr uint32_t kEldenThermalStepNormalMs=100u;
 constexpr uint32_t kEldenThermalStepDarkMs=1000u;

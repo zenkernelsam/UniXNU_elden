@@ -40,7 +40,7 @@ namespace elden_dpu_dark_vfp {
 // -----------------------------------------------------------------------------
 // Verified SM8750 / TB322FC hardware constants
 // -----------------------------------------------------------------------------
-static constexpr uint32_t kDarkHzDefault      = 0u;    // default-off (+0 B boot-args)
+static constexpr uint32_t kDarkHzDefault      = 30u;   // Wave 47-S8: default-on 30 Hz (-264 mA; elden-dpu-dark-hz=0 fuse)
 static constexpr uint32_t kDarkDbDefault      = 1u;    // 1=SunUEFI (+0x1EC/+0x1E8), 2=downstream (+0x1E8/+0x1E4), 0=direct
 static constexpr uint32_t kBaseHz             = 120u;
 static constexpr uint32_t kExpectHtotal       = 424u;

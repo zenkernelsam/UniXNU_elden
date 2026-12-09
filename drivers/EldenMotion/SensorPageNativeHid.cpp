@@ -59,7 +59,7 @@ extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 }
 
 namespace {
-static constexpr uint32_t kEldenSensorBackoffDefault = 0u; /* default-off (+0 B); elden-sensor-backoff=1 opt-in */
+static constexpr uint32_t kEldenSensorBackoffDefault = 1u; /* Wave 47-S8: default-on (+0 B); elden-sensor-backoff=0 fuse */
 static constexpr uint32_t kEldenSensorBindNormalMs = 50u;
 static constexpr uint32_t kEldenSensorBindDarkMs = 500u;
 static constexpr uint32_t kEldenSensorWaitNormalMs = 200u;

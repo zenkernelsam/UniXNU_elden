@@ -659,8 +659,10 @@ static __attribute__((noinline)) void attachVsyncIrq(DirectRuntime &rt) {
 }
 
 // -----------------------------------------------------------------------------
-// Public API called by NativeLegacyDisplay.cpp (default-off when boot-arg == 0)
+// Public API called by NativeLegacyDisplay.cpp (default-on; fuse: elden-dpu-direct=0)
 // -----------------------------------------------------------------------------
+static constexpr unsigned kEldenDpuDirectDefault = 1u;
+
 static inline bool isActive() {
     return __atomic_load_n(&gDirect.active, __ATOMIC_ACQUIRE) != 0u &&
            __atomic_load_n(&gDirect.faulted, __ATOMIC_ACQUIRE) == 0u &&
@@ -668,7 +670,7 @@ static inline bool isActive() {
 }
 
 static __attribute__((noinline)) void startIfEnabled() {
-    unsigned mode = 1u; // Wave 47-S7: promoted default-on (+0 B boot-args; elden-dpu-direct=0 kill-switch)
+    unsigned mode = kEldenDpuDirectDefault; // Wave 47-S7/S8: default-on (+0 B; elden-dpu-direct=0 fuse)
     PE_parse_boot_argn("elden-dpu-direct", &mode, sizeof(mode));
     if (mode == 0u) {
         IOLog("\nELDEN_DPU_DIRECT disabled via boot-arg elden-dpu-direct=0\n");
@@ -696,14 +698,14 @@ static __attribute__((noinline)) void startIfEnabled() {
     }
     attachVsyncIrq(rt);
     __atomic_store_n(&rt.active, 1u, __ATOMIC_RELEASE);
-    IOLog("\nELDEN_DPU_DIRECT start=PASS mode=%u bank=2 slots=%u eager=%u\n",
-          rt.mode, elden_dpu_smmu::kSlots, rt.eagerRelease ? 1u : 0u);
+    IOLog("\nELDEN_DPU_DIRECT start=PASS mode=%u default=%u bank=2 slots=%u eager=%u\n",
+          rt.mode, kEldenDpuDirectDefault, elden_dpu_smmu::kSlots, rt.eagerRelease ? 1u : 0u);
 }
 
 static __attribute__((noinline)) void revertToSplash(const char *reason) {
     if (__atomic_load_n(&gDirect.started, __ATOMIC_ACQUIRE) == 0u || !gDirect.lock) return;
     IOLockLock(gDirect.lock);
-    if (reason && reason[0] == 'p') { // "power_off"
+    if (reason && (reason[0] == 'p' || (reason[0] == 'b' && reason[1] == 'a'))) { // "power_off" or "backlight_off"
         __atomic_store_n(&gDirect.paused, 1u, __ATOMIC_RELEASE);
     }
     if (gDirect.shownSlot >= 0) {
