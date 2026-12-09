@@ -405,9 +405,14 @@ extern "C" int elden_gpu_rotate_present(
             EldenGpuRotatePresentState::kDstIova, dstStride, dstWidth, dstHeight, a2dRotate);
         __asm__ volatile("dsb sy" ::: "memory");
         NativeAdrenoSubmitBuffer ib{gRotatePresent.ibHandle, EldenGpuRotatePresentState::kIbIova, wordCount * 4};
-        g.submit->nextPriority(0);
-        rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
-        g.submit->nextPriority(-1);
+        EldenGpuOobScope oobScope(true);
+        if (!oobScope.ok()) {
+            rc = kIOReturnIOError;
+        } else {
+            g.submit->nextPriority(0);
+            rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
+            g.submit->nextPriority(-1);
+        }
         if (!rc) {
             gEldenLastSubmitVm = gRotatePresent.vm->vm();
             if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
@@ -565,9 +570,14 @@ extern "C" int elden_gpu_rotate_present_submit(
             EldenGpuRotatePresentState::kDstIova, dstStride, dstWidth, dstHeight, a2dRotate);
         __asm__ volatile("dsb sy" ::: "memory");
         NativeAdrenoSubmitBuffer ib{gRotatePresent.ibHandle, EldenGpuRotatePresentState::kIbIova, wordCount * 4};
-        g.submit->nextPriority(0);
-        rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
-        g.submit->nextPriority(-1);
+        EldenGpuOobScope oobScope(true);
+        if (!oobScope.ok()) {
+            rc = kIOReturnIOError;
+        } else {
+            g.submit->nextPriority(0);
+            rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
+            g.submit->nextPriority(-1);
+        }
         if (!rc) {
             gEldenLastSubmitVm = gRotatePresent.vm->vm();
             if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)

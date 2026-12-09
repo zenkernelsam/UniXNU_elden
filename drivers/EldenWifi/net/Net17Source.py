@@ -58,6 +58,7 @@ def source():
         'const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, nullptr, nullptr, on_link_update };')
     text=replace(text,'lck_mtx_t *gLock;',
         '''lck_mtx_t *gLock;
+static uint32_t elden_wifi_restart_enabled(void) { uint32_t en = 1u; PE_parse_boot_argn("elden-wifi-restart", &en, sizeof en); return en; }
 static unsigned gStopping=1,gInFlight;
 static uint32_t gAuthUpper;
 static uint16_t gRsnIeLen;
@@ -163,9 +164,12 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'    if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");\n    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake();}',
         '    EldenWifiPktClass pcls = elden_wifi_classify_eth_frame(frame, length);\n    (void)elden_btcoex_arb_submit_tx(&gBtcoexArb, pcls, 0ULL);\n    bool fp_admitted = elden_wlan_fp_try_tx_passthrough(&gWlanFp, false);\n    if (nw_wifi_tx(frame, length)) { if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u); log(6, "wifi-net: a frame was dropped (queue full)"); }\n    else { ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u); if (elden_wlan_fp_request_ifnet_start(&gWlanFp)) { sheng_wifi_wake(); elden_wlan_fp_complete_ifnet_start(&gWlanFp); } else { sheng_wifi_wake(); } }')
     text=replace(text,'errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {',
+        '#ifndef SIOCDIFADDR\n#define SIOCDIFADDR 0x80206919ul\n#endif\n'
         'errno_t if_ioctl(ifnet_t, unsigned long cmd, void *data) {\n  NetCall call;if(!call.open)return ENETDOWN;\n  if(!data)return EINVAL;')
+    text=replace(text,'  case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCSIFMEDIA: return 0;',
+        '  case SIOCSIFFLAGS: case SIOCSIFMTU: case SIOCADDMULTI: case SIOCDELMULTI: case SIOCSIFADDR: case SIOCDIFADDR: case SIOCSIFMEDIA: return 0;')
     text=replace(text,'    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) nw_wifi_disconnect(); post_event(kEvPowerChanged, nullptr, 0); return 0; }',
-        '    case kPower: { uint32_t in[6]; if(rq.req_len<sizeof in)return EINVAL; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) nw_wifi_disconnect(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }')
+        '    case kPower: { uint32_t in[6]; if(rq.req_len<sizeof in)return EINVAL; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); const uint32_t restart_en = elden_wifi_restart_enabled(); if (!gPower) { if (restart_en) { nw_wifi_power(0); nw_wifi_disconnect(); } else { nw_wifi_disconnect(); nw_wifi_power(0); } } else if (restart_en) { nw_wifi_power(1); } sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }')
     text=replace(text,'      uint8_t buf[0x80]; if (copy_in(rq, buf, sizeof buf)) return EFAULT;',
         '      uint8_t buf[0x80]; if(rq.req_len<20)return EINVAL; if (copy_in(rq, buf, sizeof buf)) return EFAULT;')
     text=replace(text,'      uint32_t ssidLength; memcpy(&ssidLength, buf + 16, 4); const uint8_t *ssid = buf + 20;',

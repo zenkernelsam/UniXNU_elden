@@ -4,6 +4,7 @@ extern "C" unsigned native_legacy_fb_cache_mode(void);
 #include "NativeLegacySourceCache.h"
 #include "NativeLatchSchedule.h"
 #include "EldenMdpLineWaiter.h"
+#include "EldenDpuSurvey.h"
 extern "C" {
 #include "EldenDisplay165HzPacing.c"
 #include "EldenPeriodEstimator.c"
@@ -903,6 +904,7 @@ public:
         unsigned vsyncPause=1;PE_parse_boot_argn("elden-vsync-pause",&vsyncPause,sizeof(vsyncPause));
         gopVsyncPauseOnOff=(vsyncPause!=0);
         mdpLineWaiter.start();
+        elden_dpu::runBootSurveyIfEnabled();
         startPllAndFence();
         startVsync();return true;
     }
