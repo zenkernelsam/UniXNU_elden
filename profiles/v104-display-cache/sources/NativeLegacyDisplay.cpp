@@ -5,6 +5,8 @@ extern "C" unsigned native_legacy_fb_cache_mode(void);
 #include "NativeLatchSchedule.h"
 #include "EldenMdpLineWaiter.h"
 #include "EldenDpuSurvey.h"
+#include "EldenDpuPcc.h"
+#include "EldenDpuNightShift.h"
 extern "C" {
 #include "EldenDisplay165HzPacing.c"
 #include "EldenPeriodEstimator.c"
@@ -24,6 +26,7 @@ extern "C" {
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
+#include "EldenDpuFlip.h"
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
@@ -717,8 +720,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
             }
         }
+        elden_dpu_flip::startIfEnabled();
     }
     void stopPllAndFence() {
+        elden_dpu_flip::stopIfRunning();
         disarmFenceWatch();
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
         if(fenceWakeSource) {
@@ -905,6 +910,7 @@ public:
         gopVsyncPauseOnOff=(vsyncPause!=0);
         mdpLineWaiter.start();
         elden_dpu::runBootSurveyIfEnabled();
+        elden_dpu::pcc::startIfEnabled();
         startPllAndFence();
         startVsync();return true;
     }
@@ -945,6 +951,7 @@ public:
         } else {
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
+            elden_dpu::pcc::onDisplayWake();
             if(backlightBlanked) {
                 if(wakeBacklightTimer) {
                     pendingWakeBacklight=true;
@@ -1489,6 +1496,56 @@ public:
         }
         OSSafeReleaseNULL(mapping);return valid;
     }
+    using IOMobileFramebufferLegacy::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *functionName,bool waitForFunction,
+                                  void *param1,void *param2,void *param3,void *param4) override {
+        if(functionName && elden_dpu::pcc::isNightShiftActive()) {
+            const char *name=functionName->getCStringNoCopy();
+            if(name) {
+                if(!strcmp(name,"EldenDpuSetMatrix"))
+                    return eldenPccSetMatrix(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param2)),
+                                             reinterpret_cast<const uint64_t *>(param1));
+                if(!strcmp(name,"EldenDpuSetBrightnessCorrection"))
+                    return eldenPccSetBrightnessCorrection(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1)));
+                if(!strcmp(name,"EldenDpuSetColorRemapMode"))
+                    return eldenPccSetColorRemapMode(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param1)));
+                if(!strcmp(name,"EldenDpuReplayPcc")) {
+                    elden_dpu::pcc::onDisplayWake();
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+        return IOMobileFramebufferLegacy::callPlatformFunction(functionName,waitForFunction,param1,param2,param3,param4);
+    }
+    IOReturn eldenPccSetMatrix(uint32_t location,const uint64_t *raw) {
+        return elden_dpu::pcc::handleSetMatrix(location,raw);
+    }
+    IOReturn eldenPccSetBrightnessCorrection(uint32_t gainQ16) {
+        return elden_dpu::pcc::handleSetBrightnessCorrection(gainQ16);
+    }
+    IOReturn eldenPccSetColorRemapMode(uint32_t mode) {
+        return elden_dpu::pcc::handleSetColorRemapMode(mode);
+    }
+#if defined(ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI) && ELDEN_DPU_PCC_HAS_IOMFB_COLOR_ABI
+    // Direct 21H461 IOMobileFramebufferLegacy overrides: enable once 21H461
+    // vtable slots for set_matrix / set_color_remap_mode / setBrightnessCorrection
+    // are named in OriginalLegacyFramebufferABI.h (verified via llvm-objdump).
+    IOReturn set_matrix(unsigned int location,const unsigned long long (*matrix)[3][3]) override {
+        if(!elden_dpu::pcc::isNightShiftActive())
+            return IOMobileFramebufferLegacy::set_matrix(location,matrix);
+        return eldenPccSetMatrix(location,matrix ? &((*matrix)[0][0]) : nullptr);
+    }
+    IOReturn set_color_remap_mode(uint32_t mode) override {
+        if(!elden_dpu::pcc::isNightShiftActive())
+            return IOMobileFramebufferLegacy::set_color_remap_mode(mode);
+        return eldenPccSetColorRemapMode(mode);
+    }
+    IOReturn setBrightnessCorrection(unsigned int gainQ16) override {
+        if(!elden_dpu::pcc::isNightShiftActive())
+            return IOMobileFramebufferLegacy::setBrightnessCorrection(gainQ16);
+        return eldenPccSetBrightnessCorrection(gainQ16);
+    }
+#endif
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
     LEAF(211)
     LEAF(245)

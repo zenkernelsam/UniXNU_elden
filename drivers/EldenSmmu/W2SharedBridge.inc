@@ -45,6 +45,13 @@ struct W2SharedState {
     int error = 0;
 };
 
+extern "C" int elden_smmu_bt_dma_ready(void);
+extern "C" uint32_t elden_smmu_bt_dma_slot(void);
+extern "C" int elden_bt_dma_boot_requested(void) {
+    uint32_t v = 0u;
+    (void)PE_parse_boot_argn("elden-bt-dma", &v, sizeof(v));
+    return v != 0u ? 1 : 0;
+}
 static W2SharedState *gW2Shared = nullptr;
 
 static int w2_same(void *v, uint64_t owner, uint64_t epoch) {
@@ -381,8 +388,8 @@ static int initialize_w2_shared(Context *c) {
     (void)elden_smmu_native_status(w->native, &ns);
     EldenSmmuAdspBypassStatus adsp = {};
     (void)elden_smmu_shared_adsp_status(w->shared, &adsp);
-    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u adsp_bypass=%u/4 fail_mask=0x%x adsp_rc=%d last_off=0x%x last_val=0x%x\n",
-        rc, ns.shared.route_count, adsp.ok, adsp.fail_mask,
+    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u adsp_bypass=%u/4 bt_dma=%u(slot=%u) fail_mask=0x%x adsp_rc=%d last_off=0x%x last_val=0x%x\n",
+        rc, ns.shared.route_count, adsp.ok, elden_smmu_bt_dma_ready(), elden_smmu_bt_dma_slot(), adsp.fail_mask,
         adsp.error, ns.shared.last_offset, ns.shared.last_value);
     if (rc) { w->error = rc; return rc; }
 

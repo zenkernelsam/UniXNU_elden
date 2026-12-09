@@ -305,6 +305,13 @@ public:
 
     void start() {
         stop();
+        unsigned dpuFlipMode = 0u;
+        PE_parse_boot_argn("elden-dpu-flip", &dpuFlipMode, sizeof(dpuFlipMode));
+        if (dpuFlipMode != 0u) {
+            core_.reset(false);
+            IOLog("\nELDEN_TEAR_WAIT bypassed (mutex with elden-dpu-flip=%u)\n", dpuFlipMode);
+            return;
+        }
         unsigned flag = 1u;
         PE_parse_boot_argn("elden-tear-wait", &flag, sizeof(flag));
         const bool enable = (flag != 0u);

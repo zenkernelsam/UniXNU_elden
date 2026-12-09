@@ -20,7 +20,7 @@ static int valid(const EldenSmmuBootRoute *r){
 static int group(const EldenSmmuBootRoute *r){
     if(!r||r->slot<8||r->slot>=132||(r->smr&0xffff0000u)!=0x80000000u)return -1;
     unsigned sid=r->smr&0xffffu,session=sid&15u,base=sid&~15u;
-    if(session==1u&&(base==0x1000u||base==0x1040u||base==0x1060u||base==0x1080u))
+    if((session==1u&&(base==0x1000u||base==0x1040u||base==0x1060u||base==0x1080u))||sid==0x423u)
         return r->bank==0&&r->s2cr==0u&&r->cbar==0&&r->cba2r==0?3:-1;
     if(r->bank<7||r->bank>=83||r->s2cr!=r->bank||r->cbar!=0x1f300||r->cba2r!=1)return -1;
     if(sid==0x1401)return 0;if(sid==0x1c00)return 1;
@@ -40,7 +40,7 @@ static int valid_set(const EldenSmmuBootRoute *r,unsigned count){
             else if(r[i].bank==r[j].bank)return 0;
         }
     }
-    return (!sensor||sensor==4)&&(bypass<=4);
+    return (!sensor||sensor==4)&&(bypass<=5);
 }
 unsigned elden_smmu_boot_route_state(void){return __atomic_load_n(&state,__ATOMIC_ACQUIRE);}
 int elden_smmu_boot_route_reserve(const void *provider,const EldenSmmuBootRoute *plan){
