@@ -71,6 +71,11 @@ static int transport_stop(Context *c,uint64_t deadline){
     }
     if(!locked)return -110;
     c->transport_cleanup=true;c->transport_ready=false;elden_wifi_dma_stop_begin();
+    if(c->root.root_pcie_cap&&c->root.root_pcie_cap<=0xccu){
+        uint32_t lctl=0u;
+        if(!c->maps[EldenPcieDbi].read(c->root.root_pcie_cap+0x10u,&lctl)&&(lctl&3u))
+            (void)c->maps[EldenPcieDbi].write(c->root.root_pcie_cap+0x10u,lctl&0xfffcu);
+    }
     /* The worker is already terminal when this callback is reached. Keep DBI
      * and the cookie until reset; an entered IRQ must finish before PERST. */
     int rc=0;

@@ -18,6 +18,11 @@ int vsnprintf(char *, size_t, const char *, va_list);
 int elden_wifi_runtime_bind(void *consumer);
 int elden_wifi_runtime_unbind(void *consumer);
 int elden_wifi_runtime_enable_master(void);
+int elden_wifi_runtime_aspm_caps(uint32_t *root_exp, uint32_t *ep_exp, uint32_t *ep_id) __attribute__((weak_import));
+int elden_wifi_runtime_aspm_root_read(uint32_t off, uint32_t *value) __attribute__((weak_import));
+int elden_wifi_runtime_aspm_root_write(uint32_t off, uint32_t value) __attribute__((weak_import));
+int elden_wifi_runtime_aspm_ep_read(uint32_t off, uint32_t *value) __attribute__((weak_import));
+int elden_wifi_runtime_aspm_ep_write(uint32_t off, uint32_t value) __attribute__((weak_import));
 int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_len) __attribute__((weak_import));
 extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 }
@@ -25,6 +30,7 @@ extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 #include "../../net/upstream17/nw_abi.h"
 #include "../PortableApi.h"
 #include "../station/StationApi.h"
+#include "EldenWifiAspm.h"
 
 /* Isolate PianoWifi's QRTR symbols from EldenPower/EldenMotion's QcomQrtr. */
 #define qcom_qrtr_init         elden_pw_qrtr_init
@@ -775,8 +781,73 @@ void nw_wifi_control_stats_get(void *out) { if (out) memset(out, 0, 64); }
 int nw_wifi_control_transport_set(const void *) { return 0; }
 void nw_wifi_control_writable(uint64_t) {}
 
+static constexpr uint32_t kEldenWifiAspmDefault = 0u; /* default-off (+0 B boot-args); =1 explore, =2 dark-idle */
+static eldenwifi::AspmState g_aspm = {};
+static uint32_t g_aspm_mode = kEldenWifiAspmDefault;
+static uint32_t g_aspm_root_exp = 0u;
+static uint32_t g_aspm_ep_exp = 0u;
+static uint32_t g_aspm_ep_id = 0u;
+
+static int elden_aspm_root_rd(void *, uint32_t off, uint32_t *v)
+{
+    return (&elden_wifi_runtime_aspm_root_read != nullptr) ? elden_wifi_runtime_aspm_root_read(off, v) : -19;
+}
+static int elden_aspm_root_wr(void *, uint32_t off, uint32_t v)
+{
+    return (&elden_wifi_runtime_aspm_root_write != nullptr) ? elden_wifi_runtime_aspm_root_write(off, v) : -19;
+}
+static int elden_aspm_ep_rd(void *, uint32_t off, uint32_t *v)
+{
+    return (&elden_wifi_runtime_aspm_ep_read != nullptr) ? elden_wifi_runtime_aspm_ep_read(off, v) : -19;
+}
+static int elden_aspm_ep_wr(void *, uint32_t off, uint32_t v)
+{
+    return (&elden_wifi_runtime_aspm_ep_write != nullptr) ? elden_wifi_runtime_aspm_ep_write(off, v) : -19;
+}
+static const eldenwifi::AspmIo g_aspm_io = {
+    nullptr, elden_aspm_root_rd, elden_aspm_root_wr, elden_aspm_ep_rd, elden_aspm_ep_wr
+};
+
+__attribute__((noinline)) static void elden_wifi_aspm_stop(void)
+{
+    if (g_aspm.applied && g_aspm_root_exp) {
+        eldenwifi::aspmRootOff(g_aspm, g_aspm_io, g_aspm_root_exp);
+        l45_log(4, "ELDEN_WIFI_ASPM stop root_off rctl=%04x", g_aspm.rootCtl);
+    }
+    g_aspm_root_exp = 0u;
+    g_aspm_ep_exp = 0u;
+    g_aspm_ep_id = 0u;
+}
+
+__attribute__((noinline)) static void elden_wifi_aspm_turn(int scr_off)
+{
+    if (g_aspm_mode == 0u && !g_aspm.applied) return;
+    if (g_aspm.applied) {
+        uint32_t dbg0 = 0u;
+        if (elden_aspm_root_rd(nullptr, eldenwifi::kAspmPortDebug0, &dbg0) == 0) {
+            eldenwifi::aspmSample(g_aspm, dbg0);
+        }
+    }
+    const bool ready = (nw_wifi_stats.stage >= 4);
+    const bool want = ready && ((g_aspm_mode == 1u) || (g_aspm_mode == 2u && scr_off != 0));
+    if (!eldenwifi::aspmDue(g_aspm, want)) return;
+    if (!g_aspm_root_exp || !g_aspm_ep_exp || !g_aspm_ep_id) {
+        if (&elden_wifi_runtime_aspm_caps == nullptr ||
+            elden_wifi_runtime_aspm_caps(&g_aspm_root_exp, &g_aspm_ep_exp, &g_aspm_ep_id) != 0) {
+            return;
+        }
+    }
+    const uint32_t r = eldenwifi::aspmApply(
+        g_aspm, g_aspm_io, g_aspm_root_exp, g_aspm_ep_exp, g_aspm_ep_id, want);
+    l45_log(4, "ELDEN_WIFI_ASPM req=%u outcome=%s applied=%u blocked=%u rcap=%08x rctl=%04x ecap=%08x ectl=%04x chg=%u fail=%u",
+            want ? 1u : 0u, eldenwifi::aspmOutcomeName(r), g_aspm.applied, g_aspm.blocked,
+            g_aspm.rootCap, g_aspm.rootCtl, g_aspm.endpointCap, g_aspm.endpointCtl,
+            g_aspm.changes, g_aspm.failures);
+}
+
 void nw_wifi_stop(void)
 {
+    elden_wifi_aspm_stop();
     if (g_portable_ready) {
         const uint64_t deadline = now_ms() + 1000u;
         while (now_ms() < deadline) {
@@ -926,6 +997,17 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     if (ps_idle_ms < 50u || ps_idle_ms > 5000u) ps_idle_ms = 200u;
     elden_wifi_station_set_ps_config((int)ps_mode, ps_idle_ms);
     l45_log(4, "ELDEN_WIFI_PS mode=%u idle_ms=%u", ps_mode, ps_idle_ms);
+    uint32_t aspm_mode = kEldenWifiAspmDefault;
+    if (&PE_parse_boot_argn != nullptr) {
+        (void)PE_parse_boot_argn("elden-wifi-aspm", &aspm_mode, sizeof(aspm_mode));
+    }
+    if (aspm_mode > 2u) aspm_mode = kEldenWifiAspmDefault;
+    g_aspm_mode = aspm_mode;
+    g_aspm_root_exp = 0u;
+    g_aspm_ep_exp = 0u;
+    g_aspm_ep_id = 0u;
+    eldenwifi::aspmNewPass(g_aspm);
+    l45_log(4, "ELDEN_WIFI_ASPM init mode=%u default=%u", g_aspm_mode, kEldenWifiAspmDefault);
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
     nw_wifi_stats.stage = 3;
     g_started = true;
@@ -961,6 +1043,7 @@ int nw_wifi_step(void)
             for (size_t i = 0; i < sizeof(prof); ++i) vp[i] = 0;
         }
     }
+    elden_wifi_aspm_turn(scr_off);
     nw_wifi_stats.bss_seen = g_port_status.bss;
     nw_wifi_stats.last_err = g_port_status.error;
     if (t - g_last_report_ms >= 1000u) {
@@ -980,6 +1063,12 @@ int nw_wifi_step(void)
                 st.step, st.error, st.failed_step, st.vdev_started, st.authentication, st.association,
                 st.port_open, st.keys_installed, st.rx_frames, st.tx_frames,
                 st.rx_eapol, st.tx_eapol, st.tx_completions, st.tx_acked);
+        if (g_aspm_mode != 0u || g_aspm.applied || g_aspm.failures) {
+            l45_log(4, "ELDEN_WIFI_ASPM_STAT mode=%u applied=%u blocked=%u ltssm=0x%02x samples=%llu l1=%llu l0=%llu other=%llu",
+                    g_aspm_mode, g_aspm.applied, g_aspm.blocked, g_aspm.lastLtssm,
+                    (unsigned long long)g_aspm.samples, (unsigned long long)g_aspm.l1,
+                    (unsigned long long)g_aspm.l0, (unsigned long long)g_aspm.other);
+        }
     }
     return (busy || mhi_ev) ? 1 : 0;
 }

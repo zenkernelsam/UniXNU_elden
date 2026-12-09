@@ -29,8 +29,17 @@ extern "C" volatile int32_t native_adsp_stats[16];
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid,bool masked) __attribute__((weak_import));
 extern "C" void native_adreno_gpu_fence_irq(uint32_t hwDone) __attribute__((weak_import));
+extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
+static constexpr uint32_t kEldenGpuIdleVotesDefault=0u; /* default-off (+0 B boot-args); elden-gpu-idle-votes=1 opt-in */
+static constexpr uint64_t kEldenGpuIdleVotesDelayUs=1000000ULL; /* > 1000 ms screen-off + outstanding==0 */
+static constexpr uint32_t kEldenGpuIdleVotesRailVlvl=0x140u;    /* SM8750 NOM_L1 (safe floor for MMCX/UFS/USB/PCIe) */
+static constexpr uint32_t kEldenGpuIdleVotesDdrIndex=3u;        /* 6.07 GB/s >= 2x 2.78 GB/s 120Hz scanout, ACV perfmode=0 */
+static IOLock *idleVotesLock=nullptr;
+static volatile uint32_t idleVotesEnabled=0,idleVotesDown=0,idleVotesBlocked=0;
+static volatile uint32_t idleVotesDowns=0,idleVotesUps=0,idleVotesFailures=0;
+static volatile uint64_t idleVotesScreenOffSinceUs=0,idleVotesLastSubmitUs=0;
 static volatile uint32_t ifpcActive=0,oobGpuRefCount=0,oobGpuErrors=0;
 static volatile uint64_t oobGpuAcquires=0,oobGpuReleases=0,oobGpuHwSets=0,oobGpuHwClears=0;
 static constexpr uint32_t kEldenGpuGicIntid=332u;        /* SM8750 GIC_SPI 300 (level-high) */
@@ -313,6 +322,109 @@ extern "C" int elden_gpu_oob_acquire(void) {return acquireOobGpu();}
 extern "C" void elden_gpu_oob_release(void) {releaseOobGpu();}
 extern "C" uint32_t elden_gpu_ifpc_is_active(void) {return __atomic_load_n(&ifpcActive,__ATOMIC_ACQUIRE);}
 extern "C" uint32_t elden_gpu_oob_refcount(void) {return __atomic_load_n(&oobGpuRefCount,__ATOMIC_ACQUIRE);}
+static int eldenGpuIdleVotesRestoreTopLocked(State *st) {
+    if(!st || !ioAllowed() || st->startup.ddr_count!=3u || st->startup.bandwidth_count<2u)return -22;
+    const unsigned topDdr=st->startup.bandwidth_count-1u;
+    const uint32_t cxMax=maximum(st->votes.cx),mxMax=maximum(st->votes.mx);
+    rpmh_command railCmds[2];
+    int rc=Sm8750GpuRailCommands(&st->votes,cxMax,mxMax,railCmds);
+    /* Raise order: MX first (railCmds[0]), CX second (railCmds[1]), then DDR top. */
+    int rcMx=rc?rc:vote(&railCmds[0],1u);
+    int rcCx=rc?rc:vote(&railCmds[1],1u);
+    rpmh_command ddr[3];
+    for(unsigned i=0;i<3u;++i)ddr[i]={st->startup.ddr_addresses[i],st->startup.ddr_data[topDdr][i]};
+    int rcDdr=vote(ddr,3u);
+    return rc?rc:(rcMx?rcMx:(rcCx?rcCx:rcDdr));
+}
+static int eldenGpuIdleVotesApplyDownLocked(State *st) {
+    if(!st || !ioAllowed() || st->startup.ddr_count!=3u || st->startup.bandwidth_count<2u)return -22;
+    const unsigned topDdr=st->startup.bandwidth_count-1u;
+    const unsigned idleDdr=(st->startup.bandwidth_count>kEldenGpuIdleVotesDdrIndex+1u)
+        ?kEldenGpuIdleVotesDdrIndex:(topDdr>1u?topDdr-1u:topDdr);
+    const uint32_t cxMax=maximum(st->votes.cx),mxMax=maximum(st->votes.mx);
+    const uint32_t cxIdle=(cxMax>kEldenGpuIdleVotesRailVlvl)?kEldenGpuIdleVotesRailVlvl:cxMax;
+    const uint32_t mxIdle=(mxMax>kEldenGpuIdleVotesRailVlvl)?kEldenGpuIdleVotesRailVlvl:mxMax;
+    /* Lower order: DDR to scanout floor first, then CX (railCmds[1]), then MX (railCmds[0]). */
+    rpmh_command ddr[3];
+    for(unsigned i=0;i<3u;++i)ddr[i]={st->startup.ddr_addresses[i],st->startup.ddr_data[idleDdr][i]};
+    int rc=vote(ddr,3u);
+    rpmh_command railCmds[2];
+    if(!rc)rc=Sm8750GpuRailCommands(&st->votes,cxIdle,mxIdle,railCmds);
+    if(!rc)rc=vote(&railCmds[1],1u);
+    if(!rc)rc=vote(&railCmds[0],1u);
+    if(rc) {
+        (void)eldenGpuIdleVotesRestoreTopLocked(st);
+        __atomic_store_n(&idleVotesDown,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&idleVotesBlocked,1u,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&idleVotesFailures,1u,__ATOMIC_RELAXED);
+        IOLog("ELDEN_GPU_IDLE_VOTES down_err=%d blocked=1\n",rc);
+        return rc;
+    }
+    __atomic_store_n(&idleVotesDown,1u,__ATOMIC_RELEASE);
+    const uint32_t downs=__atomic_add_fetch(&idleVotesDowns,1u,__ATOMIC_RELAXED);
+    if(downs<=4u)IOLog("ELDEN_GPU_IDLE_VOTES down=%u cx=0x%x mx=0x%x ddr_idx=%u/%u\n",downs,cxIdle,mxIdle,idleDdr,topDdr);
+    return 0;
+}
+static void eldenGpuIdleVotesInit() {
+    uint32_t want=kEldenGpuIdleVotesDefault;
+    PE_parse_boot_argn("elden-gpu-idle-votes",&want,sizeof(want));
+    if(want!=1u)return;
+    if(!idleVotesLock)idleVotesLock=IOLockAlloc();
+    if(!idleVotesLock)return;
+    __atomic_store_n(&idleVotesLastSubmitUs,clockUs(),__ATOMIC_RELEASE);
+    __atomic_store_n(&idleVotesEnabled,1u,__ATOMIC_RELEASE);
+    State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
+    const unsigned topDdr=(st && st->startup.bandwidth_count>=2u)?(st->startup.bandwidth_count-1u):0u;
+    const unsigned idleDdr=(st && st->startup.bandwidth_count>kEldenGpuIdleVotesDdrIndex+1u)?kEldenGpuIdleVotesDdrIndex:(topDdr>1u?topDdr-1u:topDdr);
+    IOLog("ELDEN_GPU_IDLE_VOTES enabled=1 rail=0x%x ddr_idx=%u/%u delay_ms=1000\n",kEldenGpuIdleVotesRailVlvl,idleDdr,topDdr);
+}
+extern "C" void elden_gpu_idle_votes_wake(void) {
+    if(!__atomic_load_n(&idleVotesEnabled,__ATOMIC_ACQUIRE))return;
+    __atomic_store_n(&idleVotesLastSubmitUs,clockUs(),__ATOMIC_RELEASE);
+    __atomic_store_n(&idleVotesScreenOffSinceUs,0ULL,__ATOMIC_RELEASE);
+    if(!__atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE) || !idleVotesLock)return;
+    IOLockLock(idleVotesLock);
+    if(__atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE)) {
+        State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
+        int rc=eldenGpuIdleVotesRestoreTopLocked(st);
+        __atomic_store_n(&idleVotesDown,0u,__ATOMIC_RELEASE);
+        if(rc) {
+            __atomic_store_n(&idleVotesBlocked,1u,__ATOMIC_RELEASE);
+            __atomic_fetch_add(&idleVotesFailures,1u,__ATOMIC_RELAXED);
+            IOLog("ELDEN_GPU_IDLE_VOTES restore_err=%d blocked=1\n",rc);
+        } else {
+            const uint32_t ups=__atomic_add_fetch(&idleVotesUps,1u,__ATOMIC_RELAXED);
+            if(ups<=4u)IOLog("ELDEN_GPU_IDLE_VOTES up=%u\n",ups);
+        }
+    }
+    IOLockUnlock(idleVotesLock);
+}
+extern "C" void elden_gpu_idle_votes_tick(uint32_t outstanding) {
+    if(!__atomic_load_n(&idleVotesEnabled,__ATOMIC_ACQUIRE))return;
+    const uint32_t screenOff=(&elden_screen_off_state!=nullptr)
+        ?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;
+    if(!screenOff || outstanding!=0u) {
+        __atomic_store_n(&idleVotesScreenOffSinceUs,0ULL,__ATOMIC_RELEASE);
+        if(__atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE))elden_gpu_idle_votes_wake();
+        return;
+    }
+    if(__atomic_load_n(&idleVotesBlocked,__ATOMIC_ACQUIRE) || __atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE) || !idleVotesLock)return;
+    const uint64_t nowUs=clockUs();
+    uint64_t offSince=__atomic_load_n(&idleVotesScreenOffSinceUs,__ATOMIC_ACQUIRE);
+    if(!offSince){__atomic_store_n(&idleVotesScreenOffSinceUs,nowUs,__ATOMIC_RELEASE);return;}
+    const uint64_t lastSub=__atomic_load_n(&idleVotesLastSubmitUs,__ATOMIC_ACQUIRE);
+    if(nowUs<=offSince || (nowUs-offSince)<=kEldenGpuIdleVotesDelayUs)return;
+    if(nowUs<=lastSub || (nowUs-lastSub)<=kEldenGpuIdleVotesDelayUs)return;
+    IOLockLock(idleVotesLock);
+    const uint32_t screenOffNow=(&elden_screen_off_state!=nullptr)
+        ?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;
+    if(screenOffNow && !__atomic_load_n(&idleVotesBlocked,__ATOMIC_ACQUIRE) && !__atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE)) {
+        State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
+        (void)eldenGpuIdleVotesApplyDownLocked(st);
+    }
+    IOLockUnlock(idleVotesLock);
+}
+extern "C" uint32_t elden_gpu_idle_votes_is_down(void) {return __atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE);}
 extern "C" int elden_gpu_start(uint64_t hz) {
     if(!hz||hz>1100000000ULL||!elden_recovery_armed()||!elden_recovery_rpc_ready())return kIOReturnNotReady;
     uint32_t idle=EldenGpuIdle;
@@ -324,11 +436,13 @@ extern "C" int elden_gpu_start(uint64_t hz) {
     if(rc)native_adreno_close_gate();
     __atomic_store_n(&runtimeResult,uint32_t(rc),__ATOMIC_RELAXED);
     __atomic_store_n(&runtimeState,rc?EldenGpuHeld:EldenGpuReady,__ATOMIC_RELEASE);
+    if(!rc)eldenGpuIdleVotesInit();
     IOLog("Elden GPU startup rc=%x requested=%llu retained=1\n",unsigned(rc),hz);
     return rc;
 }
 extern "C" int elden_gpu_quiesce_for_reboot(uint32_t budget) {
     if(!budget||budget>2000000)return kIOReturnBadArgument;
+    if(__atomic_load_n(&runtimeState,__ATOMIC_ACQUIRE)==EldenGpuReady)elden_gpu_idle_votes_wake();
     __atomic_store_n(&stopRequested,1u,__ATOMIC_RELEASE);
     unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_ACQUIRE);
     if(state==EldenGpuIdle){unsigned old=EldenGpuIdle;__atomic_compare_exchange_n(&runtimeState,&old,EldenGpuDrained,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);state=__atomic_load_n(&runtimeState,__ATOMIC_ACQUIRE);}
@@ -369,6 +483,8 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         'extern "C" int elden_gpu_oob_acquire(void) __attribute__((weak_import));\n'
         'extern "C" void elden_gpu_oob_release(void) __attribute__((weak_import));\n'
         'extern "C" uint32_t elden_gpu_ifpc_is_active(void) __attribute__((weak_import));\n'
+        'extern "C" void elden_gpu_idle_votes_wake(void) __attribute__((weak_import));\n'
+        'extern "C" void elden_gpu_idle_votes_tick(uint32_t outstanding) __attribute__((weak_import));\n'
         'struct EldenGpuOobScope {\n'
         '    int state;\n'
         '    explicit EldenGpuOobScope(bool need) : state((need && &elden_gpu_oob_acquire)?elden_gpu_oob_acquire():0) {}\n'
@@ -432,6 +548,7 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
             EldenGpuOobScope oobScope(true);
             if(!oobScope.ok() || g.submit->hangCheck(&hung))hung=false;
         }
+        if(&elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick((g.submit && g.submit->outstanding())?1u:0u);
         if(hung) {''')
     s=once(s,'        IOSleep(1);\n        if(!gMailboxOwner',
         '        IOSleep(1);\n        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n        if(!gMailboxOwner')
@@ -514,6 +631,7 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         '        eldenNoteLockBegin(method);')
     s=once(s,'        status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;',
         '        {\n'
+        '            if(submitting && &elden_gpu_idle_votes_wake)elden_gpu_idle_votes_wake();\n'
         '            EldenGpuOobScope oobScope(submitting);\n'
         '            status=!oobScope.ok()?kIOReturnIOError:(connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady);\n'
         '        }\n'

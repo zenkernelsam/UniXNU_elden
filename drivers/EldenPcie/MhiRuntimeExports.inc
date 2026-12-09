@@ -30,3 +30,61 @@ extern "C" int elden_wifi_runtime_enable_master(void){
     if(!rc)rc=elden_pcie_cfg_master(&c->config,true);
     log("\nELDEN_WIFI_RUNTIME master=%d command=%x attempted=%u\n",rc,c->config.command,(unsigned)c->config.master_attempted);return rc;
 }
+static Context *aspm_try_lock(bool allow_stopping){
+    if(ml_at_interrupt_context())return nullptr;
+    Context *c=runtime_context;
+    if(!c||c!=__atomic_load_n(&active,__ATOMIC_ACQUIRE)||!c->transport_ready||c->transport_cleanup)return nullptr;
+    if(!allow_stopping&&(__atomic_load_n(&stopped,__ATOMIC_ACQUIRE)||__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)))return nullptr;
+    unsigned expected=0u;
+    if(!__atomic_compare_exchange_n(&c->transport_gate,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return nullptr;
+    if(!c->transport_ready||c->transport_cleanup){__atomic_store_n(&c->transport_gate,0u,__ATOMIC_RELEASE);return nullptr;}
+    return c;
+}
+static inline void aspm_unlock(Context *c){__atomic_store_n(&c->transport_gate,0u,__ATOMIC_RELEASE);}
+extern "C" int elden_wifi_runtime_aspm_caps(uint32_t *root_exp,uint32_t *ep_exp,uint32_t *ep_id){
+    if(!root_exp||!ep_exp||!ep_id)return -22;
+    Context *c=aspm_try_lock(false);if(!c)return -19;
+    int rc=0;
+    if(!c->root.root_pcie_cap||c->root.root_pcie_cap>0xccu||!c->config.pcie_cap||c->config.pcie_cap>0xc4u||
+       !c->root.endpoint_id||c->root.endpoint_id==UINT32_MAX){rc=-19;}
+    else{*root_exp=c->root.root_pcie_cap;*ep_exp=c->config.pcie_cap;*ep_id=c->root.endpoint_id;}
+    aspm_unlock(c);return rc;
+}
+extern "C" int elden_wifi_runtime_aspm_root_read(uint32_t off,uint32_t *value){
+    if(!value||(off&3u))return -22;
+    Context *c=aspm_try_lock(true);if(!c)return -19;
+    const uint32_t cap=c->root.root_pcie_cap;
+    const bool ok=(off==0x728u)||(cap&&cap<=0xccu&&(off==cap+0x0cu||off==cap+0x10u));
+    int rc=ok?c->maps[EldenPcieDbi].read(off,value):-1;
+    aspm_unlock(c);return rc;
+}
+extern "C" int elden_wifi_runtime_aspm_root_write(uint32_t off,uint32_t value){
+    if((off&3u)||(value&0xffff0000u)||(value&1u))return -22; /* W1C status half=0; L0s bit 0 forbidden */
+    const bool enabling=(value&3u)==2u;
+    Context *c=aspm_try_lock(!enabling);if(!c)return -19;
+    int rc=-1;
+    if(c->root.root_pcie_cap&&c->root.root_pcie_cap<=0xccu&&off==c->root.root_pcie_cap+0x10u){
+        rc=enabling?transport_admit(c,false):0;
+        if(!rc)rc=c->maps[EldenPcieDbi].write(off,value);
+    }
+    aspm_unlock(c);return rc;
+}
+extern "C" int elden_wifi_runtime_aspm_ep_read(uint32_t off,uint32_t *value){
+    if(!value||(off&3u))return -22;
+    Context *c=aspm_try_lock(true);if(!c)return -19;
+    const uint32_t cap=c->config.pcie_cap;
+    const bool ok=(off==0u)||(cap&&cap<=0xc4u&&(off==cap+0x0cu||off==cap+0x10u));
+    int rc=ok?c->maps[EldenPcieConfig].read(off,value):-1;
+    aspm_unlock(c);return rc;
+}
+extern "C" int elden_wifi_runtime_aspm_ep_write(uint32_t off,uint32_t value){
+    if((off&3u)||(value&0xffff0000u)||(value&1u))return -22; /* W1C status half=0; L0s bit 0 forbidden */
+    const bool enabling=(value&3u)==2u;
+    Context *c=aspm_try_lock(!enabling);if(!c)return -19;
+    int rc=-1;
+    if(c->config.pcie_cap&&c->config.pcie_cap<=0xc4u&&off==c->config.pcie_cap+0x10u){
+        rc=enabling?transport_admit(c,false):0;
+        if(!rc)rc=c->maps[EldenPcieConfig].write(off,value);
+    }
+    aspm_unlock(c);return rc;
+}

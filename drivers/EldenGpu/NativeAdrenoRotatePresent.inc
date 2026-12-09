@@ -39,10 +39,13 @@ static inline uint32_t eldenA2dRegXy(uint32_t x, uint32_t y) {
 
 struct EldenGpuRotatePresentState {
     static constexpr unsigned kSrcSlots = 32;
-    static constexpr uint64_t kIbIova  = 0x100000000ULL;
-    static constexpr uint64_t kDstIova = 0x104000000ULL;
-    static constexpr uint64_t kSrcBase = 0x108000000ULL;
-    static constexpr uint64_t kSrcStep = 0x04000000ULL; /* 64 MiB per slot */
+    static constexpr unsigned kRingDstSlots = 3;
+    static constexpr uint64_t kIbIova      = 0x100000000ULL;
+    static constexpr uint64_t kRingDstBase = 0x104000000ULL; /* 3-slot offscreen ring: 0x104M / 0x106M / 0x108M */
+    static constexpr uint64_t kRingDstStep = 0x02000000ULL;  /* 32 MiB per ring slot (> 23.15 MiB 1904x3040 BGRA) */
+    static constexpr uint64_t kDstIova     = 0x10C000000ULL; /* legacy 0xFC800000 splash dst (disjoint from ring) */
+    static constexpr uint64_t kSrcBase     = 0x110000000ULL; /* shifted safely past ring + legacy dst */
+    static constexpr uint64_t kSrcStep     = 0x04000000ULL;  /* 64 MiB per slot */
 
     bool initAttempted = false;
     bool ready = false;
@@ -70,18 +73,25 @@ struct EldenGpuRotatePresentState {
     uint64_t useSeq = 0;
     uint64_t submittedCount = 0;
     uint64_t failedCount = 0;
+    struct RingDstSlot {
+        IOMemoryDescriptor *desc = nullptr;
+        size_t bytes = 0;
+        uint64_t iova = 0;
+        uint64_t handle = 0;
+        uint32_t lastFence = 0;
+        NativeAdrenoMemory mem;
+    };
+    RingDstSlot ringDsts[kRingDstSlots] = {};
+    bool ringImportBusy = false;
     uint32_t spikeLogCount = 0;
     bool loggedInit = false;
+    bool loggedRingInit = false;
 };
 
 static EldenGpuRotatePresentState gRotatePresent;
 
-static IOReturn eldenRotatePresentEnsureInitLocked(uint64_t dstPhys, size_t dstMapBytes) {
-    if (gRotatePresent.ready) {
-        if (gRotatePresent.dstPhys == dstPhys && gRotatePresent.dstBytes == dstMapBytes)
-            return kIOReturnSuccess;
-        return kIOReturnBadArgument;
-    }
+static IOReturn eldenRotatePresentEnsureVmLocked() {
+    if (gRotatePresent.ready) return kIOReturnSuccess;
     if (gRotatePresent.initAttempted) return kIOReturnNotReady;
     if (!g.context || !g.context->ready() || !g.submit || !g.output_bits) return kIOReturnNotReady;
     gRotatePresent.initAttempted = true;
@@ -102,6 +112,24 @@ static IOReturn eldenRotatePresentEnsureInitLocked(uint64_t dstPhys, size_t dstM
         return rc;
     }
 
+    for (unsigned i = 0; i < EldenGpuRotatePresentState::kSrcSlots; ++i)
+        gRotatePresent.slots[i].memIdx = i;
+    gRotatePresent.spareMemIdx = EldenGpuRotatePresentState::kSrcSlots;
+    gRotatePresent.importBusy = false;
+    gRotatePresent.ringImportBusy = false;
+    gRotatePresent.ready = true;
+    return kIOReturnSuccess;
+}
+
+static IOReturn eldenRotatePresentEnsureInitLocked(uint64_t dstPhys, size_t dstMapBytes) {
+    IOReturn rc = eldenRotatePresentEnsureVmLocked();
+    if (rc) return rc;
+    if (gRotatePresent.dstHandle) {
+        if (gRotatePresent.dstPhys == dstPhys && gRotatePresent.dstBytes == dstMapBytes)
+            return kIOReturnSuccess;
+        return kIOReturnBadArgument;
+    }
+    NativeAdrenoVm *vm = gRotatePresent.vm->vm();
     rc = gRotatePresent.dstMem.importPhysical(dstPhys, dstMapBytes, g.output_bits);
     if (!rc) rc = vm->map(&gRotatePresent.dstMem, 0, EldenGpuRotatePresentState::kDstIova, 3u /*RW*/, 0, 2, &gRotatePresent.dstHandle);
     if (rc) {
@@ -109,14 +137,90 @@ static IOReturn eldenRotatePresentEnsureInitLocked(uint64_t dstPhys, size_t dstM
             (unsigned long long)dstPhys, dstMapBytes, (unsigned)rc);
         return rc;
     }
-
-    for (unsigned i = 0; i < EldenGpuRotatePresentState::kSrcSlots; ++i)
-        gRotatePresent.slots[i].memIdx = i;
-    gRotatePresent.spareMemIdx = EldenGpuRotatePresentState::kSrcSlots;
-    gRotatePresent.importBusy = false;
     gRotatePresent.dstPhys = dstPhys;
     gRotatePresent.dstBytes = dstMapBytes;
-    gRotatePresent.ready = true;
+    return kIOReturnSuccess;
+}
+
+static IOReturn eldenRotatePresentMapRingDstLocked(
+    IOMemoryDescriptor *dstMemory, size_t dstMapBytes, uint32_t dstSlot, uint64_t *outDstIova) {
+    if (!dstMemory || !outDstIova || dstSlot >= EldenGpuRotatePresentState::kRingDstSlots)
+        return kIOReturnBadArgument;
+    if (!dstMapBytes || dstMapBytes > EldenGpuRotatePresentState::kRingDstStep)
+        return kIOReturnBadArgument;
+
+    auto &rs = gRotatePresent.ringDsts[dstSlot];
+    if (rs.desc == dstMemory && rs.bytes == dstMapBytes && rs.handle) {
+        *outDstIova = rs.iova;
+        return kIOReturnSuccess;
+    }
+    if (gRotatePresent.ringImportBusy) return kIOReturnBusy;
+    gRotatePresent.ringImportBusy = true;
+
+    NativeAdrenoVm *vm = gRotatePresent.vm->vm();
+    if (rs.handle) {
+        if (rs.lastFence && g.ring && eldenRingFencePending(rs.lastFence)) {
+            IOReturn wrc = g.submit->wait(rs.lastFence, &g.clock, 50000);
+            if (wrc) {
+                gRotatePresent.ringImportBusy = false;
+                return wrc;
+            }
+        }
+        IOReturn urc = vm->unmap(rs.handle);
+        if (urc) {
+            gRotatePresent.ringImportBusy = false;
+            return urc;
+        }
+        rs.handle = 0;
+        IOMemoryDescriptor *oldDesc = rs.desc;
+        rs.desc = nullptr;
+        rs.bytes = 0;
+        rs.iova = 0;
+        rs.lastFence = 0;
+        IOLockUnlock(g.lock);
+        (void)rs.mem.release();
+        if (oldDesc) oldDesc->release();
+        IOLockLock(g.lock);
+        if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned() || !gRotatePresent.ready) {
+            gRotatePresent.ringImportBusy = false;
+            return kIOReturnNotReady;
+        }
+    }
+
+    IOLockUnlock(g.lock);
+    IOReturn rc = rs.mem.importDescriptor(dstMemory, dstMapBytes, g.output_bits);
+    IOLockLock(g.lock);
+    if (rc) {
+        gRotatePresent.ringImportBusy = false;
+        return rc;
+    }
+    if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned() || !gRotatePresent.ready) {
+        IOLockUnlock(g.lock);
+        (void)rs.mem.release();
+        IOLockLock(g.lock);
+        gRotatePresent.ringImportBusy = false;
+        return kIOReturnNotReady;
+    }
+
+    const uint64_t dstIova =
+        EldenGpuRotatePresentState::kRingDstBase +
+        uint64_t(dstSlot) * EldenGpuRotatePresentState::kRingDstStep;
+    rc = gRotatePresent.vm->vm()->map(&rs.mem, 0, dstIova, 3u /*RW*/, 0, 2, &rs.handle);
+    if (rc) {
+        IOLockUnlock(g.lock);
+        (void)rs.mem.release();
+        IOLockLock(g.lock);
+        gRotatePresent.ringImportBusy = false;
+        return rc;
+    }
+
+    dstMemory->retain();
+    rs.desc = dstMemory;
+    rs.bytes = dstMapBytes;
+    rs.iova = dstIova;
+    rs.lastFence = 0;
+    gRotatePresent.ringImportBusy = false;
+    *outDstIova = dstIova;
     return kIOReturnSuccess;
 }
 
@@ -614,6 +718,129 @@ extern "C" int elden_gpu_rotate_present_submit(
         IOLog("\nELDEN_GPU_PRESENT async ok rotate_mode=%u a2d_rot=%u src=%ux%u(stride=%llu) dst=%ux%u(stride=%llu) pa=0x%llx fence=%u\n",
             rotateMode, a2dRotate, srcWidth, srcHeight, (unsigned long long)srcStride,
             dstWidth, dstHeight, (unsigned long long)dstStride, (unsigned long long)dstPhysical, fence);
+    }
+    return kIOReturnSuccess;
+}
+
+/* Wave 47 Pack #16: Non-blocking A2D rotated present into an offscreen 3-slot
+ * portrait IOMemoryDescriptor ring (0x104000000 / 0x106000000 / 0x108000000)
+ * for Pack #10 APPS_SMMU Bank 2 zero-copy direct scanout. */
+extern "C" int elden_gpu_rotate_present_submit_to_desc(
+    IOMemoryDescriptor *srcMemory, uint64_t srcAllocation, uint64_t srcStride,
+    uint32_t srcWidth, uint32_t srcHeight,
+    IOMemoryDescriptor *dstMemory, uint64_t dstAllocation, uint64_t dstStride,
+    uint32_t dstWidth, uint32_t dstHeight,
+    uint32_t dstSlot, unsigned rotateMode,
+    uint32_t *outFence, uint32_t *outDrainFence) {
+    if (outFence) *outFence = 0;
+    if (outDrainFence) *outDrainFence = 0;
+    EldenGpuCallLease lease(&eldenGate);
+    if (!lease) return kIOReturnNotReady;
+    if (!g.published || !g.lock || !g.context || !g.submit || !g.ring || !g.clock.now_us) return kIOReturnNotReady;
+    if (!srcMemory || !dstMemory || !outFence || !srcWidth || !srcHeight || !dstWidth || !dstHeight)
+        return kIOReturnBadArgument;
+    if (dstSlot >= EldenGpuRotatePresentState::kRingDstSlots) return kIOReturnBadArgument;
+    if (rotateMode != 0 && rotateMode != 1 && rotateMode != 3) return kIOReturnBadArgument;
+    if (rotateMode == 0) {
+        if (srcWidth != dstWidth || srcHeight != dstHeight) return kIOReturnBadArgument;
+    } else {
+        if (srcWidth != dstHeight || srcHeight != dstWidth) return kIOReturnBadArgument;
+    }
+    if (srcWidth > 16384 || srcHeight > 16384 || dstWidth > 16384 || dstHeight > 16384) return kIOReturnBadArgument;
+    if ((srcStride & 63) || srcStride < uint64_t(srcWidth) * 4) return kIOReturnBadArgument;
+    if ((dstStride & 63) || dstStride < uint64_t(dstWidth) * 4) return kIOReturnBadArgument;
+    if (!dstAllocation) return kIOReturnBadArgument;
+
+    const size_t srcMapBytes = size_t((srcAllocation + 4095ULL) & ~4095ULL);
+    const size_t dstMapBytes = size_t((dstAllocation + 4095ULL) & ~4095ULL);
+    if (srcMapBytes < size_t(srcStride * srcHeight) || dstMapBytes < size_t(dstStride * dstHeight))
+        return kIOReturnBadArgument;
+    if (srcMapBytes > (64ULL << 20) || dstMapBytes > EldenGpuRotatePresentState::kRingDstStep)
+        return kIOReturnBadArgument;
+
+    const uint32_t a2dRotate = (rotateMode == 0) ? 0u : ((rotateMode == 1) ? 3u : 1u);
+    uint32_t fence = 0;
+    uint32_t drainFence = 0;
+    uint64_t srcIova = 0;
+    uint64_t dstIova = 0;
+    unsigned srcSlot = EldenGpuRotatePresentState::kSrcSlots;
+    bool mapMiss = false;
+    bool mapEvict = false;
+    unsigned deferredMemIdx = EldenGpuRotatePresentState::kSrcSlots + 1u;
+    IOMemoryDescriptor *deferredDesc = nullptr;
+    IOReturn rc = kIOReturnSuccess;
+
+    IOLockLock(g.lock);
+    if (eldenGpuClosed(&eldenGate) || !g.published || g.ring->poisoned()) {
+        IOLockUnlock(g.lock);
+        return kIOReturnNotReady;
+    }
+    rc = eldenRotatePresentEnsureVmLocked();
+    if (!rc) rc = eldenRotatePresentMapRingDstLocked(dstMemory, dstMapBytes, dstSlot, &dstIova);
+    if (!rc) rc = eldenRotatePresentMapSrcLocked(
+        srcMemory, srcMapBytes, &srcIova, &srcSlot, &mapMiss, &mapEvict,
+        &deferredMemIdx, &deferredDesc);
+    if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
+        (void)g.submit->retireCompleted(g.lock);
+        if (g.submit->outstanding()) {
+            drainFence = g.ring->lastSubmitted();
+            rc = kIOReturnBusy;
+        }
+    }
+    if (!rc) {
+        uint32_t *ibWords = static_cast<uint32_t *>(gRotatePresent.ibMem.mapping());
+        const size_t wordCount = eldenBuildA830RotateBlitIb(
+            ibWords, srcIova, srcStride, srcWidth, srcHeight,
+            dstIova, dstStride, dstWidth, dstHeight, a2dRotate);
+        __asm__ volatile("dsb sy" ::: "memory");
+        NativeAdrenoSubmitBuffer ib{gRotatePresent.ibHandle, EldenGpuRotatePresentState::kIbIova, wordCount * 4};
+        EldenGpuOobScope oobScope(true);
+        if (!oobScope.ok()) {
+            rc = kIOReturnIOError;
+        } else {
+            g.submit->nextPriority(0);
+            rc = g.submit->submit(gRotatePresent.vm->vm(), &ib, 1, 0, &fence, &g.clock);
+            g.submit->nextPriority(-1);
+        }
+        if (!rc) {
+            gEldenLastSubmitVm = gRotatePresent.vm->vm();
+            if (srcSlot < EldenGpuRotatePresentState::kSrcSlots)
+                gRotatePresent.slots[srcSlot].lastFence = fence;
+            gRotatePresent.ringDsts[dstSlot].lastFence = fence;
+        } else if (rc == kIOReturnBusy && drainFence == 0 && g.ring) {
+            drainFence = g.ring->lastSubmitted();
+        }
+    }
+    IOLockUnlock(g.lock);
+
+    if (deferredMemIdx <= EldenGpuRotatePresentState::kSrcSlots) {
+        (void)gRotatePresent.memPool[deferredMemIdx].release();
+        if (deferredDesc) deferredDesc->release();
+        IOLockLock(g.lock);
+        gRotatePresent.importBusy = false;
+        IOLockUnlock(g.lock);
+    }
+
+    if (rc == kIOReturnBusy) {
+        if (outDrainFence) *outDrainFence = drainFence;
+        return kIOReturnBusy;
+    }
+    if (rc) {
+        ++gRotatePresent.failedCount;
+        if (gRotatePresent.failedCount <= 4)
+            IOLog("ELDEN_GPU_PRESENT ring submit fail slot=%u mode=%u a2d_rot=%u rc=0x%x\n",
+                dstSlot, rotateMode, a2dRotate, (unsigned)rc);
+        return rc;
+    }
+
+    *outFence = fence;
+    ++gRotatePresent.submittedCount;
+    if (!gRotatePresent.loggedRingInit) {
+        gRotatePresent.loggedRingInit = true;
+        IOLog("\nELDEN_GPU_PRESENT ring ok slot=%u iova=0x%llx rotate_mode=%u a2d_rot=%u src=%ux%u(stride=%llu) dst=%ux%u(stride=%llu) fence=%u\n",
+            dstSlot, (unsigned long long)dstIova, rotateMode, a2dRotate,
+            srcWidth, srcHeight, (unsigned long long)srcStride,
+            dstWidth, dstHeight, (unsigned long long)dstStride, fence);
     }
     return kIOReturnSuccess;
 }

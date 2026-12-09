@@ -21,6 +21,7 @@ extern "C" {
 #include "OriginalLegacyFramebufferABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -101,6 +102,9 @@ extern "C" int elden_gpu_rotate_present(IOMemoryDescriptor *srcMemory,uint64_t s
 extern "C" int elden_gpu_rotate_present_submit(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
     uint32_t srcWidth,uint32_t srcHeight,uint64_t dstPhysical,uint64_t dstBytes,uint64_t dstStride,
     uint32_t dstWidth,uint32_t dstHeight,unsigned rotateMode,uint32_t *outFence,uint32_t *outDrainFence) __attribute__((weak_import));
+extern "C" int elden_gpu_rotate_present_submit_to_desc(IOMemoryDescriptor *srcMemory,uint64_t srcAllocation,uint64_t srcStride,
+    uint32_t srcWidth,uint32_t srcHeight,IOMemoryDescriptor *dstMemory,uint64_t dstAllocation,uint64_t dstStride,
+    uint32_t dstWidth,uint32_t dstHeight,uint32_t dstSlot,unsigned rotateMode,uint32_t *outFence,uint32_t *outDrainFence) __attribute__((weak_import));
 extern "C" int elden_gpu_rotate_present_poll(uint32_t fence,bool forceRetire) __attribute__((weak_import));
 // Wave 31-Sprint 1: GopFramebuffer-official@d0848aa relbufinfo callback hook.
 // Weak default returns kIOReturnUnsupported on iOS 17.7 (21H461, where IOMobileFramebufferLegacy
@@ -310,6 +314,93 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t presentDrainFence=0;
     uint64_t presentDrainSinceAbs=0;
     uint64_t presentAsyncSubmitted=0,presentAsyncIrqDone=0,presentAsyncTimerDone=0,presentAsyncTimeouts=0,presentDrainDefers=0;
+    // Wave 47 Pack #16: Path B-1 DPU landscape 3-slot offscreen A2D portrait ring (default-off; opt-in via elden-dpu-rot-ring=1).
+    static constexpr uint32_t kRotRingSlots=3u;
+    static constexpr uint32_t kRotRingWidth=1904u;
+    static constexpr uint32_t kRotRingHeight=3040u;
+    static constexpr uint64_t kRotRingStride=7616ull;         // 1904 * 4 linear BGRA
+    static constexpr uint64_t kRotRingFrameBytes=23152640ull; // 1904 * 3040 * 4 (23.15 MiB)
+    static constexpr uint64_t kRotRingAllocBytes=23166976ull; // 16 KiB-aligned >= 23,152,640 B (3x = 69.5 MiB)
+    bool dpuRotRingEnabled=false;
+    bool rotRingReady=false;
+    bool rotRingFailed=false;
+    IOBufferMemoryDescriptor *rotRingBufs[kRotRingSlots]={nullptr,nullptr,nullptr};
+    uint32_t rotRingNextSlot=0;
+    bool presentIsRotRing=false;
+    uint32_t presentRotRingSlot=0;
+    uint64_t rotRingFlips=0,rotRingFallbacks=0;
+    void releaseRotRing() {
+        presentIsRotRing=false;
+        presentRotRingSlot=0;
+        rotRingReady=false;
+        for(uint32_t i=0;i<kRotRingSlots;++i) {
+            OSSafeReleaseNULL(rotRingBufs[i]);
+        }
+    }
+    __attribute__((noinline)) bool ensureRotRingAllocated() {
+        if(rotRingReady)return true;
+        if(rotRingFailed)return false;
+        PE_Video v={};
+        if(PE_current_console(&v) || v.v_width!=kRotRingWidth || v.v_height!=kRotRingHeight || v.v_rowBytes!=kRotRingStride) {
+            rotRingFailed=true;
+            return false;
+        }
+        for(uint32_t i=0;i<kRotRingSlots;++i) {
+            IOBufferMemoryDescriptor *bmd=IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task,
+                static_cast<IOOptionBits>(kIODirectionInOut) |
+                    static_cast<IOOptionBits>(kIOMemoryMapperNone),
+                kRotRingAllocBytes,4096u);
+            if(!bmd || !bmd->getBytesNoCopy() || bmd->getLength()<kRotRingFrameBytes) {
+                if(bmd)bmd->release();
+                releaseRotRing();
+                rotRingFailed=true;
+                IOLog("\nELDEN_DPU_ROT_RING alloc_fail slot=%u fallback=splash\n",i);
+                return false;
+            }
+            // Clean newly zeroed CPU cache lines once so dirty zeros never evict over A2D writes.
+            elden_dpu_smmu::cleanCacheRange(bmd->getBytesNoCopy(),static_cast<size_t>(kRotRingFrameBytes));
+            rotRingBufs[i]=bmd;
+        }
+        rotRingReady=true;
+        rotRingNextSlot=0;
+        IOLog("\nELDEN_DPU_ROT_RING init ok slots=%u bytes_each=%llu total_mib=69.5\n",
+            kRotRingSlots,(unsigned long long)kRotRingAllocBytes);
+        return true;
+    }
+    __attribute__((noinline)) void completeRotRingPresent(
+        const OriginalLegacySwapRequest *request,uint64_t length,uint64_t rotStart,uint32_t slot) {
+        IOBufferMemoryDescriptor *buf=(slot<kRotRingSlots)?rotRingBufs[slot]:nullptr;
+        if(buf && !vsyncPausedOff && elden_dpu_direct::isActive() &&
+           elden_dpu_direct::tryDirectScanout(buf,buf,kRotRingWidth,kRotRingHeight,
+                                              kRotRingStride,kRotRingAllocBytes)) {
+            rotRingNextSlot=(slot+1u)%kRotRingSlots;
+            ++rotRingFlips;
+            if(rotRingFlips==1 || rotRingFlips==16 || rotRingFlips==64 || (rotRingFlips%256)==0) {
+                uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
+                IOLog("\nELDEN_DPU_ROT_RING flip=%llu slot=%u ticks=%llu fallbacks=%llu\n",
+                    rotRingFlips,slot,rotEnd-rotStart,rotRingFallbacks);
+            }
+            ++gpuOfferAccepted;
+            shadowValid=false;
+            const uint64_t doneAbs=mach_absolute_time();
+            if(dispPacingReady) {
+                uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
+                dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
+                (void)elden_disp_flip_submit(&dispFlipFsm,++dispPacingSeq,doneNs);
+            }
+            transferred=true;
+            hasPresentedFrame=true;
+            completeWakeBacklightIfPending();
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request);
+            return;
+        }
+        ++rotRingFallbacks;
+        elden_dpu_direct::revertToSplash("rot_ring_scanout_fail");
+        transferred=false;
+        kickSwapQueue();
+    }
     // Wave 31-Sprint 1: relbufinfo completion telemetry (GopFramebuffer-official@d0848aa).
     uint64_t pendingSwapAbsTime=0;
     uint64_t relbufCompletionCalls=0,relbufDispatched=0;
@@ -644,16 +735,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             const OriginalLegacySwapRequest *req=presentPendingReq;
             const uint64_t len=presentPendingLength;
             const uint64_t startT=presentStartTicks;
+            const bool isRotRing=presentIsRotRing;
+            const uint32_t ringSlot=presentRotRingSlot;
             presentPendingReq=nullptr;presentPendingLength=0;presentStartTicks=0;presentSinceAbs=0;presentFence=0;
+            presentIsRotRing=false;presentRotRingSlot=0;
             if(prc!=0) {
                 ++presentAsyncTimeouts;
+                if(isRotRing) {
+                    ++rotRingFallbacks;
+                    elden_dpu_direct::revertToSplash("rot_ring_timeout");
+                }
                 IOLog("\nELDEN_DISPLAY_ASYNC_PRESENT timeout/fallback rc=0x%x timeouts=%llu submitted=%llu irq=%llu timer=%llu\n",
                     (unsigned)prc,presentAsyncTimeouts,presentAsyncSubmitted,presentAsyncIrqDone,presentAsyncTimerDone);
                 transferred=false;gpuBypass=true;kickSwapQueue();
                 return;
             }
             if(fromIrq)++presentAsyncIrqDone; else ++presentAsyncTimerDone;
-            completeGpuPresent(req,len,startT);
+            if(isRotRing) {
+                completeRotRingPresent(req,len,startT,ringSlot);
+            } else {
+                completeGpuPresent(req,len,startT);
+            }
             return;
         }
         if(presentDrainWaiting) {
@@ -730,6 +832,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void stopPllAndFence() {
         elden_dpu_flip::stopIfRunning();
         elden_dpu_direct::stopIfRunning();
+        releaseRotRing();
         disarmFenceWatch();
         if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);
         if(fenceWakeSource) {
@@ -914,6 +1017,8 @@ public:
         gopAsyncPresent=(asyncPresent!=0);
         unsigned vsyncPause=1;PE_parse_boot_argn("elden-vsync-pause",&vsyncPause,sizeof(vsyncPause));
         gopVsyncPauseOnOff=(vsyncPause!=0);
+        unsigned dpuRotRing=0;PE_parse_boot_argn("elden-dpu-rot-ring",&dpuRotRing,sizeof(dpuRotRing));
+        dpuRotRingEnabled=(dpuRotRing!=0);
         mdpLineWaiter.start();
         elden_dpu::runBootSurveyIfEnabled();
         elden_dpu::pcc::startIfEnabled();
@@ -953,6 +1058,7 @@ public:
             updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
             elden_dpu_direct::revertToSplash("power_off");
+            presentIsRotRing=false;presentRotRingSlot=0;
             dropSources();
             notifyBacklightDisplay(false);
         } else {
@@ -1122,9 +1228,15 @@ public:
         if(!gpuBypass) {
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
+        const bool useRotRing=(!gpuBypass && dpuRotRingEnabled && turn!=0u && !vsyncPausedOff &&
+            elden_dpu_direct::isActive() && gopAsyncPresent &&
+            &elden_gpu_rotate_present_submit_to_desc && &elden_gpu_rotate_present_poll &&
+            fenceTimer && ensureRotRingAllocated());
         if(!gpuBypass && elden_dpu_direct::isActive()) {
             if(turn!=0u) {
-                elden_dpu_direct::revertToSplash("rotated_fallback");
+                if(!useRotRing) {
+                    elden_dpu_direct::revertToSplash("rotated_fallback");
+                }
             } else {
                 if(!gpuWrote(request,memory,allocation))return;
                 if(elden_dpu_direct::tryDirectScanout(surface,memory,width,height,sourceStride,allocation)) {
@@ -1145,7 +1257,7 @@ public:
         }
         if(!gpuBypass && elden_gpu_rotate_present) {
             if(!gpuWrote(request,memory,allocation))return;
-            if(!tearReady(request))return;
+            if(!useRotRing && !tearReady(request))return;
             uint64_t rotStart=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotStart));
             if(gopAsyncPresent && &elden_gpu_rotate_present_submit && &elden_gpu_rotate_present_poll && fenceTimer) {
                 if(presentDrainWaiting) {
@@ -1169,9 +1281,27 @@ public:
                     if(drainTimeout)presentDrainSinceAbs=0;
                 }
                 uint32_t outFence=0,outDrainFence=0;
-                int subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
-                    video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
-                    &outFence,&outDrainFence);
+                const uint32_t targetSlot=rotRingNextSlot;
+                bool submittedRotRing=false;
+                int subRc=0;
+                if(useRotRing && targetSlot<kRotRingSlots && rotRingBufs[targetSlot]) {
+                    subRc=elden_gpu_rotate_present_submit_to_desc(memory,allocation,sourceStride,width,height,
+                        rotRingBufs[targetSlot],kRotRingAllocBytes,kRotRingStride,kRotRingWidth,kRotRingHeight,
+                        targetSlot,turn,&outFence,&outDrainFence);
+                    if(subRc==0) {
+                        submittedRotRing=true;
+                    } else if(subRc!=kIOReturnBusy) {
+                        ++rotRingFallbacks;
+                        elden_dpu_direct::revertToSplash("rot_ring_submit_fail");
+                        subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
+                            video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
+                            &outFence,&outDrainFence);
+                    }
+                } else {
+                    subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
+                        video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
+                        &outFence,&outDrainFence);
+                }
                 if(subRc==kIOReturnBusy) {
                     if(!presentDrainSinceAbs)presentDrainSinceAbs=mach_absolute_time();
                     uint64_t busyNs=0;
@@ -1196,7 +1326,11 @@ public:
                     ++presentAsyncSubmitted;
                     if(elden_gpu_rotate_present_poll(outFence,false)==0) {
                         ++presentAsyncIrqDone;
-                        completeGpuPresent(request,length,rotStart);
+                        if(submittedRotRing) {
+                            completeRotRingPresent(request,length,rotStart,targetSlot);
+                        } else {
+                            completeGpuPresent(request,length,rotStart);
+                        }
                         return;
                     }
                     transferred=true;
@@ -1205,6 +1339,8 @@ public:
                     presentStartTicks=rotStart;
                     presentSinceAbs=mach_absolute_time();
                     presentFence=outFence;
+                    presentIsRotRing=submittedRotRing;
+                    presentRotRingSlot=targetSlot;
                     if(gopFenceIrq && fenceWakeSource && &native_adreno_arm_display_watch) {
                         fenceWatchArmed=true;
                         native_adreno_arm_display_watch(0,0,outFence,false);

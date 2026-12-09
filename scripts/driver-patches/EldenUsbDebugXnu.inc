@@ -2,6 +2,7 @@
 // Elden-specific inherited-state adapter. Generic DWC3/CDC core remains MIT.
 // This is independent of QcomXnuUsbDebug's private translated-DMA adapter.
 #if defined(ELDEN_USB_DEBUG) && ELDEN_USB_DEBUG
+#include <kern/clock.h>
 #include <kern/processor.h>
 #include <kern/sched_prim.h>
 #include "EldenUsbResources.h"
@@ -24,6 +25,7 @@ void elden_cache_loader_log_tick(unsigned now_sec) __attribute__((weak_import));
 void elden_diag_list_crash_roots(void) __attribute__((weak_import));
 int elden_diag_dump_file_tail(const char *path, unsigned max_bytes) __attribute__((weak_import));
 int elden_kthread_report(const char *name, char *out, unsigned size) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 #if defined(ELDEN_OWNER_STARTUP) && ELDEN_OWNER_STARTUP
 extern volatile int native_owner_cache_status, native_owner_data_status, elden_init_exec_accepted;
 #endif
@@ -39,6 +41,54 @@ extern "C" int elden_recovery_rpc_schedule(void);
 static volatile unsigned gEldenUserFaultEnabled, gEldenUserFaultCount;
 static volatile unsigned gEldenUsbWriteEnabled, gEldenUsbRingEnabled;
 static volatile unsigned gEldenUsbDualCdcEnabled, gEldenDiagCacheLogEnabled;
+static constexpr unsigned kEldenUsbIdleDefault=0u; /* default-off (+0 B boot-args); eusb-idle=1 opt-in */
+static constexpr uint32_t kEldenUsbIdleBusyMs=1u, kEldenUsbIdleOpenMs=20u;
+static constexpr uint32_t kEldenUsbIdleAttachedMs=50u, kEldenUsbIdleDeepMs=250u;
+static constexpr uint64_t kEldenUsbIdleBusyHoldMs=200ULL, kEldenUsbIdleQuietMs=3000ULL;
+static volatile unsigned gEldenUsbIdleEnabled;
+static struct {
+  uint64_t lastActivityMs, lastEventMs;
+  uint32_t lastEvents, lastScreenOff, lastTier;
+  uint32_t tierHits[4];
+} gEldenUsbIdle;
+static uint64_t eldenUsbNowMs() {
+  uint64_t ns=0; absolutetime_to_nanoseconds(mach_absolute_time(),&ns); return ns/1000000ULL;
+}
+static uint32_t eldenUsbReadScreenOff() {
+  return (&elden_screen_off_state!=nullptr)
+      ? (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u) : 0u;
+}
+static struct dwc3 *eldenDwc();
+static uint32_t eldenUsbComputeSleepMs(uint64_t nowMs,bool hadIo,const struct dwc3_snapshot *snap) {
+  static_assert(DWC3_DMA_BYTES==32768u,"DWC3_DMA_BYTES invariant");
+  const uint32_t screenOff=eldenUsbReadScreenOff();
+  const bool woke=(gEldenUsbIdle.lastScreenOff!=0u && screenOff==0u);
+  gEldenUsbIdle.lastScreenOff=screenOff;
+  if(gEldenUsbIdle.lastEventMs==0ULL){gEldenUsbIdle.lastEventMs=nowMs;gEldenUsbIdle.lastActivityMs=nowMs;}
+  const bool newEvents=(snap->events!=gEldenUsbIdle.lastEvents);
+  gEldenUsbIdle.lastEvents=snap->events;
+  const bool p1Open=__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)!=0u && dwc3_ready_p1(eldenDwc())!=0;
+  const bool p1Queued=__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)!=0u && dwc3_queued_p1(eldenDwc())!=0;
+  const bool pending=(snap->queued!=0u || snap->rx_pending!=0u || p1Queued);
+  if(newEvents)gEldenUsbIdle.lastEventMs=nowMs;
+  if(hadIo || newEvents || pending || woke)gEldenUsbIdle.lastActivityMs=nowMs;
+  const uint32_t link=(snap->dsts>>18)&15u;
+  const bool suspended=(link==3u || link==5u); /* DWC3 U3/L2 or USB2 early suspend */
+  const bool disconnected=(link==4u);          /* DWC3 SS_DIS / disconnected */
+  const uint64_t sinceAct=(nowMs>=gEldenUsbIdle.lastActivityMs)?(nowMs-gEldenUsbIdle.lastActivityMs):0ULL;
+  const uint64_t sinceEvt=(nowMs>=gEldenUsbIdle.lastEventMs)?(nowMs-gEldenUsbIdle.lastEventMs):0ULL;
+  uint32_t tier=2u;
+  if(hadIo || newEvents || pending || woke || sinceAct<kEldenUsbIdleBusyHoldMs) tier=0u;
+  else if(suspended || disconnected || screenOff!=0u || (!snap->configured && sinceEvt>=kEldenUsbIdleQuietMs)) tier=3u;
+  else if(snap->configured && (snap->dtr!=0u || p1Open)) tier=1u;
+  else tier=2u;
+  gEldenUsbIdle.lastTier=tier;
+  ++gEldenUsbIdle.tierHits[tier];
+  if(tier==0u)return kEldenUsbIdleBusyMs;
+  if(tier==1u)return kEldenUsbIdleOpenMs;
+  if(tier==2u)return kEldenUsbIdleAttachedMs;
+  return kEldenUsbIdleDeepMs;
+}
 extern "C" int elden_usb_fault_enabled(void) {
   return __atomic_load_n(&gEldenUserFaultEnabled,__ATOMIC_ACQUIRE) &&
          __atomic_load_n(&gEldenUserFaultCount,__ATOMIC_RELAXED)<64;
@@ -535,9 +585,12 @@ static void eldenUsbCommand() {
   } else if(gEldenUsb.commandBytes)eldenUsbReply("ELDEN COMMANDS ping status; no shell or memory writes\r\n");
   gEldenUsb.commandBytes=0;gEldenUsb.commandOverflow=false;
 }
-static void eldenUsbPump(bool commands) {
-  if(dwc3_poll(eldenDwc(),16)<0){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);return;}
+static bool eldenUsbPump(bool commands,struct dwc3_snapshot *snapOut=nullptr) {
+  int pollRc=dwc3_poll(eldenDwc(),16);
+  if(pollRc<0){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);return false;}
+  bool hadIo=(pollRc>0);
   struct dwc3_snapshot power;dwc3_snapshot(eldenDwc(),&power);
+  if(snapOut)*snapOut=power;
   const unsigned link=(power.dsts>>18)&15;
   uint32_t budget=0;
   if(link==0)budget=power.configured&&power.dtr?ELDEN_USB_CONFIG_MAX_MA*1000u:100000u;
@@ -551,6 +604,7 @@ static void eldenUsbPump(bool commands) {
   __atomic_store_n(&gEldenUsbBudgetUa,budget,__ATOMIC_RELEASE);
   if(commands) {
     uint8_t rx[128];size_t n=dwc3_read(eldenDwc(),rx,sizeof(rx));
+    if(n)hadIo=true;
     for(size_t i=0;i<n;i++) {
       uint8_t c=rx[i];
       if(c=='\r'||c=='\n')eldenUsbCommand();
@@ -564,16 +618,17 @@ static void eldenUsbPump(bool commands) {
   // tx_used is decremented on actual IN completion. Stop adding logs until the ACK has left the controller.
   if(__atomic_load_n(&gEldenRpcHoldLogs,__ATOMIC_ACQUIRE)){
     if(dwc3_queued(eldenDwc())==0)__atomic_store_n(&gEldenRpcAckComplete,1,__ATOMIC_RELEASE);
-    return;
+    return true;
   }
 #endif
   if(dwc3_ready(eldenDwc())) {
     size_t queued=dwc3_queued(eldenDwc());
-    if(queued>DWC3_TX_BYTES){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);return;}
+    if(queued>DWC3_TX_BYTES){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);return false;}
     size_t available=DWC3_TX_BYTES-queued;if(available>sizeof(gEldenUsb.txScratch))available=sizeof(gEldenUsb.txScratch);
     size_t n=eldenUsbTakeLog(gEldenUsb.txScratch,available);
-    if(n){size_t sent=dwc3_queue(eldenDwc(),gEldenUsb.txScratch,n);gEldenUsb.txBytes+=sent;if(sent!=n){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);}}
+    if(n){hadIo=true;size_t sent=dwc3_queue(eldenDwc(),gEldenUsb.txScratch,n);gEldenUsb.txBytes+=sent;if(sent!=n){gEldenUsb.failed=true;__atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);}}
   }
+  return hadIo;
 }
 extern "C" void elden_usb_panic_drain(void) {
   if(!gEldenUsb.active||gEldenUsb.failed||current_processor()!=gEldenUsb.processor)return;
@@ -653,19 +708,25 @@ static void eldenUsbWorker(void *,wait_result_t) {
   }
   __atomic_store_n(&gEldenUsb.initState,2,__ATOMIC_RELEASE);
   eldenRebootProbe();
+  const unsigned idleEn=__atomic_load_n(&gEldenUsbIdleEnabled,__ATOMIC_ACQUIRE);
+  if(idleEn)IOLog("ELDEN_USB_IDLE enabled=1 tiers=1/20/50/250ms hold=200ms quiet=3000ms\n");
   unsigned diagMs=0,diagSec=0;
   for(;;) {
     if(gEldenUsb.failed)break;
     eldenPowerStart();
+    uint32_t sleepMs=1u;
     if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)) {
-      eldenUsbPump(true);bool ready=dwc3_ready(eldenDwc());__sync_lock_release(&gEldenUsb.busy);
+      struct dwc3_snapshot snap{};
+      bool hadIo=eldenUsbPump(true,&snap);bool ready=dwc3_ready(eldenDwc());__sync_lock_release(&gEldenUsb.busy);
+      if(idleEn)sleepMs=eldenUsbComputeSleepMs(eldenUsbNowMs(),hadIo,&snap);
       if(ready&&!gEldenUsb.readyReported){gEldenUsb.readyReported=true;IOLog("ELDEN_USB: host connected; console stream active\n");}
       if(__atomic_load_n(&gEldenUserTrapSeen,__ATOMIC_ACQUIRE)&&!gEldenUsb.userReported){gEldenUsb.userReported=true;IOLog("ELDEN_BOOT: PID1 AArch64 EL0 BSD syscall observed after init exec\n");}
     }
     if(__builtin_expect(__atomic_load_n(&gEldenDiagCacheLogEnabled,__ATOMIC_RELAXED)!=0,0)) {
-      if(++diagMs>=1000u){diagMs=0;++diagSec;if(elden_cache_loader_log_tick)elden_cache_loader_log_tick(diagSec);}
+      diagMs+=sleepMs;
+      while(diagMs>=1000u){diagMs-=1000u;++diagSec;if(elden_cache_loader_log_tick)elden_cache_loader_log_tick(diagSec);}
     }
-    IOSleep(1);
+    IOSleep(sleepMs);
   }
   __atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);
   if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)){dwc3_stop(eldenDwc());__sync_lock_release(&gEldenUsb.busy);}
@@ -686,6 +747,8 @@ static void eldenStartUsbDebug() {
   __atomic_store_n(&gEldenUsbDualCdcEnabled,dualEn==1,__ATOMIC_RELEASE);
   unsigned cacheLogEn=0;PE_parse_boot_argn("cache-log",&cacheLogEn,sizeof(cacheLogEn));
   __atomic_store_n(&gEldenDiagCacheLogEnabled,cacheLogEn==1,__ATOMIC_RELEASE);
+  unsigned usbIdleEn=kEldenUsbIdleDefault;PE_parse_boot_argn("eusb-idle",&usbIdleEn,sizeof(usbIdleEn));
+  __atomic_store_n(&gEldenUsbIdleEnabled,usbIdleEn==1u,__ATOMIC_RELEASE);
   if(__sync_bool_compare_and_swap(&gEldenUsb.attempted,0,1)) {
     strlcpy(gEldenUsb.session,"unbound",sizeof(gEldenUsb.session));
     // Public per-boot correlation token, not a key or a static image ID.
