@@ -17,6 +17,13 @@ uint64_t elden_charge_policy_public_state(void) __attribute__((weak_import));
 int elden_w42_format_health(char *buf, size_t cap) __attribute__((weak_import));
 int elden_w42_format_exits(char *buf, size_t cap) __attribute__((weak_import));
 vm_size_t ml_nofault_copy(vm_offset_t virtsrc, vm_offset_t virtdst, vm_size_t size);
+void Debugger(const char *message);
+int elden_kdp_net_init(void) __attribute__((weak_import));
+int elden_kdp_net_active(void) __attribute__((weak_import));
+void elden_cache_loader_log_tick(unsigned now_sec) __attribute__((weak_import));
+void elden_diag_list_crash_roots(void) __attribute__((weak_import));
+int elden_diag_dump_file_tail(const char *path, unsigned max_bytes) __attribute__((weak_import));
+int elden_kthread_report(const char *name, char *out, unsigned size) __attribute__((weak_import));
 #if defined(ELDEN_OWNER_STARTUP) && ELDEN_OWNER_STARTUP
 extern volatile int native_owner_cache_status, native_owner_data_status, elden_init_exec_accepted;
 #endif
@@ -31,6 +38,7 @@ extern "C" int elden_recovery_rpc_schedule(void);
 #endif
 static volatile unsigned gEldenUserFaultEnabled, gEldenUserFaultCount;
 static volatile unsigned gEldenUsbWriteEnabled, gEldenUsbRingEnabled;
+static volatile unsigned gEldenUsbDualCdcEnabled, gEldenDiagCacheLogEnabled;
 extern "C" int elden_usb_fault_enabled(void) {
   return __atomic_load_n(&gEldenUserFaultEnabled,__ATOMIC_ACQUIRE) &&
          __atomic_load_n(&gEldenUserFaultCount,__ATOMIC_RELAXED)<64;
@@ -119,6 +127,24 @@ static struct {
   uint8_t txScratch[4096];
 } gEldenUsb;
 static struct dwc3 *eldenDwc(){return reinterpret_cast<struct dwc3*>(gEldenUsb.context);}
+extern "C" void elden_usb_kdp_poll(void) {
+  if(gEldenUsb.active&&!gEldenUsb.failed)dwc3_poll(eldenDwc(),16);
+}
+extern "C" size_t elden_usb_kdp_tx_write(const void *data,size_t len) {
+  if(!gEldenUsb.active||gEldenUsb.failed)return 0;
+  return __atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)
+      ? dwc3_queue_p1(eldenDwc(),data,len) : dwc3_queue(eldenDwc(),data,len);
+}
+extern "C" size_t elden_usb_kdp_rx_read(void *out,size_t max_len) {
+  if(!gEldenUsb.active||gEldenUsb.failed)return 0;
+  return __atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)
+      ? dwc3_read_p1(eldenDwc(),out,max_len) : dwc3_read(eldenDwc(),out,max_len);
+}
+extern "C" uint32_t elden_usb_kdp_bus_gen(void) {return dwc3_rx_generation(eldenDwc());}
+extern "C" int elden_usb_kdp_port_ready(void) {
+  return __atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)
+      ? dwc3_ready_p1(eldenDwc()) : dwc3_ready(eldenDwc());
+}
 static volatile uint32_t gEldenUsbBudgetUa;
 extern "C" uint32_t elden_usb_power_budget_ua(void) {
   return __atomic_load_n(&gEldenUsbBudgetUa,__ATOMIC_ACQUIRE);
@@ -473,6 +499,37 @@ static void eldenUsbCommand() {
         }
       }
     }
+  } else if(!strncmp(gEldenUsb.command,"debugger ",9)) {
+    if(strlen(gEldenUsb.command)!=25||strlen(gEldenUsb.session)!=16||strcmp(gEldenUsb.command+9,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR debugger session mismatch\r\n");
+    else if(!elden_kdp_net_active||!elden_kdp_net_active())
+      eldenUsbReply("ELDEN ERR debugger disabled; require boot-arg ekdp=1\r\n");
+    else {
+      eldenUsbReply("ELDEN ACK DEBUGGER entering KDP\r\n");
+      for(unsigned f=0;f<32&&dwc3_queued(eldenDwc())>0;++f){dwc3_poll(eldenDwc(),16);IODelay(200);}
+      Debugger("elden-kdp");
+    }
+  } else if(!strncmp(gEldenUsb.command,"diag-ls ",8)) {
+    if(strlen(gEldenUsb.command)!=24||strlen(gEldenUsb.session)!=16||strcmp(gEldenUsb.command+8,gEldenUsb.session))
+      eldenUsbReply("ELDEN ERR diag-ls session mismatch\r\n");
+    else if(!elden_diag_list_crash_roots)eldenUsbReply("ELDEN ERR diag-ls unavailable\r\n");
+    else {elden_diag_list_crash_roots();eldenUsbReply("ELDEN ACK DIAG_LS\r\n");}
+  } else if(!strncmp(gEldenUsb.command,"diag-tail ",10)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<28||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+10,gEldenUsb.session,16)||gEldenUsb.command[26]!=' ')
+      eldenUsbReply("ELDEN ERR diag-tail session mismatch\r\n");
+    else if(!elden_diag_dump_file_tail)eldenUsbReply("ELDEN ERR diag-tail unavailable\r\n");
+    else {
+      int rc=elden_diag_dump_file_tail(gEldenUsb.command+27,8192u);
+      if(rc!=0)eldenUsbReply("ELDEN ERR diag-tail failed\r\n");
+      else eldenUsbReply("ELDEN ACK DIAG_TAIL\r\n");
+    }
+  } else if(!strncmp(gEldenUsb.command,"kthread ",8)) {
+    const size_t length=strlen(gEldenUsb.command);
+    if(length<26||strlen(gEldenUsb.session)!=16||strncmp(gEldenUsb.command+8,gEldenUsb.session,16)||gEldenUsb.command[24]!=' ')
+      eldenUsbReply("ELDEN ERR kthread session mismatch\r\n");
+    else if(!elden_kthread_report)eldenUsbReply("ELDEN ERR kthread unavailable\r\n");
+    else {static char kout[256];elden_kthread_report(gEldenUsb.command+25,kout,sizeof(kout));eldenUsbReply(kout[0]?kout:"ELDEN ERR kthread not found\r\n");}
   } else if(!strcmp(gEldenUsb.command,"reboot-fastboot")||!strcmp(gEldenUsb.command,"reboot")) {
     eldenUsbReply("ELDEN ERR reboot-unqualified; use the validated recovery path\r\n");
   } else if(gEldenUsb.commandBytes)eldenUsbReply("ELDEN COMMANDS ping status; no shell or memory writes\r\n");
@@ -570,6 +627,10 @@ static bool eldenUsbInitialize() {
   if(status||gEldenUsb.failed){IOLog("ELDEN_USB: DWC3 init failed %d; DMA retained\n",status);return false;}
   if(__atomic_load_n(&gEldenUsbRingEnabled,__ATOMIC_ACQUIRE))
     dwc3_set_in_ring(eldenDwc(),1);
+  if(__atomic_load_n(&gEldenUsbDualCdcEnabled,__ATOMIC_ACQUIRE)) {
+    int drc=dwc3_set_dual_cdc(eldenDwc(),1);
+    IOLog("ELDEN_USB: dual-cdc rc=%d\n",drc);
+  }
   // Qualcomm documented VBUS/session-valid override; preserve other fields.
   uint32_t hs=eldenUsbRead(gEldenUsb.qs,0x10),ss=eldenUsbRead(gEldenUsb.qs,0x30);
   eldenUsbWrite(gEldenUsb.qs,0x10,hs|(1U<<20)|(1U<<28));
@@ -580,6 +641,7 @@ static bool eldenUsbInitialize() {
   gEldenUsb.active=true;
   gEldenUsb.stage="awaiting host enumeration";
   IOLog("ELDEN_USB: CDC started DMA=%llx; awaiting PC DTR; no SMMU writes\n",gEldenUsb.physical);
+  if(elden_kdp_net_init)IOLog("ELDEN_KDP: init rc=%d\n",elden_kdp_net_init());
   return true;
 }
 static void eldenUsbWorker(void *,wait_result_t) {
@@ -591,6 +653,7 @@ static void eldenUsbWorker(void *,wait_result_t) {
   }
   __atomic_store_n(&gEldenUsb.initState,2,__ATOMIC_RELEASE);
   eldenRebootProbe();
+  unsigned diagMs=0,diagSec=0;
   for(;;) {
     if(gEldenUsb.failed)break;
     eldenPowerStart();
@@ -598,6 +661,9 @@ static void eldenUsbWorker(void *,wait_result_t) {
       eldenUsbPump(true);bool ready=dwc3_ready(eldenDwc());__sync_lock_release(&gEldenUsb.busy);
       if(ready&&!gEldenUsb.readyReported){gEldenUsb.readyReported=true;IOLog("ELDEN_USB: host connected; console stream active\n");}
       if(__atomic_load_n(&gEldenUserTrapSeen,__ATOMIC_ACQUIRE)&&!gEldenUsb.userReported){gEldenUsb.userReported=true;IOLog("ELDEN_BOOT: PID1 AArch64 EL0 BSD syscall observed after init exec\n");}
+    }
+    if(__builtin_expect(__atomic_load_n(&gEldenDiagCacheLogEnabled,__ATOMIC_RELAXED)!=0,0)) {
+      if(++diagMs>=1000u){diagMs=0;++diagSec;if(elden_cache_loader_log_tick)elden_cache_loader_log_tick(diagSec);}
     }
     IOSleep(1);
   }
@@ -616,6 +682,10 @@ static void eldenStartUsbDebug() {
   __atomic_store_n(&gEldenUsbWriteEnabled,writeEn==1,__ATOMIC_RELEASE);
   unsigned ringEn=0;PE_parse_boot_argn("eusb-ring",&ringEn,sizeof(ringEn));
   __atomic_store_n(&gEldenUsbRingEnabled,ringEn==1,__ATOMIC_RELEASE);
+  unsigned dualEn=0;PE_parse_boot_argn("ecdc2",&dualEn,sizeof(dualEn));
+  __atomic_store_n(&gEldenUsbDualCdcEnabled,dualEn==1,__ATOMIC_RELEASE);
+  unsigned cacheLogEn=0;PE_parse_boot_argn("cache-log",&cacheLogEn,sizeof(cacheLogEn));
+  __atomic_store_n(&gEldenDiagCacheLogEnabled,cacheLogEn==1,__ATOMIC_RELEASE);
   if(__sync_bool_compare_and_swap(&gEldenUsb.attempted,0,1)) {
     strlcpy(gEldenUsb.session,"unbound",sizeof(gEldenUsb.session));
     // Public per-boot correlation token, not a key or a static image ID.

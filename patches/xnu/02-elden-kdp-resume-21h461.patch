@@ -1,0 +1,77 @@
+diff --git a/osfmk/kdp/kdp.c b/osfmk/kdp/kdp.c
+--- a/osfmk/kdp/kdp.c
++++ b/osfmk/kdp/kdp.c
+@@ -95,6 +95,11 @@ static kdp_dispatch_t
+ /*1D */ kdp_readmsr64,
+ /*1E */ kdp_writemsr64,
+ /*1F */ kdp_dumpinfo,
+ };
++#if defined(__arm64__)
++/* Set by kdp_resumecpus() on non-panic Debugger() entry so kdp_debugger_loop() can return. */
++boolean_t elden_kdp_resume_pending = FALSE;
++extern debugger_op debugger_current_op;
++#endif
+ 
+ kdp_glob_t      kdp;
+ 
+@@ -424,6 +429,11 @@ kdp_resumecpus(
+ 	dprintf(("kdp_resumecpus %x\n", rq->cpu_mask));
+ 
+ 	kdp.is_halted = FALSE;
++#if defined(__arm64__)
++	if (debugger_current_op == DBOP_DEBUGGER && !panic_active() && kdp.is_conn) {
++		elden_kdp_resume_pending = TRUE;
++	}
++#endif
+ 
+ 	*reply_port = kdp.reply_port;
+ 	*len = rp->hdr.len;
+diff --git a/osfmk/kdp/kdp_udp.c b/osfmk/kdp/kdp_udp.c
+--- a/osfmk/kdp/kdp_udp.c
++++ b/osfmk/kdp/kdp_udp.c
+@@ -1142,8 +1142,9 @@ kdp_handler(
+ 			kdp_send_data(&saved_reply.data[saved_reply.off],
+ 			    saved_reply.len);
+ 			goto again;
+ 		} else if ((hdr->seq != exception_seq) &&
+-		    (hdr->request != KDP_CONNECT)) {
++		    (hdr->request != KDP_CONNECT) &&
++		    (hdr->request != KDP_HOSTREBOOT)) {
+ 			printf("kdp: bad sequence %d (want %d)\n",
+ 			    hdr->seq, exception_seq);
+ 			goto again;
+@@ -1476,6 +1477,17 @@ again:
+ 
+ 	kdp_sync_cache();
+ 
++#if defined(__arm64__)
++	{
++		extern boolean_t elden_kdp_resume_pending;
++		extern debugger_op debugger_current_op;
++		if (elden_kdp_resume_pending && debugger_current_op == DBOP_DEBUGGER && !panic_active()) {
++			elden_kdp_resume_pending = FALSE;
++			reattach_wait = 0;
++			goto exit_debugger_loop;
++		}
++	}
++#endif
+ #if defined(__x86_64__)
+ 	/* We only support returning from KDP on x86 */
+ 	if (reattach_wait == 1)
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1613,9 +1613,11 @@ handle_debugger_trap(unsigned int exception, unsigned int code, unsigned int sub
+ 		debugger_current_op = DBOP_BREAKPOINT;
+ 	} else {
+ 		/* Not safe to return from a nested panic/debugger call */
+-		if (debugger_current_op == DBOP_PANIC ||
+-		    debugger_current_op == DBOP_DEBUGGER) {
++		if (debugger_current_op == DBOP_PANIC) {
+ 			debugger_safe_to_return = FALSE;
++		} else if (debugger_current_op == DBOP_DEBUGGER) {
++			/* Allow clean return from a single-level Debugger() trap (KDP continue). */
++			debugger_safe_to_return = (kernel_debugger_entry_count <= 1);
+ 		}
+ 
+ 		debugger_current_op = CPUDEBUGGEROP;

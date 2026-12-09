@@ -40,10 +40,18 @@ def control_request(value,session):
     if value['session']!=session:
         raise ValueError('wrong session')
     cmd=value['command']
-    if cmd in ('home','power','tap-settings','swipe-up','fastboot','frame','health','exits'):
+    if cmd in ('home','power','tap-settings','swipe-up','fastboot','frame','health','exits','diag-ls'):
         if set(value)!={'id','session','command'}:
             raise ValueError('control request must contain id, session, command only')
         return value['id'],cmd,(cmd+' '+session+'\n').encode('ascii')
+    if cmd=='diag-tail':
+        if set(value)!={'id','session','command','path'} or not isinstance(value['path'],str) or not value['path'].startswith('/') or '\n' in value['path'] or '\r' in value['path']:
+            raise ValueError('diag-tail requires id, session, command, path starting with /')
+        return value['id'],cmd,f"diag-tail {session} {value['path']}\n".encode('ascii')
+    if cmd=='kthread':
+        if set(value)!={'id','session','command','name'} or not isinstance(value['name'],str) or not value['name'] or '\n' in value['name'] or '\r' in value['name']:
+            raise ValueError('kthread requires id, session, command, name')
+        return value['id'],cmd,f"kthread {session} {value['name']}\n".encode('ascii')
     if cmd=='swipe-landscape':
         if not set(value).issubset({'id','session','command','orientation'}):
             raise ValueError('swipe-landscape accepts id, session, command, and optional orientation only')
@@ -207,12 +215,17 @@ def windows_instance_matches(port, records):
     if isinstance(records,dict):records=[records]
     matches=[r for r in (records or []) if r.get('FriendlyName','').endswith('('+port.device+')')]
     expected='USB\\VID_1209&PID_7004\\'+SERIAL
-    if len(matches)==1 and matches[0].get('InstanceId','').upper()==expected:
-        return matches[0]['InstanceId']
+    if len(matches)==1:
+        inst=matches[0].get('InstanceId','').upper()
+        if inst==expected or inst.startswith('USB\\VID_1209&PID_7004&MI_00\\'):
+            return matches[0]['InstanceId']
     return None
 
 def admitted(port):
     if port.vid!=VID or port.pid!=PID:return False
+    hwid=(getattr(port,'hwid','') or '').upper()
+    loc=(getattr(port,'location','') or '').lower()
+    if 'MI_02' in hwid or loc.endswith(':x.2') or ':x.2' in hwid.lower():return False
     if port.serial_number==SERIAL:return True
     if port.serial_number or os.name!='nt':return False
     # A COM number or VID/PID alone is insufficient; require the exact live PnP identity.
@@ -342,7 +355,7 @@ def main():
                                        'ELDEN_DISPLAY frame=','ELDEN_TOUCH chip='):
                             if line.startswith(prefix) and prefix not in milestones_seen:
                                 milestones_seen.add(prefix);report['milestones'].append(dict(prefix=prefix,line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
-                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN_HID virtual-power','ELDEN ACK POWER','ELDEN ERR power','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi')):
+                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN_HID virtual-power','ELDEN ACK POWER','ELDEN ERR power','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi','ELDEN ACK DIAG_LS','ELDEN ERR diag-ls','ELDEN ACK DIAG_TAIL','ELDEN ERR diag-tail','ELDEN_KTHREAD','ELDEN ERR kthread')):
                             report['control_events'].append(dict(line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
                             meta.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
                         if line=='ELDEN_UI_REPLAY swipe-up sent=25 error=0 release=0 source=software':
