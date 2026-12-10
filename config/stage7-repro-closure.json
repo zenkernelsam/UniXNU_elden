@@ -1,6 +1,6 @@
 {
   "schema": "elden-stage7-repro-closure-v1",
-  "wave": "48s1",
+  "wave": "48s2",
   "live_champion_baseline": {
     "wave": "47s9",
     "commit": "5be25c7",
@@ -111,7 +111,7 @@
     "patches/xnu/EldenWatchdogPolicy.inc": "f1195c3a583ac518fb9e7031785eb91badd06a5e3a714788e196da795a0cccee",
     "scripts/elden_hygiene_flags.py": "337f97a05957f5e6c4d26fe8dc96e60c586956551bab94525d7d0b11caf941da",
     "drivers/EldenWifi/portable/l45/EldenWifiDeepPs.h": "41cf75d3a89f0e4c420775bbeda46083da8daeab0256dd656e9b1323f63cc575",
-    "profiles/v104-display-cache/sources/EldenDpuPanelSleep.h": "ee6fc23ae1e275d4891d988752d93886f0b0c7a603baf69ead623e3d6bbccf3a",
+    "profiles/v104-display-cache/sources/EldenDpuPanelSleep.h": "ad1fb7f77ecce21e2cfd4bb20ef1adfc409ceb4e500aff80033e8d46a39c9278",
     "profiles/v104-display-cache/sources/EldenDpuDarkVfp.h": "277113d6a4bc00a6c8986f9df096e20252e537e4e4e01215e8146afdd81f7734",
     "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h": "68e876211ec916a13f4b3f5ec6f720898fbf410fa579f2e83cacbb61000fe290",
     "profiles/v104-display-cache/sources/EldenDpuPcc.h": "0ce0e0fd49aa6441fad215844d9756b62fc4f1c570e3576d79ff3cc0b50a0c40",

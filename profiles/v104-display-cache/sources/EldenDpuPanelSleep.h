@@ -502,7 +502,7 @@ static void parseBootArgOnce() {
     if (gState.parsed) {
         return;
     }
-    unsigned val = 2u;
+    unsigned val = 0u;
     PE_parse_boot_argn("elden-dpu-panel-off", &val, sizeof(val));
     if (val > kModeStopScanout) {
         val = kModeStopScanout;

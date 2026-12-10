@@ -485,7 +485,7 @@ static void eldenGpuIdleVotesInit() {
     uint32_t sleepFloor=kEldenGpuSleepFloorDefault;
     PE_parse_boot_argn("elden-gpu-sleep-floor",&sleepFloor,sizeof(sleepFloor));
     if(sleepFloor>2u)sleepFloor=0u;
-    uint32_t panelOffArg=2u;
+    uint32_t panelOffArg=0u;
     PE_parse_boot_argn("elden-dpu-panel-off",&panelOffArg,sizeof(panelOffArg));
     uint32_t gmuP1=kEldenGpuGmuP1Default;
     PE_parse_boot_argn("elden-gpu-gmu-p1",&gmuP1,sizeof(gmuP1));
