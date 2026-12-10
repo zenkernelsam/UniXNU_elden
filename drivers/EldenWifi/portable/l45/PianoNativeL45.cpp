@@ -1150,6 +1150,13 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
     eldenwifi::mhiDeepPsReset(g_mhi_wake, now_ms());
     eldenwifi::l1ssNewPass(g_l1ss);
     elden_wifi_station_set_deep_dtim((g_deep_ps_mode >= 1u) ? g_deep_ps_dtim : 0u);
+    uint32_t phy_wish = 2u;
+    if (&PE_parse_boot_argn != nullptr) {
+        (void)PE_parse_boot_argn("elden-wifi-phy", &phy_wish, sizeof(phy_wish));
+    }
+    if (phy_wish > 2u) phy_wish = 2u;
+    elden_wifi_station_set_phy(phy_wish);
+    l45_log(4, "ELDEN_WIFI_PHY init wish=%u", phy_wish);
     l45_log(4, "ELDEN_WIFI_DEEP_PS init mode=%u default=%u dtim=%u",
             g_deep_ps_mode, kEldenWifiDeepPsDefault, g_deep_ps_dtim);
     if (g_has_saved_events) elden_wifi_station_events(&g_saved_events);
@@ -1212,6 +1219,10 @@ int nw_wifi_step(void)
                 st.step, st.error, st.failed_step, st.vdev_started, st.authentication, st.association,
                 st.port_open, st.keys_installed, st.rx_frames, st.tx_frames,
                 st.rx_eapol, st.tx_eapol, st.tx_completions, st.tx_acked);
+        uint32_t phy_kind = 0u, phy_mode = 0u, phy_bw = 20u, phy_center = 0u;
+        elden_wifi_station_phy_info(&phy_kind, &phy_mode, &phy_bw, &phy_center);
+        l45_log(4, "ELDEN_WIFI_PHY_STAT kind=%u mode=%u bw=%uMHz center=%u",
+                phy_kind, phy_mode, phy_bw, phy_center);
         if (g_aspm_mode != 0u || g_aspm.applied || g_aspm.failures) {
             l45_log(4, "ELDEN_WIFI_ASPM_STAT mode=%u applied=%u blocked=%u ltssm=0x%02x samples=%llu l1=%llu l0=%llu other=%llu",
                     g_aspm_mode, g_aspm.applied, g_aspm.blocked, g_aspm.lastLtssm,

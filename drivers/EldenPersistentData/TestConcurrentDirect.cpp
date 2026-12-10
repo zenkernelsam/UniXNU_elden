@@ -53,6 +53,9 @@ struct FakeStore {
     activeReads.fetch_sub(1);
     return true;
   }
+  bool writeCached(uint64_t block, uint32_t count, const void *src) {
+    return write(block, count, src);
+  }
   bool write(uint64_t block, uint32_t count, const void *src) {
     std::lock_guard<std::mutex> g(wrLock);
     if (failNextWrite) { failNextWrite = false; return false; }

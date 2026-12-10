@@ -56,6 +56,7 @@ static constexpr uint32_t kPsScreenOffDelayMs=2000u;
 static constexpr uint32_t kPsDefaultInactivityMs=200u;
 static uint32_t ps_deep_dtim,ps_dtim_applied,ps_dtim_changes;
 static constexpr uint32_t kWmiVdevParamListenInterval=0x04u;
+static uint32_t desired_phy=kPhyVht;
 
 struct Reply {uint64_t session;uint32_t seq,type,generation,detail;int error;};
 static Reply replies[16];
@@ -298,7 +299,7 @@ static void station_turn(uint64_t now){
     const uint64_t revision=profile_revision;unlock();
     if(pending&&station_began&&revision!=join_revision&&!staFinished(sta))staStop(sta,now,300);
     if(pending&&connected&&sent&&(!station_began||staFinished(sta))){
-        StaOptions o;o.chains=linkdetail::chainCountOf(link.caps.rfChains);o.holdMs=0;
+        StaOptions o;o.chains=linkdetail::chainCountOf(link.caps.rfChains);o.holdMs=0;o.phy=desired_phy;
         sta.note=sta_notice;sta.ctx=owner_io.owner;staBegin(sta,o,environment,now);
         lock();
         if(profile_revision==revision){staSetProfile(sta,profile.ssid,profile.ssid_bytes,profile.security,profile.has_bssid?profile.bssid:nullptr,profile.key_is_pmk!=0);profile_pending=false;user_leave=false;join_revision=revision;sae_done_pending=false;}
@@ -533,6 +534,15 @@ extern "C" void elden_wifi_station_counters(EldenStationStatus *s){
     if(s)*s={sta.step,sta.error,sta.failedStep,(uint32_t)sta.vdevStarted,(uint32_t)sta.authAnswered,
         (uint32_t)sta.assocAnswered,(uint32_t)sta.authorized,keys.installed,dp.st.rxFrames,dp.st.txFrames,
         dp.st.rxEapol,dp.st.txEapol,dp.st.txCompletions,dp.st.txAcked};
+}
+extern "C" void elden_wifi_station_set_phy(uint32_t phy){
+    desired_phy=(phy<=kPhyVht)?phy:kPhyVht;
+}
+extern "C" void elden_wifi_station_phy_info(uint32_t *kind,uint32_t *mode,uint32_t *width_mhz,uint32_t *center_freq){
+    if(kind)*kind=sta.phy.kind;
+    if(mode)*mode=sta.phy.phyMode;
+    if(width_mhz)*width_mhz=phyWidthMhz(sta.phy);
+    if(center_freq)*center_freq=sta.phy.centerFreq;
 }
 extern "C" void elden_wifi_station_set_ps_config(int mode,uint32_t inactivity_ms){
     if(!port.context)return;

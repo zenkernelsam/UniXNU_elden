@@ -4,7 +4,8 @@
 static bool eldenDataArg(const char *name){unsigned value=0;return PE_parse_boot_argn(name,&value,sizeof(value))&&value==1;}
 static bool eldenDataArgAlias(const char *full,const char *alias){return eldenDataArg(full)||eldenDataArg(alias);}
 extern "C" volatile uint32_t native_data_persist_state;
-extern "C" volatile uint64_t native_data_persist_writes,native_data_persist_syncs,native_data_persist_errors,native_data_persist_present;
+extern "C" volatile uint64_t native_data_persist_writes,native_data_persist_syncs,native_data_persist_errors,native_data_persist_present,native_data_persist_cached_writes;
+static volatile uint32_t gEldenDataWriteBackDirty=0;
 extern "C" void elden_usb_log_putc(char);
 static void eldenDataLog(const char *s){while(*s)elden_usb_log_putc(*s++);}
 static IOLock *gEldenDataWriteLock;
@@ -97,12 +98,39 @@ static int eldenDataStoreWrite(uint64_t rel,uint32_t blocks,const void *source){
     IOLockUnlock(gEldenDataWriteLock);
     return result;
 }
+static int eldenDataStoreWriteCached(uint64_t rel,uint32_t blocks,const void *source){
+    if(storeMode()!=2||!gEldenDataValidated||!gEldenDataWriteLock||!source||!blocks||
+       rel>=gStoreRegionBlocks||blocks>gStoreRegionBlocks-rel)return 0;
+    // M5 write-back for already-present data pages: non-FUA write without per-IO sync/readback.
+    // Durability is enforced by APFS doSynchronize/doSynchronizeCache, stop(), and elden_data_recovery_close().
+    IOLockLock(gEldenDataWriteLock);
+    int result=1;
+    while(blocks){
+        uint32_t count=blocks>kDataMax/4096?kDataMax/4096:blocks;if(count>32)count=32;
+        uint64_t absolute=gStoreRegionFirst+rel;
+        if(!elden_data_command_write(&gEldenDataCommand,absolute,count)){result=0;break;}
+        bool ok=hostWrite4k(0,absolute,count,source,false)==kIOReturnSuccess;
+        elden_data_command_end(&gEldenDataCommand,ok);if(!ok){result=0;break;}
+        __atomic_store_n(&gEldenDataWriteBackDirty,1U,__ATOMIC_RELEASE);
+        __atomic_fetch_add(&native_data_persist_cached_writes,count,__ATOMIC_RELAXED);
+        source=static_cast<const uint8_t *>(source)+count*4096;blocks-=count;rel+=count;
+    }
+    IOLockUnlock(gEldenDataWriteLock);
+    return result;
+}
+extern "C" int native_ufs_store_write_cached(uint64_t rel,uint32_t blocks,const void *src){
+    return eldenDataStoreWriteCached(rel,blocks,src);
+}
 static int eldenDataStoreSync(void){
     if(storeMode()!=2||!gEldenDataValidated)return 0;
     bool locked=gEldenDataWriteLock&&!panic_active();
     if(locked)IOLockLock(gEldenDataWriteLock);
     bool ok=elden_data_command_sync(&gEldenDataCommand,false);
-    if(ok){ok=hostSyncCache()==kIOReturnSuccess;elden_data_command_end(&gEldenDataCommand,ok);}
+    if(ok){
+        ok=hostSyncCache()==kIOReturnSuccess;
+        if(ok)__atomic_store_n(&gEldenDataWriteBackDirty,0U,__ATOMIC_RELEASE);
+        elden_data_command_end(&gEldenDataCommand,ok);
+    }
     if(locked)IOLockUnlock(gEldenDataWriteLock);
     return ok;
 }

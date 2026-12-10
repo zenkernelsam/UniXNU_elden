@@ -227,10 +227,15 @@ template<class Env, class Store> struct ConcurrentDirect {
     return directPagePresent(overlay, page);
   }
   bool write(uint64_t first, uint32_t count, const void *data) {
+    bool allPresent = true;
+    for (uint64_t page = first; page < first + count; ++page) {
+      if (!has(page)) { allPresent = false; break; }
+    }
+    if (allPresent)
+      return store.writeCached(persist::pageBlock(overlay.pages, first), count, data);
+    // First-touch pages keep durable write-through before bitmap publication.
     if (!store.write(persist::pageBlock(overlay.pages, first), count, data)) return false;
-    for (uint64_t page = first; page < first + count; ++page)
-      if (!has(page)) return commits.commit(env, overlay, store, scratch, first, count);
-    return true;
+    return commits.commit(env, overlay, store, scratch, first, count);
   }
 };
 
