@@ -818,7 +818,15 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         }
         if(&elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick((g.submit && g.submit->outstanding())?1u:0u);
         if(&elden_gpu_dcvs_tune_tick)elden_gpu_dcvs_tune_tick((g.submit && g.submit->outstanding())?1u:0u);
-        if(hung) {''')
+        if(hung) {
+            static uint32_t elden_hang_logs=0;
+            if(!g.restart && elden_hang_logs<4){
+                elden_hang_logs++;
+                IOLog("ELDEN_GPU_HANG n=%u fence=%u out=%u pois=%u/%u\\n",
+                      elden_hang_logs,g.ring?(unsigned)g.ring->lastSubmitted():0u,
+                      g.submit?(unsigned)g.submit->outstanding():0u,
+                      (g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);
+            }''')
     s=once(s,'        IOSleep(1);\n        if(!gMailboxOwner',
         '        IOSleep(1);\n        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n        if(!gMailboxOwner')
     # Gate complete calls, including sections where existing code drops g.lock.
@@ -834,7 +842,7 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
             prefix='\n    if(memory)*memory=nullptr;'
         s=s[:at]+prefix+'\n    EldenGpuCallLease lease(&eldenGate);if(!lease)return '+refusal+';'+s[at:]
     s=once(s,'    IOLockUnlock(g.lock);\n    if(core)delete core;\n    return ok;\n}',
-        '    IOLockUnlock(g.lock);\n    if(core)delete core;\n    IOLog("ELDEN_GPU_UC mount proc=%s ok=%d kernel=%d\\n",name_,ok?1:0,kernel?1:0);\n    return ok;\n}')
+        '    IOLockUnlock(g.lock);\n    if(core)delete core;\n    if(!ok){IOLog("ELDEN_GPU_UC mount proc=%s ok=0 kernel=%d step=%u rc=0x%x pois=%u/%u\\n",name_,kernel?1:0,(unsigned)native_adreno_mount_fail[0],(unsigned)native_adreno_mount_fail[1],(g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);}else{IOLog("ELDEN_GPU_UC mount proc=%s ok=1 kernel=%d\\n",name_,kernel?1:0);}\n    return ok;\n}')
     s=once(s,'        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n    }',
         '        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n'
         '        IOLog("ELDEN_GPU_PROBE[%s] %s\\n",connection->name_,line);\n'
@@ -844,9 +852,9 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
     s=once(s,'    if(status)__atomic_store_n(&native_adreno_last_error,(uint64_t(method)<<32)|uint32_t(status),__ATOMIC_RELAXED);\n    return status;\n}',
         '    if(status)__atomic_store_n(&native_adreno_last_error,(uint64_t(method)<<32)|uint32_t(status),__ATOMIC_RELAXED);\n'
         '    static uint32_t elden_uc_submit_logs=0;\n'
-        '    if(method==NativeAdrenoMethodSubmit && (status || elden_uc_submit_logs<8)){\n'
+        '    if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) && (status || elden_uc_submit_logs<16)){\n'
         '        elden_uc_submit_logs++;\n'
-        '        IOLog("ELDEN_GPU_UC submit proc=%s rc=0x%x n=%u\\n",connection->name_,(unsigned)status,elden_uc_submit_logs);\n'
+        '        IOLog("ELDEN_GPU_UC submit proc=%s m=%u rc=0x%x fence=%u n=%u\\n",connection->name_,(unsigned)method,(unsigned)status,g.ring?(unsigned)g.ring->lastSubmitted():0u,elden_uc_submit_logs);\n'
         '    }\n'
         '    return status;\n}')
     s=once(s,'static bool fencePending(uint64_t fence)\n{\n'
