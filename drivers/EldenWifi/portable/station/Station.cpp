@@ -478,28 +478,19 @@ extern "C" void elden_wifi_station_power(int on){
     if(!port.context)return;
     if(!on){
         lock();
-        if(!power_off){
-            power_off=true;
-            power_off_rejoin=profile_set&&!user_leave&&(live||told_up||profile_pending||(station_began&&!staFinished(sta)));
-        }
+        power_off=true;
+        power_off_rejoin=false;
         leave_pending=true;user_leave=true;profile_pending=false;
         unlock();
         return;
     }
-    bool rearmed=false;
     lock();
-    const bool should_rejoin=power_off&&power_off_rejoin&&profile_set&&!stopping&&!disabled;
     power_off=false;power_off_rejoin=false;
-    if(should_rejoin){
-        profile_pending=true;profile_sent=false;profile_revision++;
-        generation++;if(!generation)generation++;
-        leave_pending=false;user_leave=false;
-        authorize_pending=false;sae_done_pending=false;
-        netKeysReset(keys);group_completed=false;bad_key=false;
-        rearmed=true;
-    }
+    leave_pending=false;user_leave=false;
+    authorize_pending=false;sae_done_pending=false;
+    netKeysReset(keys);group_completed=false;bad_key=false;
     unlock();
-    if(rearmed)notice(804,"station power on: re-armed retained profile");
+    notice(804,"station power on: ready for wifid join");
 }
 extern "C" int elden_wifi_station_scan(const uint8_t *ssid,size_t bytes){
     if(bytes>32||(bytes&&!ssid))return -22;if(!prepared||stopping||disabled)return -108;
