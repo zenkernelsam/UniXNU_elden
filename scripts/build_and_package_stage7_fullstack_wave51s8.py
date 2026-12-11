@@ -22,9 +22,9 @@ WAVE51S2_WORK = Path("/root/elden-r86-work/stage7-fullstack-wave51s2")
 WAVE51S1_IMG = EDL_WORK / "stage7-fullstack-wave51s1/boot-signed-fullstack-wave51s1.img"
 
 V2_BUNDLE_DIR = AG_WORK / "wave51-nativemetal-a830/NativeAdrenoMetalV2_w51s8.bundle"
-V2_BIN_EXPECTED_SIZE = 14674064
-V2_BIN_EXPECTED_SHA256 = "c48ae32415a703939ed8e24ec4935f884ca40d20e001d1ba6b19a0203bce695d"
-V2_BIN_EXPECTED_CDHASH = "1bbde5e060192add3b69363a08f9236d436d2520"
+V2_BIN_EXPECTED_SIZE = 14690576
+V2_BIN_EXPECTED_SHA256 = "f8ffdc672ef1629bcc5654b4f249c6facde343c3851ea0220d0f1852a5fad8d3"
+V2_BIN_EXPECTED_CDHASH = "fde3878c8079c3f2effe9af4f88d5578c4792fe9"
 
 PROBE_BIN_PATH = EDL_WORK / "stage7-fullstack-wave51s4/adrenoprobed_v2probe"
 PROBE_EXPECTED_SIZE = 124704
