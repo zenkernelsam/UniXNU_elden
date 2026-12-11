@@ -5,9 +5,10 @@ import copy, hashlib, plistlib, struct
 
 ADRENOPROBED_JOB_KEY = "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist"
 ADRENOPROBED_PATH = "/usr/libexec/adrenoprobed"
-ADRENOPROBED_CDHASH = "b7a4d27cd88ff3b63f180a7c204f9f85ee16cc29"
+ADRENOPROBED_CDHASH = "7499e9a24342ec6dfb32c16acf6edd4e87c96018"
 ADRENOPROBED_COMPAT_CDHASHES = (
-    ADRENOPROBED_CDHASH,  # m2v-pr84 wave28o (NBLibrary pipelineLibrary:error: SPI)
+    ADRENOPROBED_CDHASH,  # wave51s3 (arm64 elden-metal=v2 dlopen/NSBundle/MTLCopyAllDevices probe)
+    "b7a4d27cd88ff3b63f180a7c204f9f85ee16cc29",  # m2v-pr84 wave28o (NBLibrary pipelineLibrary:error: SPI)
     "20b6ecc79b11401c77d3f7cf7c8362f9d5e7b42e",  # m2v-pr84 wave27 (PR #77/#79/#84)
     "ec3715eca7debc48bc8e5805e1b4e5775b62b4f9",  # m2v-new 7494126 wave13-26b
     "caebbe1c673a1a0435eb94fdb3ac7b6b8744fe6d",  # m2v-new 7494126 wave12
