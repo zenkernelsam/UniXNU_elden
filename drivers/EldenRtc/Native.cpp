@@ -14,6 +14,7 @@
 #include "AudioPcm.h"
 #include "EldenCompatInject.c"
 #include "EldenAksCompat.c"
+#include "EldenVideoGate.c"
 #include "Spmi.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -23,6 +24,11 @@ extern "C" {
 void armdt_platform_clock_register(int (*read)(uint64_t *),void (*set)(uint64_t));
 boolean_t ml_at_interrupt_context(void);
 uint64_t mach_absolute_time(void);
+__attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
+__attribute__((weak)) volatile uint32_t sm8750_scm_owner;
+__attribute__((weak)) volatile uint32_t elden_mm_votes_owner;
+__attribute__((weak)) volatile uint32_t elden_mm_votes[32];
+volatile uint32_t elden_video_gate_armed;
 }
 namespace {
 struct Window {
@@ -740,6 +746,21 @@ static int prepare(){
         IOLog("ELDEN_APPLEID_COMPAT_PREP ok=%u dormant=1 inject_active=0 dylib_count=0 fairplayd_untouched=1 aks_ok=%u whitelist_ok=%u amfi_ok=%u vfs_strip_ok=%u gid_refused=%u key_derive_ok=%u\n",
               ag5Ok,aksOk,whitelistOk,amfiOk,vfsStripOk,gidRefused,keyDeriveOk);
         ag5Ready=ag5Ok;
+    }
+    {
+        uint32_t videoOptIn=0U;
+        EldenVideoGateStatus videoGate={};
+        (void)PE_parse_boot_argn("elden-video",&videoOptIn,sizeof(videoOptIn));
+        elden_video_run_gate_selftest(videoOptIn!=0U?1U:0U,
+                                      &sm8750_rpmh_drv2_owner,
+                                      &sm8750_scm_owner,
+                                      &elden_mm_votes_owner,
+                                      &videoGate);
+        __atomic_store_n(&elden_video_gate_armed,videoGate.active,__ATOMIC_RELEASE);
+        IOLog("ELDEN_VIDEO_IRIS35_GATE ok=%u active=%u boot_arg=%u mmio_writes=%u pas=%u fw_bytes=%u fw_pin=%08x..%08x rpmh_lock_ok=%u scm_lock_ok=%u mm_votes_ok=%u mm_floor=0x%x\n",
+              videoGate.ok,videoGate.active,videoGate.boot_arg_enabled,videoGate.mmio_writes,
+              ELDEN_VIDEO_PAS_ID,videoGate.fw_bytes,ELDEN_VIDEO_FW_SHA256_HEAD,ELDEN_VIDEO_FW_SHA256_TAIL,
+              videoGate.rpmh_lock_ok,videoGate.scm_lock_ok,videoGate.mm_votes_ok,videoGate.mmcx_floor);
     }
     IOLog("ELDEN_RTC ready apid=0x%x owner=%u ppid=0x061 raw0=0x%08x rrc=%d cmds=%u uncertain=%u\n",
           spmi.apid,spmi.owner,raw0,rrc,spmi.commands,(unsigned)spmi.uncertain);
