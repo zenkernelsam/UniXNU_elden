@@ -19,6 +19,8 @@
 #define DLM_LEN 0x1fcc44u
 #define DLM_CRC 0x1fcc48u
 static uint32_t le32(const uint8_t *p){return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
+static uint16_t be16(const uint8_t *p){return (uint16_t)(((uint16_t)p[0]<<8)|p[1]);}
+static int16_t signed8(uint8_t b){return (int16_t)(b<128?(int)b:(int)b-256);}
 static uint32_t crc_words(const uint8_t *p,uint32_t size){
     uint32_t crc=UINT32_MAX;
     for(uint32_t i=0;i<(size+4)/4;i++){
@@ -168,4 +170,47 @@ int elden_nvt_low_power_command(EldenNvtDevice *d,bool gesture){
     /* page() binds the original event address even if a preceding firmware
      * operation changed the inherited SPI page. No reset or IRQ write. */
     return byte(d,ELDEN_NVT_EVENT+0x50,gesture?0x13:0x11);
+}
+
+int elden_nvt_set_pen_scan(EldenNvtDevice *d,bool enable,uint8_t model){
+    if(!valid(d)||!d->identified||!d->ready||d->pid!=0x6097)return EldenNvtArgument;
+    if(enable&&model>3)return EldenNvtArgument;
+    uint8_t bf_cmd[3]={0xbf,0x04,enable?1u:0u};
+    int error=write(d,ELDEN_NVT_EVENT+0x50,bf_cmd,sizeof(bf_cmd));
+    if(error||!enable||!model)return error;
+    d->delay_us(d->context,5000);
+    uint8_t model_cmd[2]={0x7b,model};
+    error=write(d,ELDEN_NVT_EVENT+0x50,model_cmd,sizeof(model_cmd));
+    if(error)return error;
+    uint8_t ack=0x7b;
+    for(unsigned i=0;i<50;i++){
+        d->delay_us(d->context,1000);
+        error=elden_nvt_read(d,ELDEN_NVT_EVENT+0x50,&ack,1);
+        if(error)return error;
+        if(!ack)return 0;
+    }
+    return EldenNvtTimeout;
+}
+int elden_nvt_pen_packet_parse(const uint8_t packet[109],EldenNvtPenSample *out){
+    if(!packet||!out)return EldenNvtArgument;
+    uint8_t sum=0;for(unsigned i=1;i<=65;i++)sum=(uint8_t)(sum+packet[i]);
+    if(sum)return EldenNvtFirmware;
+    EldenNvtPenSample sample={0};
+    sample.kind=packet[66];
+    if(sample.kind==0x01u){
+        sample.raw_x=be16(packet+67);
+        sample.raw_y=be16(packet+69);
+        sample.pressure=be16(packet+71);
+        sample.tilt_x=signed8(packet[73]);
+        sample.tilt_y=signed8(packet[74]);
+        sample.distance=be16(packet+75);
+        sample.buttons=packet[77]&3u;
+        sample.battery_raw=packet[78];
+        sample.tail_raw=packet[79];
+        *out=sample;return 0;
+    }
+    if(sample.kind==0xffu||sample.kind==0xf0u||sample.kind==0xf1u){
+        *out=sample;return 0;
+    }
+    return EldenNvtUnsupported;
 }
