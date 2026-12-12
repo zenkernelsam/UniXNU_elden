@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parents[3]
 HASHES={'BootstrapStatus.cpp':'d28f627fc522eace30b7bce8bc19caeee875a9dce35a1339aad73eb42f6bdeac',
-        'NativeHost.cpp':'646849166bcd935a8c594cff2470a24ed56484f274c15bff1f8eeb9ca64496e3'}
+        'NativeHost.cpp':'3bd7059eb4191c2a375a251a5e61f89433f962fdd3d093e8a3aeb0bb82edbf8e'}
 def source(name):
     data=(ROOT/'drivers/EldenBluetooth'/name).read_bytes()
     if hashlib.sha256(data).hexdigest()!=HASHES[name]:raise ValueError('Native transport source changed')
@@ -13,9 +13,9 @@ def source(name):
         if text.count(old)!=1:raise ValueError('Ambiguous trace boundary: '+old)
         text=text.replace(old,new);edits.append((old,new))
     if name=='BootstrapStatus.cpp':
-        change('#include <sys/sysctl.h>','#include <sys/sysctl.h>\n#include <IOKit/IOLib.h>')
-        change('static Published published;','static Published published;\nstatic unsigned trace_calls;')
-        change('    if(req->newptr)return EPERM;','''    unsigned trace=__atomic_add_fetch(&trace_calls,1u,__ATOMIC_RELAXED);
+        change('#include <sys/sysctl.h>','#include <sys/sysctl.h>\n#include <IOKit/IOLib.h>\n#include <pexpert/pexpert.h>')
+        change('static Published published;','static Published published;\nstatic unsigned trace_calls;\nstatic inline bool elden_bt_trace_on(void){unsigned en=0;return PE_parse_boot_argn("ebt-trace",&en,sizeof(en))&&en==1u;}')
+        change('    if(req->newptr)return EPERM;','''    unsigned trace=elden_bt_trace_on()?__atomic_add_fetch(&trace_calls,1u,__ATOMIC_RELAXED):9u;
     if(trace<=8)printf("ELDEN_BT_PHASE bootstrap-enter call=%u write=%u\\n",trace,(unsigned)(req->newptr!=0));
     if(req->newptr)return EPERM;''')
         change('        return SYSCTL_OUT(req,&value,sizeof(value));','''        if(trace<=8)printf("ELDEN_BT_PHASE bootstrap-snapshot call=%u state=%u\\n",trace,value.state);
@@ -24,9 +24,10 @@ def source(name):
         return result;''')
         change('    return EAGAIN;','    if(trace<=8)printf("ELDEN_BT_PHASE bootstrap-unstable call=%u\\n",trace);\n    return EAGAIN;')
     else:
-        change('static unsigned host_public_state;','static unsigned host_public_state;\nstatic unsigned trace_connects,trace_sends;')
+        change('#include <IOKit/IOLib.h>','#include <IOKit/IOLib.h>\n#include <pexpert/pexpert.h>')
+        change('static unsigned host_public_state;','static unsigned host_public_state;\nstatic unsigned trace_connects,trace_sends;\nstatic inline bool elden_bt_trace_on(void){unsigned en=0;return PE_parse_boot_argn("ebt-trace",&en,sizeof(en))&&en==1u;}')
         change('static errno_t connect(kern_ctl_ref,struct sockaddr_ctl *address,void **info){','''static errno_t connect(kern_ctl_ref,struct sockaddr_ctl *address,void **info){
-    unsigned trace=__atomic_add_fetch(&trace_connects,1u,__ATOMIC_RELAXED);
+    unsigned trace=elden_bt_trace_on()?__atomic_add_fetch(&trace_connects,1u,__ATOMIC_RELAXED):9u;
     if(trace<=8)printf("ELDEN_BT_PHASE connect-enter call=%u\\n",trace);''')
         change('    proc_t proc=proc_find(pid);if(proc==nullptr)return ESRCH;','''    if(trace<=8)printf("ELDEN_BT_PHASE connect-identity call=%u pid=%d\\n",trace,pid);
     proc_t proc=proc_find(pid);if(proc==nullptr)return ESRCH;
@@ -35,12 +36,12 @@ def source(name):
     int rc=pb_bridge_connect(&h->bridge,address->sc_unit,pid);
     if(trace<=8)printf("ELDEN_BT_PHASE connect-result call=%u result=%d\\n",trace,rc);''')
         change('static errno_t send(kern_ctl_ref,u_int32_t unit,void *info,mbuf_t chain,int){','''static errno_t send(kern_ctl_ref,u_int32_t unit,void *info,mbuf_t chain,int){
-    unsigned trace=__atomic_add_fetch(&trace_sends,1u,__ATOMIC_RELAXED);
+    unsigned trace=elden_bt_trace_on()?__atomic_add_fetch(&trace_sends,1u,__ATOMIC_RELAXED):17u;
     if(trace<=16)printf("ELDEN_BT_PHASE send-enter call=%u\\n",trace);''')
         change('    for(mbuf_t m=chain;m;m=mbuf_next(m)){','''    if(trace<=16)printf("ELDEN_BT_PHASE send-bridge call=%u\\n",trace);
     for(mbuf_t m=chain;m;m=mbuf_next(m)){''')
-        change('    if(failed){pb_bridge_fail(&h->bridge);return EIO;}return 0;','''    if(trace<=16)printf("ELDEN_BT_PHASE send-result call=%u failed=%u\\n",trace,failed);
-    if(failed){pb_bridge_fail(&h->bridge);return EIO;}return 0;''')
+        change('    consec_drops=0;IOLockUnlock(h->lock);return 0;','''    if(trace<=16)printf("ELDEN_BT_PHASE send-result call=%u failed=0\\n",trace);
+    consec_drops=0;IOLockUnlock(h->lock);return 0;''')
     # Each scoped edit must be reversible to the byte-locked implementation.
     original=text
     for before,after in reversed(edits):

@@ -1,0 +1,433 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Wave 47 Pack #40 (PLAN A8): Y700 Elden (SM8750 Adreno 830) Pure-Scalar GPU DCVS Policy.
+ * Incorporates UniXNU-sheng PR #177 high-yield anti-top-pinning tunings:
+ *   - db44dde: gpu-dcvs-display-top=0 (display-bound/VSync no longer pins kGpuTop)
+ *   - f1fb88d: gpu-dcvs-active-min=3 (active rendering floor OPP 3)
+ *   - cef3848: kGpuTop busy threshold 75% -> 85% (targetBusyPermille = 850)
+ *   - Read-only 2 C hysteresis GPU thermal cap (88/92/96 C) + TRAPPING/SLEEPING clamp
+ *
+ * Strictly default-OFF via `elden-gpu-dcvs-tune=0` (+0 B boot-args).
+ * Pure scalar ARM64 C11 (-mgeneral-regs-only, 0 FP/SIMD, 0 __mod_init_func).
+ */
+#ifndef ELDEN_GPU_DCVS_POLICY_H
+#define ELDEN_GPU_DCVS_POLICY_H
+
+#include <limits.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ELDEN_GPU_DCVS_TUNE_DEFAULT          0U   /* default-OFF (+0 B boot-args) */
+#define ELDEN_GPU_DCVS_DISPLAY_TOP_DEFAULT   0U   /* db44dde: no unconditional top on display-bound */
+#define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    3U   /* f1fb88d: active render floor OPP 3 */
+#define ELDEN_GPU_DCVS_TOP_BUSY_PCT          85U  /* cef3848: 85% vs legacy 75% */
+#define ELDEN_GPU_DCVS_TARGET_BUSY_PERMILLE  850U
+#define ELDEN_GPU_THERMAL_HYST_MC            2000
+#define ELDEN_GPU_THERMAL_NONE               INT32_MIN
+
+struct elden_gpu_thermal_state {
+    uint8_t stage; /* 0: nominal, 1: >=88C, 2: >=92C, 3: >=96C */
+};
+
+struct elden_gpu_dcvs_decision {
+    uint32_t want;
+    uint32_t reason; /* 1=top, 2=need/active_min, 3=down/thermal, 4=idle, 5=touch, 6=wake, 7=floor */
+    uint32_t down;
+    uint8_t rested;
+};
+
+static inline uint32_t elden_gpu_level_for_mhz(const uint32_t *mhz_table,
+                                               uint32_t top_level,
+                                               uint64_t target_mhz)
+{
+    if (!mhz_table || top_level < 1U) {
+        return 1U;
+    }
+    for (uint32_t lvl = 1U; lvl <= top_level; ++lvl) {
+        if ((uint64_t)mhz_table[lvl] >= target_mhz) {
+            return lvl;
+        }
+    }
+    return top_level;
+}
+
+/*
+ * Read-only 3-step 2 C hysteresis GPU thermal ceiling (88/92/96 C),
+ * plus unconditional TRAPPING (level 3) and SLEEPING (level 4) hard clamps.
+ * Zero PMIC/UCSI/charger writes.
+ */
+static inline uint32_t elden_gpu_thermal_cap_level(struct elden_gpu_thermal_state *st,
+                                                   int32_t gpu_mc,
+                                                   uint32_t pressure_level,
+                                                   uint32_t top_level,
+                                                   int thermal_cap_enabled)
+{
+    uint32_t cap = top_level ? top_level : 1U;
+    if (st && thermal_cap_enabled && gpu_mc != ELDEN_GPU_THERMAL_NONE) {
+        const int32_t t1 = (st->stage >= 1U) ? (88000 - ELDEN_GPU_THERMAL_HYST_MC) : 88000;
+        const int32_t t2 = (st->stage >= 2U) ? (92000 - ELDEN_GPU_THERMAL_HYST_MC) : 92000;
+        const int32_t t3 = (st->stage >= 3U) ? (96000 - ELDEN_GPU_THERMAL_HYST_MC) : 96000;
+        if (gpu_mc >= t3) st->stage = 3U;
+        else if (gpu_mc >= t2) st->stage = 2U;
+        else if (gpu_mc >= t1) st->stage = 1U;
+        else st->stage = 0U;
+
+        if (st->stage == 1U && cap > 7U) cap = (top_level > 1U) ? (top_level - 1U) : 1U;
+        else if (st->stage == 2U && cap > 6U) cap = (top_level > 2U) ? (top_level - 2U) : 1U;
+        else if (st->stage >= 3U && cap > 4U) cap = (top_level >= 4U) ? 4U : cap;
+    }
+    if (pressure_level >= 4U) {
+        return 1U; /* SLEEPING: hard clamp to OPP 1 */
+    }
+    if (pressure_level == 3U && cap > 4U) {
+        cap = (top_level >= 4U) ? 4U : cap; /* TRAPPING: hard clamp to <= OPP 4 */
+    }
+    return cap ? cap : 1U;
+}
+
+static inline struct elden_gpu_dcvs_decision elden_gpu_dcvs_decide(
+    const uint32_t *mhz_table,
+    uint32_t top_level,
+    uint32_t cur,
+    uint32_t floor_lvl,
+    uint32_t active_floor,
+    uint32_t thermal_cap,
+    uint32_t down,
+    uint32_t hold,
+    uint64_t sum_busy,
+    uint64_t sum_ns,
+    uint64_t run_ns,
+    uint64_t peak_mhz,
+    uint64_t quiet_ns,
+    int light_active,
+    int span_active,
+    int display_bound,
+    int display_top_enabled,
+    int touch_boost,
+    int wake_boost,
+    uint32_t top_busy_pct)
+{
+    struct elden_gpu_dcvs_decision out = {cur, 0U, down, 0U};
+    const uint32_t pct = (top_busy_pct >= 50U && top_busy_pct <= 99U)
+                       ? top_busy_pct : ELDEN_GPU_DCVS_TOP_BUSY_PCT;
+    uint32_t eff_active_min = (active_floor >= ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT)
+                            ? active_floor : ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT;
+    if (top_level >= 1U && eff_active_min > top_level) {
+        eff_active_min = top_level;
+    }
+
+    if (sum_ns && (sum_busy * 100ULL > sum_ns * (uint64_t)pct ||
+                   run_ns >= 32000000ULL ||
+                   (display_top_enabled && display_bound))) {
+        out.want = top_level;
+        out.reason = 1U;
+    } else {
+        const uint32_t need_lvl = elden_gpu_level_for_mhz(
+            mhz_table, top_level, (peak_mhz * 115ULL) / 100ULL);
+        if (need_lvl > cur) {
+            out.want = need_lvl;
+            out.reason = 2U;
+        } else if (light_active || span_active) {
+            const uint32_t min_active = light_active ? eff_active_min : floor_lvl;
+            if (cur < min_active) {
+                out.want = min_active;
+                out.reason = 2U;
+            } else if (cur > min_active && mhz_table && cur <= top_level &&
+                       peak_mhz * 100ULL <= (uint64_t)mhz_table[cur - 1U] * (uint64_t)pct) {
+                out.down = down + 1U;
+                if (out.down >= 4U + hold) {
+                    out.want = cur - 1U;
+                    out.reason = 3U;
+                }
+            } else {
+                out.down = 0U;
+            }
+        } else if (quiet_ns >= 400000000ULL) {
+            out.want = floor_lvl;
+            out.reason = 4U;
+            out.rested = 1U;
+        }
+    }
+
+    if (touch_boost) {
+        out.want = top_level;
+        out.reason = 5U;
+    } else if (wake_boost && mhz_table && cur <= top_level) {
+        const uint64_t wake_mhz = ((uint64_t)mhz_table[cur] * 2ULL > 578ULL)
+                                ? ((uint64_t)mhz_table[cur] * 2ULL) : 578ULL;
+        const uint32_t wake_lvl = elden_gpu_level_for_mhz(mhz_table, top_level, wake_mhz);
+        if (out.want < wake_lvl) {
+            out.want = wake_lvl;
+            out.reason = 6U;
+        }
+    }
+
+    if (out.want < floor_lvl) {
+        out.want = floor_lvl;
+        out.reason = 7U;
+    }
+    if (thermal_cap >= 1U && out.want > thermal_cap) {
+        out.want = thermal_cap;
+        out.reason = 3U;
+    }
+    return out;
+}
+
+/*
+ * Wave 49-Sprint 2 (W49-A2): TB322FC / SM8750 Adreno 830 14-Step OPP Table (160..1100 MHz),
+ * Piano A830R3bThermal 100 ms Silicon Ladder + Halt Guard, and A830Bind Limit Attribution.
+ * Pure scalar ARM64 C11 (-mgeneral-regs-only, 0 FP/SIMD, 0 __mod_init_func).
+ * Backwards-compatible additive API; default-OFF policy (ELDEN_GPU_DCVS_TUNE_DEFAULT=0U) unchanged.
+ */
+#define ELDEN_GPU_OPP_COUNT                  14U
+#define ELDEN_GPU_OPP_DISPLAY_FLOOR_KHZ      550000U   /* >= 550 MHz -> level 7 (607 MHz) */
+#define ELDEN_GPU_OPP_DISPLAY_FLOOR_DDR_KBPS 10687500U
+#define ELDEN_GPU_R3B_PERIOD_NS              100000000ULL  /* 100 ms guard period */
+#define ELDEN_GPU_R3B_LEASE_NS               250000000ULL  /* 250 ms lease window */
+#define ELDEN_GPU_R3B_DOWN_WINDOW_NS         500000000ULL  /* 500 ms per step-down */
+#define ELDEN_GPU_R3B_UP_DWELL_NS            2000000000ULL /* 2 s cool dwell per step-up */
+#define ELDEN_GPU_R3B_SOFT_DECI              950           /* 95.0 C Android tj_cfg soft ladder */
+#define ELDEN_GPU_R3B_COOL_DECI              900           /* 90.0 C cool release threshold */
+#define ELDEN_GPU_R3B_HARD_DECI              1000          /* 100.0 C raw hard exit -> cap=1 */
+#define ELDEN_GPU_R3B_HALT_DECI              1050          /* 105.0 C unconditional halt */
+#define ELDEN_GPU_R3B_SKIN25_ON_MC           25000
+#define ELDEN_GPU_R3B_SKIN25_OFF_MC          23000
+#define ELDEN_GPU_R3B_SKIN45_ON_MC           45000
+#define ELDEN_GPU_R3B_SKIN45_OFF_MC          42000
+#define ELDEN_GPU_R3B_XO_ON_MC               78000
+#define ELDEN_GPU_R3B_XO_OFF_MC              70000
+#define ELDEN_GPU_R3B_XO_HARD_MC             90000
+#define ELDEN_GPU_R3B_SKIN25_LEVEL           13U           /* 1050 MHz */
+#define ELDEN_GPU_R3B_SKIN45_LEVEL           9U            /* 734 MHz */
+
+static inline uint32_t elden_gpu_opp_mhz(uint32_t level)
+{
+    static const uint16_t kOppMhz[ELDEN_GPU_OPP_COUNT + 1U] = {
+        0U, 160U, 222U, 342U, 389U, 443U, 525U, 607U,
+        660U, 734U, 832U, 900U, 967U, 1050U, 1100U
+    };
+    if (level > ELDEN_GPU_OPP_COUNT) {
+        return kOppMhz[ELDEN_GPU_OPP_COUNT];
+    }
+    return (uint32_t)kOppMhz[level];
+}
+
+enum elden_gpu_r3b_cause {
+    ELDEN_GPU_R3B_CAUSE_NONE = 0U,
+    ELDEN_GPU_R3B_CAUSE_LADDER = 1U,
+    ELDEN_GPU_R3B_CAUSE_SKIN25 = 2U,
+    ELDEN_GPU_R3B_CAUSE_SKIN45 = 3U,
+    ELDEN_GPU_R3B_CAUSE_XO = 4U,
+    ELDEN_GPU_R3B_CAUSE_SKIN_UNKNOWN = 5U,
+    ELDEN_GPU_R3B_CAUSE_HARD = 6U,
+    ELDEN_GPU_R3B_CAUSE_SKINBAND = 7U
+};
+
+struct elden_gpu_r3b_thermal_state {
+    uint8_t top;          /* qualified top GMU level (7..14) */
+    uint8_t step;         /* current silicon ladder level (3..top) */
+    uint8_t cap;          /* effective guard cap (1..top) */
+    uint8_t cause;        /* enum elden_gpu_r3b_cause */
+    uint8_t skin_cap;     /* skin/XO ceiling (9, 13, or 14) */
+    uint8_t entry_rounds; /* consecutive healthy rounds before ready */
+    uint8_t ready;        /* 1 once >=2 healthy rounds below softDeci */
+    uint8_t healthy;      /* 1 when GPU TSENS + lease are valid */
+    uint8_t halt;         /* 1 when raw >= 105.0 C (unconditional) */
+    uint8_t filter_valid;
+    uint8_t skin25;
+    uint8_t skin45;
+    uint8_t xo_hot;
+    int32_t raw_deci;
+    int32_t filter16;
+    uint64_t last_ns;
+    uint64_t down_at_ns;
+    uint64_t cool_since_ns;
+};
+
+static inline void elden_gpu_r3b_init(struct elden_gpu_r3b_thermal_state *st, uint8_t top_level)
+{
+    if (!st) {
+        return;
+    }
+    *st = (struct elden_gpu_r3b_thermal_state){0};
+    st->top = (top_level >= 3U && top_level <= ELDEN_GPU_OPP_COUNT) ? top_level : 7U;
+    st->step = 3U;
+    st->cap = 3U;
+    st->skin_cap = ELDEN_GPU_OPP_COUNT;
+    st->raw_deci = -400;
+}
+
+/* Advance timestamps across system suspend so wake does not trip the 250 ms lease. */
+static inline void elden_gpu_r3b_resume_after(struct elden_gpu_r3b_thermal_state *st,
+                                              uint64_t now_ns,
+                                              uint64_t asleep_ns)
+{
+    if (!st || !asleep_ns || now_ns < asleep_ns) {
+        return;
+    }
+    const uint64_t at = now_ns - asleep_ns;
+    if (st->last_ns && st->last_ns <= at) st->last_ns += asleep_ns;
+    if (st->down_at_ns && st->down_at_ns <= at) st->down_at_ns += asleep_ns;
+    if (st->cool_since_ns && st->cool_since_ns <= at) st->cool_since_ns += asleep_ns;
+}
+
+static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_state *st,
+                                                 uint64_t now_ns,
+                                                 int32_t gpu_raw_deci,
+                                                 int gpu_usable,
+                                                 int running,
+                                                 int skin_valid,
+                                                 int32_t skin_mc,
+                                                 int xo_valid,
+                                                 int32_t xo_mc)
+{
+    if (!st) {
+        return 1U;
+    }
+    const uint64_t gap = (st->last_ns && now_ns >= st->last_ns) ? (now_ns - st->last_ns) : 0ULL;
+    const int lease_ok = (!st->last_ns || (now_ns >= st->last_ns && gap <= ELDEN_GPU_R3B_LEASE_NS));
+    const int temp_ok = gpu_usable && (gpu_raw_deci >= -400) && (gpu_raw_deci <= 1250);
+    st->raw_deci = temp_ok ? gpu_raw_deci : -400;
+    st->halt = (temp_ok && gpu_raw_deci >= ELDEN_GPU_R3B_HALT_DECI) ? 1U : 0U;
+    st->healthy = (temp_ok && lease_ok) ? 1U : 0U;
+
+    int xo_hard = 0;
+    if (skin_valid) {
+        if (skin_mc >= ELDEN_GPU_R3B_SKIN25_ON_MC) st->skin25 = 1U;
+        else if (skin_mc < ELDEN_GPU_R3B_SKIN25_OFF_MC) st->skin25 = 0U;
+        if (skin_mc >= ELDEN_GPU_R3B_SKIN45_ON_MC) st->skin45 = 1U;
+        else if (skin_mc < ELDEN_GPU_R3B_SKIN45_OFF_MC) st->skin45 = 0U;
+    }
+    if (xo_valid) {
+        if (xo_mc >= ELDEN_GPU_R3B_XO_ON_MC) st->xo_hot = 1U;
+        else if (xo_mc < ELDEN_GPU_R3B_XO_OFF_MC) st->xo_hot = 0U;
+        xo_hard = (xo_mc >= ELDEN_GPU_R3B_XO_HARD_MC);
+    }
+    if (skin_valid && xo_valid) {
+        st->skin_cap = (st->skin45 || st->xo_hot) ? ELDEN_GPU_R3B_SKIN45_LEVEL
+                     : (st->skin25 ? ELDEN_GPU_R3B_SKIN25_LEVEL : ELDEN_GPU_OPP_COUNT);
+    } else if (st->skin_cap > ELDEN_GPU_R3B_SKIN45_LEVEL) {
+        st->skin_cap = ELDEN_GPU_R3B_SKIN45_LEVEL;
+    }
+
+    const int entry = st->healthy && (st->raw_deci < ELDEN_GPU_R3B_SOFT_DECI) && !xo_hard;
+    if (!entry) {
+        st->entry_rounds = 0U;
+    } else if (st->entry_rounds < 2U) {
+        st->entry_rounds++;
+    }
+    st->ready = (entry && st->entry_rounds >= 2U) ? 1U : 0U;
+
+    if (temp_ok && (!st->last_ns || (now_ns - st->last_ns >= ELDEN_GPU_R3B_PERIOD_NS))) {
+        if (!st->filter_valid) {
+            st->filter16 = st->raw_deci * 16;
+            st->filter_valid = 1U;
+        } else {
+            st->filter16 += (st->raw_deci * 16 - st->filter16) / 4;
+        }
+    }
+
+    if (!running || !st->healthy || !(skin_valid && xo_valid) ||
+        st->raw_deci >= ELDEN_GPU_R3B_SOFT_DECI || st->filter16 > ELDEN_GPU_R3B_COOL_DECI * 16) {
+        st->cool_since_ns = 0ULL;
+    } else if (!st->cool_since_ns) {
+        st->cool_since_ns = now_ns;
+    } else if (now_ns - st->cool_since_ns >= ELDEN_GPU_R3B_UP_DWELL_NS && st->step < st->top) {
+        st->step++;
+        st->cool_since_ns = now_ns;
+    }
+
+    if (running && st->healthy &&
+        (st->raw_deci >= ELDEN_GPU_R3B_SOFT_DECI || st->filter16 >= ELDEN_GPU_R3B_SOFT_DECI * 16) &&
+        (!st->down_at_ns || now_ns - st->down_at_ns >= ELDEN_GPU_R3B_DOWN_WINDOW_NS)) {
+        if (st->step > 3U) {
+            st->step--;
+        }
+        st->down_at_ns = now_ns;
+    }
+
+    const int hard = (!st->healthy || st->raw_deci >= ELDEN_GPU_R3B_HARD_DECI || xo_hard);
+    uint8_t cap = hard ? 1U : st->step;
+    if (!hard && st->skin_cap < cap) {
+        cap = st->skin_cap;
+    }
+    st->cap = cap;
+    if (hard) {
+        st->cause = ELDEN_GPU_R3B_CAUSE_HARD;
+    } else if (st->skin_cap < st->step && st->skin_cap < st->top) {
+        st->cause = !(skin_valid && xo_valid) ? ELDEN_GPU_R3B_CAUSE_SKIN_UNKNOWN
+                  : (st->skin45 ? ELDEN_GPU_R3B_CAUSE_SKIN45
+                  : (st->xo_hot ? ELDEN_GPU_R3B_CAUSE_XO : ELDEN_GPU_R3B_CAUSE_SKIN25));
+    } else if (st->step < st->top) {
+        st->cause = ELDEN_GPU_R3B_CAUSE_LADDER;
+    } else {
+        st->cause = ELDEN_GPU_R3B_CAUSE_NONE;
+    }
+    st->last_ns = now_ns;
+    return st->cap;
+}
+
+struct elden_gpu_bind_in {
+    uint8_t voted;
+    uint8_t cap;
+    uint8_t top;
+    uint8_t guard_cap;
+    uint8_t guard_step;
+    uint8_t guard_cause;
+    uint8_t latched;
+    uint8_t opened;
+    uint8_t high;
+    uint8_t external;
+    const char *external_name;
+    uint8_t knob;
+    uint8_t boost;
+};
+
+static inline const char *elden_gpu_bind_name(const struct elden_gpu_bind_in *in)
+{
+    static const char *const kCauses[8] = {
+        "top", "ladder", "skin25", "skin45", "xo", "skin-unknown", "hard", "skinband"
+    };
+    if (!in || !in->cap) {
+        return "none";
+    }
+    const uint8_t cap = in->cap;
+    if (in->guard_cap == cap || in->latched) {
+        if (in->guard_cause == ELDEN_GPU_R3B_CAUSE_HARD || in->latched) {
+            return in->opened ? "hard" : "startup";
+        }
+        if (!in->high && in->guard_step > cap) {
+            return in->opened ? "hard" : "permit";
+        }
+    }
+    if (in->external && in->external == cap) {
+        return in->external_name ? in->external_name : "ceiling";
+    }
+    if (in->guard_cap == cap && in->guard_step == cap && cap < in->top) {
+        return kCauses[in->guard_cause <= 7U ? in->guard_cause : 0U];
+    }
+    if (in->knob == cap && cap < in->top) {
+        return "knob";
+    }
+    if (in->boost && in->boost == cap) {
+        return "boostcap";
+    }
+    return (cap >= in->top) ? "top" : "other";
+}
+
+static inline const char *elden_gpu_bind_why(const struct elden_gpu_bind_in *in)
+{
+    if (!in) {
+        return "none";
+    }
+    return (in->voted && in->voted < in->cap) ? "demand" : elden_gpu_bind_name(in);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ELDEN_GPU_DCVS_POLICY_H */

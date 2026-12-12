@@ -1905,6 +1905,17 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
 
+	{
+		extern void elden_w42_record_process_exit(int pid, const char *name, int rv,
+		    uint32_t ns, uint64_t code, uint32_t csflags) __attribute__((weak_import));
+		if (&elden_w42_record_process_exit) {
+			elden_w42_record_process_exit(proc_getpid(p), p->p_name, rv,
+			    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0u,
+			    p->p_exit_reason ? p->p_exit_reason->osr_code : 0ULL,
+			    (uint32_t)proc_getcsflags(p));
+		}
+	}
+
 #if defined(XNU_ELDEN_ICON_OBSERVER) && XNU_ELDEN_ICON_OBSERVER
 	if (elden_icon_cpu_exit_selected(p)) {
 		char *message = exit_reason_get_string_desc(p->p_exit_reason);

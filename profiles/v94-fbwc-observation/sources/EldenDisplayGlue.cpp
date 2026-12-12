@@ -64,8 +64,12 @@ static unsigned stage,frames,transfers,retirements,validations,clients;
 static bool requested,consoleReleased,hasPresented;
 static bool previewFullFrame;
 static bool previewNonBlank;
-static unsigned previewCaptured,previewAutomatic,previewAfterInput;
-extern "C" void elden_preview_after_input(void){__atomic_store_n(&previewAfterInput,5,__ATOMIC_RELEASE);}
+static volatile unsigned previewCaptured,previewAutomatic,previewAfterInput,previewInFlight;
+static bool previewReplayEnabled(){
+    unsigned replay=0;PE_parse_boot_argn("elden-ui-replay",&replay,sizeof(replay));
+    return replay==1;
+}
+extern "C" void elden_preview_after_input(void){__atomic_store_n(&previewAfterInput,previewReplayEnabled()?2u:5u,__ATOMIC_RELEASE);}
 static void report(const char *format,...) {
     char text[512];va_list args;va_start(args,format);
     vsnprintf(text,sizeof(text),format,args);va_end(args);
@@ -125,23 +129,34 @@ static void previewWorker(void *argument,wait_result_t) {
         if(barOk){snprintf(line,sizeof(line),"\nELDEN_BAR_END id=%u crc32=%08x bytes=45696\n",preview->id,crc^0xffffffffU);barOk=send(line);}
         if(!barOk)report("\nELDEN_BAR_ABORT id=%u\n",preview->id);
     }
+    __atomic_store_n(&previewInFlight,0u,__ATOMIC_RELEASE);
     IOFree(preview,sizeof(Preview));thread_terminate(current_thread());
 }
-static void capturePreview() {
+static int startPreviewCapture(bool onDemand) {
     unsigned enabled=0;PE_parse_boot_argn("elden-frame-preview",&enabled,sizeof(enabled));
+    const bool replay=previewReplayEnabled();
+    const unsigned maxPreviews=replay?64u:12u;
     unsigned afterInput=__atomic_load_n(&previewAfterInput,__ATOMIC_ACQUIRE);
-    if(enabled!=1 || !previewNonBlank || previewCaptured>=12 ||
-       (!afterInput && (!previewFullFrame || previewAutomatic>=2)) || !qualifiedMapping ||
-       qualifiedMapping->getLength()!=23152640 || ml_at_interrupt_context() || !ml_get_interrupts_enabled())return;
+    IOMemoryMap *mapping=__atomic_load_n(&qualifiedMapping,__ATOMIC_ACQUIRE);
+    if(enabled!=1 || !mapping || mapping->getLength()!=23152640 ||
+       ml_at_interrupt_context() || !ml_get_interrupts_enabled())return -1;
+    if(onDemand){
+        if(!replay || !__atomic_load_n(&hasPresented,__ATOMIC_ACQUIRE))return -1;
+    }else if(!previewNonBlank || (!afterInput && (!previewFullFrame || previewAutomatic>=2)))return -1;
+    if(!__sync_bool_compare_and_swap(&previewInFlight,0u,1u))return -3;
+    if(__atomic_load_n(&previewCaptured,__ATOMIC_ACQUIRE)>=maxPreviews){
+        __atomic_store_n(&previewInFlight,0u,__ATOMIC_RELEASE);return -2;
+    }
+    char session[24];bzero(session,sizeof(session));
+    PE_parse_boot_argn("elden-debug-session",session,sizeof(session));
+    if(strlen(session)!=16){__atomic_store_n(&previewInFlight,0u,__ATOMIC_RELEASE);return -5;}
     Preview *preview=static_cast<Preview *>(IOMalloc(sizeof(Preview)));
-    if(!preview)return;
-    if(afterInput)__atomic_fetch_sub(&previewAfterInput,1,__ATOMIC_ACQ_REL);else ++previewAutomatic;
-    preview->id=++previewCaptured;preview->sourceFrame=frames;
-    bzero(preview->session,sizeof(preview->session));
-    PE_parse_boot_argn("elden-debug-session",preview->session,sizeof(preview->session));
-    if(strlen(preview->session)!=16){IOFree(preview,sizeof(Preview));return;}
+    if(!preview){__atomic_store_n(&previewInFlight,0u,__ATOMIC_RELEASE);return -4;}
+    if(!onDemand){if(afterInput)__atomic_fetch_sub(&previewAfterInput,1u,__ATOMIC_ACQ_REL);else ++previewAutomatic;}
+    preview->id=__atomic_add_fetch(&previewCaptured,1u,__ATOMIC_ACQ_REL);preview->sourceFrame=__atomic_load_n(&frames,__ATOMIC_ACQUIRE);
+    memcpy(preview->session,session,sizeof(preview->session));
     // Read only the mapped, already presented GOP buffer; nearest-neighbour 1:8.
-    const uintptr_t base=qualifiedMapping->getVirtualAddress();
+    const uintptr_t base=mapping->getVirtualAddress();
     __asm__ volatile("dsb sy":::"memory");
     for(unsigned y=0;y<380;++y)for(unsigned x=0;x<238;++x) {
         uint32_t pixel=*reinterpret_cast<volatile const uint32_t *>(base+(y*8)*7616+(x*8)*4);
@@ -153,9 +168,14 @@ static void capturePreview() {
         preview->statusBar[y*238+x]=(uint16_t)(((pixel>>19)&31)<<11 | ((pixel>>10)&63)<<5 | ((pixel>>3)&31));
     }
     thread_t worker=nullptr;
-    if(kernel_thread_start(previewWorker,preview,&worker)==KERN_SUCCESS)thread_deallocate(worker);
-    else IOFree(preview,sizeof(Preview));
+    if(kernel_thread_start(previewWorker,preview,&worker)==KERN_SUCCESS){
+        thread_deallocate(worker);return (int)preview->id;
+    }
+    __atomic_store_n(&previewInFlight,0u,__ATOMIC_RELEASE);
+    IOFree(preview,sizeof(Preview));return -4;
 }
+static void capturePreview() {(void)startPreviewCapture(false);}
+extern "C" int elden_preview_request_now(void) {return startPreviewCapture(true);}
 static bool videoQualified(PE_Video &video) {
     int status=PE_current_console(&video);
     report("\nELDEN_DISPLAY video status=%d base=%llx width=%llu height=%llu stride=%llu depth=%llu rotate=%u\n",status,

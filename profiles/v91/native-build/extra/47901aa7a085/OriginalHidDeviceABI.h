@@ -36,7 +36,7 @@ public:
  virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque179();
  virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const=0;
  virtual IOReturn handleReport(IOMemoryDescriptor *,unsigned,IOOptionBits);
- virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque182();
+ virtual IOReturn getReport(IOMemoryDescriptor *,unsigned,IOOptionBits);
  virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque183();
  virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque184();
  virtual __attribute__((deprecated("Unqualified prototype: never call from source"))) void opaque185();

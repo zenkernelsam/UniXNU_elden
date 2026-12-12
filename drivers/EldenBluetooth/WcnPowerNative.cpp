@@ -35,6 +35,7 @@ extern volatile int native_owner_data_status,elden_init_exec_accepted;
 int elden_bt_runtime_ready(void);
 #endif
 __attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;
+__attribute__((weak)) void elden_psci_inhibit_cl5(int delta);
 }
 namespace {
 constexpr uint32_t AossOwner=0x57434e50u;
@@ -287,6 +288,7 @@ static void worker(void *arg,wait_result_t){
         if(rc){retained=true;goto done;} // maps and uncertain shared votes remain held
         void *uart=nullptr;EldenWcnStartupIo io={};
         if(mode>=3&&!elden_wcn_stop_requested()){
+            if(elden_psci_inhibit_cl5)elden_psci_inhibit_cl5(1);
             rc=elden_wcn_uart_backend_open(epoch,&io,&uart);
             if(!rc)rc=elden_wcn_startup_prepare(&c->startup,&io,elden_wcn_patch,sizeof(elden_wcn_patch),
                 elden_wcn_nvm,sizeof(elden_wcn_nvm),elden_wcn_tmel,sizeof(elden_wcn_tmel));
@@ -294,6 +296,7 @@ static void worker(void *arg,wait_result_t){
             if(!rc)rc=elden_wcn_hci_prepare(&c->hci,&c->startup,elden_wcn_bt_patch,sizeof(elden_wcn_bt_patch),
                 elden_wcn_bt_nvm,sizeof(elden_wcn_bt_nvm),c->address);
             if(!rc)rc=elden_wcn_hci_run(&c->hci);
+            if(elden_psci_inhibit_cl5)elden_psci_inhibit_cl5(-1);
             log("\nELDEN_WCN hci=%d ready=%u patch=%04x segments=%u\n",rc,c->hci.ready,c->hci.reported_patch,c->hci.segments);
             if(rc&&(c->hci.stage==EldenWcnHciVersion||c->hci.stage==EldenWcnHciPatchedVersion)){
                 char hex[65];unsigned n=c->startup.h4.have;if(n>32)n=32;

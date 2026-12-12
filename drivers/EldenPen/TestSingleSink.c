@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "EldenPenSingleSink.h"
+
+int main(void) {
+    /* 0. Verify 80 B Report 3 layout & Contact ID = 11 (>10 fingers, <31 backboardd limit). */
+    assert(EldenPenSingleContactId == 11);
+    assert(EldenPenSingleTouchReportBytes == 62);
+    assert(EldenPenSingleStylusBytes == 10);
+    assert(EldenPenSinglePoseBytes == 8);
+    assert(EldenPenSingleReportBytes == 80);
+
+    /* 1. Leave frame packs to 0 and fills 10+8 zero bytes in Report 3 tail. */
+    EldenPenFrame leave = {0};
+    leave.kind = EldenPenLeave;
+    uint64_t packed = 0xdeadbeefULL;
+    assert(elden_pen_pack_single_digitizer(&leave, 4095, &packed) == 0);
+    assert(packed == 0ULL);
+    uint8_t tail[EldenPenSingleStylusBytes];
+    uint8_t pose[EldenPenSinglePoseBytes];
+    memset(tail, 0xaa, sizeof(tail));
+    memset(pose, 0xaa, sizeof(pose));
+    elden_pen_put_stylus_report3(tail, packed);
+    elden_pen_put_pose_report3(pose, packed);
+    for (unsigned i = 0; i < EldenPenSingleStylusBytes; ++i) assert(tail[i] == 0);
+    for (unsigned i = 0; i < EldenPenSinglePoseBytes; ++i) assert(pose[i] == 0);
+
+    /* 2. Active stylus coordinate frame (tip + barrel + in_range + negative/positive tilt + pose). */
+    EldenPenFrame f = {0};
+    f.kind = EldenPenCoordinate;
+    f.x = 16384;
+    f.y = 24576;
+    f.pressure = 2048;
+    f.tilt_x = -45;
+    f.tilt_y = 60;
+    f.tip = 1;
+    f.in_range = 1;
+    f.buttons = 1;
+    assert(elden_pen_pack_single_digitizer(&f, 4095, &packed) == 0);
+    assert(packed != 0ULL);
+    elden_pen_put_stylus_report3(tail, packed);
+    elden_pen_put_pose_report3(pose, packed);
+    /* flags: tip(1) | barrel(2) | in_range(16) = 19 */
+    assert(tail[0] == 19);
+    assert(tail[1] == EldenPenSingleContactId);
+    assert((uint16_t)(tail[2] | ((uint16_t)tail[3] << 8)) == 16384);
+    assert((uint16_t)(tail[4] | ((uint16_t)tail[5] << 8)) == 24576);
+    assert((uint16_t)(tail[6] | ((uint16_t)tail[7] << 8)) == 2048);
+    assert((int8_t)tail[8] == -45);
+    assert((int8_t)tail[9] == 60);
+    assert(pose[0] == 0xe7 && pose[1] == 0x01);
+    assert((int8_t)pose[2] == -45 && (int8_t)pose[3] == 60);
+    assert((uint16_t)(pose[4] | ((uint16_t)pose[5] << 8)) == 16384);
+    assert((uint16_t)(pose[6] | ((uint16_t)pose[7] << 8)) == 24576);
+
+    /* 3. Hover frame (in_range=1, tip=0, pressure=0, secondary button not mislabeled eraser). */
+    EldenPenFrame hover = {0};
+    hover.kind = EldenPenCoordinate;
+    hover.x = 32767;
+    hover.y = 0;
+    hover.pressure = 0;
+    hover.tilt_x = -60;
+    hover.tilt_y = 0;
+    hover.tip = 0;
+    hover.in_range = 1;
+    hover.buttons = 2;
+    assert(elden_pen_pack_single_digitizer(&hover, 8191, &packed) == 0);
+    elden_pen_put_stylus_report3(tail, packed);
+    elden_pen_put_pose_report3(pose, packed);
+    assert(tail[0] == 16); /* only in_range bit; never falsely sets invert/eraser */
+    assert(tail[1] == 11);
+    assert((uint16_t)(tail[2] | ((uint16_t)tail[3] << 8)) == 32767);
+    assert((int8_t)tail[8] == -60);
+    assert((int8_t)tail[9] == 0);
+    assert(pose[0] == 0xe7 && pose[1] == 0x01 && (int8_t)pose[2] == -60 && (int8_t)pose[3] == 0);
+
+    /* 4. Range checks reject invalid tilt / pressure / tip consistency. */
+    EldenPenFrame bad = f;
+    bad.tilt_x = 61;
+    assert(elden_pen_pack_single_digitizer(&bad, 4095, &packed) == EldenPenRange);
+    bad = f;
+    bad.pressure = 4096;
+    assert(elden_pen_pack_single_digitizer(&bad, 4095, &packed) == EldenPenRange);
+    assert(elden_pen_pack_single_digitizer(&bad, 8191, &packed) == 0);
+    bad = f;
+    bad.in_range = 0;
+    assert(elden_pen_pack_single_digitizer(&bad, 4095, &packed) == EldenPenRange);
+
+    puts("PASS: TestSingleSink (Report 3 62B->80B stylus+pose packing, ContactId=11, bounds)");
+    return 0;
+}

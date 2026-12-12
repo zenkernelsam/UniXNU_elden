@@ -10,6 +10,7 @@ typedef struct {
     const uint8_t *bt,*nvm;size_t bt_bytes,nvm_bytes,bt_offset,nvm_offset;
     uint8_t address[6];
     unsigned fault,hci_writes,wakes,host_acks,resets,versions,fragment;
+    uint8_t qca_tail[24];size_t qca_tail_len;bool qca_tail_pending;
     bool active;
 } HciModel;
 static void cc(HciModel *m,uint16_t op,int sub,uint8_t status,const uint8_t *data,size_t size){
@@ -68,7 +69,16 @@ static int hci_write(void *context,const uint8_t *p,size_t n,unsigned timeout){
         return 0;
     }
     CHECK(n==4);
-    if(op==0x0c03){m->resets++;cc(m,op,-1,m->fault==7?1:0,NULL,0);}
+    if(op==0x0c03){
+        m->resets++;cc(m,op,-1,m->fault==7?1:0,NULL,0);
+        if(m->fault==21||m->fault==22){
+            static const uint8_t qca_head[17]={
+                0x02,0xdc,0x2e,0x24,0x00,0x20,0x00,0xff,0x01,0x00,0x21,0x59,0x06,0x01,0x00,0xe3,0x01
+            };
+            push(&m->peripheral,qca_head,sizeof(qca_head));
+            if(m->fault==21){memset(m->qca_tail,0,sizeof(m->qca_tail));m->qca_tail_len=sizeof(m->qca_tail);m->qca_tail_pending=true;}
+        }
+    }
     else if(op==0x1001){
         const uint8_t version[]={0x0e,0,0,0x0e,m->fault==8?0x0f:0x1d,0,0x21,0x7e};
         cc(m,op,-1,0,version,sizeof(version));
@@ -87,8 +97,13 @@ static size_t hci_read(void *context,uint8_t *out,size_t capacity){
     if(n>capacity)n=capacity;
     memcpy(out,m->peripheral.queue+m->peripheral.pos,n);m->peripheral.pos+=n;return n;
 }
+static void hci_delay(void *context,unsigned ms){
+    HciModel *m=context;
+    delay(context,ms);
+    if(m->active&&m->qca_tail_pending){push(&m->peripheral,m->qca_tail,m->qca_tail_len);m->qca_tail_pending=false;}
+}
 static void prepare_all(HciModel *m,EldenWcnStartup *wire,uint8_t *fw[5],size_t size[5]){
-    EldenWcnStartupIo io={m,hci_write,hci_read,now,delay,flow,baud,NULL};
+    EldenWcnStartupIo io={m,hci_write,hci_read,now,hci_delay,flow,baud,NULL};
     for(unsigned i=0;i<3;i++){
         m->peripheral.fw[i]=fw[i];m->peripheral.size[i]=size[i];
         CHECK(!elden_wcn_peripheral_prepare((enum EldenWcnPeripheralFirmware)i,fw[i],size[i],&m->peripheral.plan[i]));
@@ -144,14 +159,14 @@ int ELDEN_WCN_HCI_TEST_MAIN(int argc,char **argv){
     CHECK(size[3]==219296&&size[4]==13319);
     codec_tests(fw[3],size[3],fw[4],size[4]);
     unsigned scenarios=0;
-    for(unsigned test=0;test<21;test++){
+    for(unsigned test=0;test<23;test++){
         HciModel m={0};EldenWcnStartup wire={0};EldenWcnHci hci={0};m.fault=test;scenarios++;
         prepare_all(&m,&wire,fw,size);
         CHECK(!elden_wcn_hci_prepare(&hci,&wire,fw[3],size[3],fw[4],size[4],m.address));
         CHECK(!m.hci_writes&&wire.hci_owned&&!wire.ready);
         if(test==11)m.peripheral.stuck_clock=true;
         int rc=elden_wcn_hci_run(&hci);
-        bool success=test==0||test==12||test==13||test==14||test==15||test==16;
+        bool success=test==0||test==12||test==13||test==14||test==15||test==16||test==21;
         if(success){
             CHECK(!rc&&hci.ready&&!hci.poisoned&&hci.stage==EldenWcnHciReady);
             CHECK(m.bt_offset==size[3]&&m.nvm_offset==size[4]);
@@ -161,6 +176,7 @@ int ELDEN_WCN_HCI_TEST_MAIN(int argc,char **argv){
             CHECK(!memcmp(hci.local_address,m.address,6));
             if(test==15)CHECK(m.wakes==3);
             if(test==16)CHECK(m.host_acks==1);
+            if(test==21)CHECK(wire.ignored==1&&!m.qca_tail_pending);
         }else{
             CHECK(rc&&hci.poisoned&&wire.poisoned&&!hci.ready);
             unsigned writes=m.hci_writes;

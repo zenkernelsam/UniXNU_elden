@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "DmaRoute.h"
 #include "EldenTouchBoard.h"
+#include "EldenSmmuCr0Mask.h"
 #define SLOT_SMR (0x800u+4*ELDEN_TOUCH_DMA_SLOT)
 #define SLOT_S2CR (0xc00u+4*ELDEN_TOUCH_DMA_SLOT)
 #define NEW_SMR (0x80000000u|ELDEN_TOUCH_SE_DMA_SID)
@@ -13,7 +14,7 @@ static bool span(uint64_t a,size_t n,unsigned bits){
 /* 0=boot baseline, 1=owned active route, 2=owned invalid SMR tombstone. */
 static int snapshot(EldenTouchDmaRouteOwner *p,unsigned state){
     const EldenTouchRouteIo *io=&p->io;
-    if(io->read(io->context,0)!=ELDEN_TOUCH_DMA_CR0||
+    if(!elden_smmu_cr0_valid(io->read(io->context,0))||
        io->read(io->context,0x20)!=ELDEN_TOUCH_DMA_ID0||
        io->read(io->context,0x24)!=ELDEN_TOUCH_DMA_ID1||
        io->read(io->context,0x28)!=ELDEN_TOUCH_DMA_ID2)return -95;
@@ -69,6 +70,21 @@ int elden_touch_route_attach(EldenTouchDmaRouteOwner *p,const EldenTouchRouteIo 
 int elden_touch_route_observe(EldenTouchDmaRouteOwner *p,uint64_t epoch){
     if(!p||!p->claimed||!p->attached||p->poisoned||epoch!=p->epoch)return -16;
     int rc=snapshot(p,true);return rc?reject(p,rc):0;
+}
+int elden_touch_route_observe_fast(EldenTouchDmaRouteOwner *p,uint64_t epoch){
+    if(!p||!p->claimed||!p->attached||p->poisoned||epoch!=p->epoch)return -16;
+    const EldenTouchRouteIo *io=&p->io;
+    if(!elden_smmu_cr0_valid(io->read(io->context,0))||io->read(io->context,0x48)||
+       io->read(io->context,SLOT_SMR)!=NEW_SMR||io->read(io->context,SLOT_S2CR)!=ELDEN_TOUCH_DMA_BANK){
+        return elden_touch_route_observe(p,epoch);
+    }
+    uint32_t sctlr=io->read(io->context,ELDEN_TOUCH_DMA_CB0_OFFSET);
+    if(sctlr==UINT32_MAX||(sctlr&1)||(p->cb0_seen&&sctlr!=p->cb0_sctlr)){
+        return elden_touch_route_observe(p,epoch);
+    }
+    p->cb0_sctlr=sctlr;p->cb0_seen=true;
+    int rc=io->idle(io->context);
+    return rc?elden_touch_route_observe(p,epoch):0;
 }
 int elden_touch_route_detach(EldenTouchDmaRouteOwner *p,uint64_t epoch){
     int rc=elden_touch_route_observe(p,epoch);if(rc)return rc;

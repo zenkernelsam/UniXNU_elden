@@ -30,6 +30,16 @@ def base_partition(name):
     return name[:-2] if name.endswith(('_a', '_b')) else name
 
 
+def digest_bytes(data, salt=b'', count=None):
+    view = memoryview(data)
+    if count is not None:
+        need(len(view) >= count, 'truncated image while hashing')
+        view = view[:count]
+    h = hashlib.sha256(salt)
+    h.update(view)
+    return h.digest()
+
+
 def digest_file(path, salt=b'', count=None):
     h = hashlib.sha256(salt)
     with open(path, 'rb') as f:
@@ -50,26 +60,42 @@ class CheckedImage:
     sha256: str
     index: int
     location: int
+    props: tuple = ()
 
 
-def metadata(path):
-    path = Path(path)
-    size = path.stat().st_size
-    need(size >= 256, 'image is too short for AVB')
-    with path.open('rb') as f:
-        f.seek(-64, 2)
-        footer = f.read(64)
+def metadata(path, data=None):
+    if data is not None:
+        view = memoryview(data)
+        size = len(view)
+        need(size >= 256, 'image is too short for AVB')
+        footer = bytes(view[size - 64:size])
         if footer[:4] == b'AVBf':
             major, minor, original, offset, length = struct.unpack_from('>IIQQQ', footer, 4)
             need(major == 1 and minor == 0, 'unsupported AVB footer version')
             need(256 <= length <= 1 << 20 and original <= offset and offset + length <= size - 64,
                  'invalid AVB footer bounds')
         else:
-            f.seek(0)
-            need(f.read(4) == b'AVB0', 'unsigned image: AVB metadata is missing')
+            need(bytes(view[:4]) == b'AVB0', 'unsigned image: AVB metadata is missing')
             original, offset, length = 0, 0, min(size, 1 << 20)
-        f.seek(offset)
-        blob = f.read(length)
+        blob = bytes(view[offset:offset + length])
+    else:
+        path = Path(path)
+        size = path.stat().st_size
+        need(size >= 256, 'image is too short for AVB')
+        with path.open('rb') as f:
+            f.seek(-64, 2)
+            footer = f.read(64)
+            if footer[:4] == b'AVBf':
+                major, minor, original, offset, length = struct.unpack_from('>IIQQQ', footer, 4)
+                need(major == 1 and minor == 0, 'unsupported AVB footer version')
+                need(256 <= length <= 1 << 20 and original <= offset and offset + length <= size - 64,
+                     'invalid AVB footer bounds')
+            else:
+                f.seek(0)
+                need(f.read(4) == b'AVB0', 'unsigned image: AVB metadata is missing')
+                original, offset, length = 0, 0, min(size, 1 << 20)
+            f.seek(offset)
+            blob = f.read(length)
     need(blob[:4] == b'AVB0' and len(blob) >= 256, 'invalid AVB header')
     auth_size, aux_size = struct.unpack_from('>QQ', blob, 12)
     algorithm = struct.unpack_from('>I', blob, 28)[0]
@@ -136,13 +162,16 @@ def metadata(path):
             'original_size': original, 'offset': offset, 'props': props}
 
 
-def check_image(path, partition, parent_vbmeta=None):
+def check_image(path, partition, parent_vbmeta=None, data=None):
     path = Path(path).resolve()
     name = base_partition(partition)
-    size = path.stat().st_size
+    size = len(data) if data is not None else path.stat().st_size
     need(size > 0 and size % 4096 == 0, 'image must contain complete 4096-byte sectors')
+    digest_fn = (lambda salt=b'', count=None: digest_bytes(data, salt, count)) if data is not None else (
+        lambda salt=b'', count=None: digest_file(path, salt, count))
+    props = ()
     if name in INDEX:
-        meta = metadata(path)
+        meta = metadata(path, data=data)
         need(meta['index'] == INDEX[name], f'{name}: rollback index must equal {INDEX[name]} (got {meta["index"]})')
         need(meta['location'] == 0, f'{name}: rollback location must remain 0 in this image')
         if name in ('boot', 'recovery', 'vbmeta_system'):
@@ -150,19 +179,20 @@ def check_image(path, partition, parent_vbmeta=None):
             count, salt, digest = meta['hashes'][name]
             need(count <= size and (not meta['original_size'] or count == meta['original_size']),
                  'authenticated image length is inconsistent')
-            need(digest_file(path, salt, count) == digest, 'partition data digest mismatch')
+            need(digest_fn(salt, count) == digest, 'partition data digest mismatch')
         if name == 'vbmeta':
             for child, location in {'boot': 3, 'recovery': 1, 'vbmeta_system': 2}.items():
                 need(meta['chains'].get(child) == (location, TESTKEY_SHA1), f'vbmeta chain {child} location/key changed')
         index = meta['index']
+        props = tuple(sorted(meta['props'].items()))
     elif name in ('init_boot', 'vendor_boot', 'dtbo'):
         need(parent_vbmeta is not None, f'{name} needs an explicitly supplied signed parent vbmeta')
         check_image(parent_vbmeta, 'vbmeta')
         meta = metadata(parent_vbmeta)
         need(name in meta['hashes'], f'parent vbmeta does not authenticate {name}')
         count, salt, digest = meta['hashes'][name]
-        need(count <= size and digest_file(path, salt, count) == digest, 'parent vbmeta digest mismatch')
+        need(count <= size and digest_fn(salt, count) == digest, 'parent vbmeta digest mismatch')
         index = 0
     else:
         raise AdmissionError(f'no signed-image admission rule for {partition}')
-    return CheckedImage(path, partition, size, digest_file(path).hex(), index, 0)
+    return CheckedImage(path, partition, size, digest_fn().hex(), index, 0, props)

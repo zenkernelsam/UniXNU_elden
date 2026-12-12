@@ -107,3 +107,61 @@ int elden_battery_gate_update(EldenBatteryGate *g,const EldenChargeRawSnapshot *
     if(g->confirmations<2)return EldenBatterySettling;
     *out=s;return 0;
 }
+
+void elden_ac_debounce_init(EldenAcDebounce *d){
+    if(d)memset(d,0,sizeof(*d));
+}
+int elden_ac_debounce(EldenAcDebounce *d,int external_known,int raw_external,
+                      int ucsi_disconnected,uint64_t now_ms,int *effective_out){
+    if(!d){
+        if(effective_out)*effective_out=external_known?(raw_external!=0):0;
+        return external_known?EldenAcDebounceStable:EldenAcDebounceUnknown;
+    }
+    if(!external_known){
+        if(effective_out)*effective_out=d->known?d->effective:0;
+        return d->known?(d->drop_pending?EldenAcDebouncePending:EldenAcDebounceStable):EldenAcDebounceUnknown;
+    }
+    const int raw=(raw_external!=0);
+    d->known=1;
+    if(raw){
+        d->effective=1;
+        d->confirms=0;
+        d->drop_pending=0;
+        d->drop_start_ms=0;
+        d->last_confirm_ms=0;
+        if(effective_out)*effective_out=1;
+        return EldenAcDebounceStable;
+    }
+    if(d->effective==0||ucsi_disconnected){
+        d->effective=0;
+        d->confirms=0;
+        d->drop_pending=0;
+        d->drop_start_ms=0;
+        d->last_confirm_ms=0;
+        if(effective_out)*effective_out=0;
+        return EldenAcDebounceStable;
+    }
+    if(!d->drop_pending){
+        d->drop_pending=1;
+        d->confirms=0;
+        d->drop_start_ms=now_ms;
+        d->last_confirm_ms=now_ms;
+        if(effective_out)*effective_out=1;
+        return EldenAcDebouncePending;
+    }
+    if(now_ms>=d->last_confirm_ms&&now_ms-d->last_confirm_ms>=ELDEN_AC_DEBOUNCE_MIN_STEP_MS){
+        d->confirms++;
+        d->last_confirm_ms=now_ms;
+    }
+    if(d->confirms>=ELDEN_AC_DEBOUNCE_CONFIRMS){
+        d->effective=0;
+        d->confirms=0;
+        d->drop_pending=0;
+        d->drop_start_ms=0;
+        d->last_confirm_ms=0;
+        if(effective_out)*effective_out=0;
+        return EldenAcDebounceStable;
+    }
+    if(effective_out)*effective_out=1;
+    return EldenAcDebouncePending;
+}

@@ -9,6 +9,8 @@ extern "C" {
  * The default providers refuse, and no boot worker calls this automatically. */
 int elden_wcn_uart_backend_open(uint64_t epoch,EldenWcnStartupIo *out,void **handle);
 int elden_wcn_uart_backend_close(void *handle);
+int elden_wcn_uart_backend_is_idle(void);
+void elden_wcn_uart_backend_idle_hint(int enter);
 int elden_wcn_power_lease_check(uint64_t epoch,unsigned operation);
 uint32_t elden_wcn_power_parent_hz(uint64_t epoch,unsigned source);
 #ifdef __cplusplus

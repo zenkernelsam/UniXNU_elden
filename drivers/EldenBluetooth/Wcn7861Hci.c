@@ -97,16 +97,32 @@ static void stage(EldenWcnHci *s,unsigned value){
     s->stage=value;s->wire->stage=value;
     if(s->wire->io.report)s->wire->io.report(s->wire->io.context,value,0);
 }
+/* QCA WCN7850/7861 may emit a spontaneous 41-byte diagnostic ACL frame
+ * (H4=0x02, handle=0x2edc) right after HCI_RESET; drain it with a 50ms cap. */
+static bool qca_debug_acl_prefix(const EldenWcnStartup *w){
+    if(!w->h4.have||w->h4.have==w->h4.need||w->h4.buf[0]!=0x02)return false;
+    if(w->h4.have>=2&&w->h4.buf[1]!=0xdc)return false;
+    if(w->h4.have>=3&&w->h4.buf[2]!=0x2e)return false;
+    return true;
+}
 /* A partial old frame is not quiescence. No new command may make its remaining
  * bytes look like a reply to another transaction. Full stale CC is refused too. */
 static int quiet(EldenWcnHci *s){
     EldenWcnStartup *w=s->wire;
-    for(unsigned i=0;i<32;i++){
+    uint64_t wait_start=0;unsigned waited=0;
+    for(unsigned i=0;i<160;i++){
         int rc=elden_wcn_wire_frame(w);if(rc<0)return fail(s,rc);
         if(rc==1)return fail(s,EldenWcnStartupProtocol);
         if(!rc&&w->position==w->received){
-            if(w->h4.skip||(w->h4.have&&w->h4.have!=w->h4.need))
-                return fail(s,EldenWcnStartupProtocol);
+            if(w->h4.skip)return fail(s,EldenWcnStartupProtocol);
+            if(w->h4.have&&w->h4.have!=w->h4.need){
+                if(!qca_debug_acl_prefix(w))return fail(s,EldenWcnStartupProtocol);
+                if(!waited)wait_start=w->io.now_ms(w->io.context);
+                if(waited>=50||w->io.now_ms(w->io.context)-wait_start>=50)
+                    return fail(s,EldenWcnStartupProtocol);
+                w->io.delay_ms(w->io.context,1);waited++;
+                continue;
+            }
             return 0;
         }
     }

@@ -1,0 +1,33 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -771,6 +771,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		break;
+ 
+ 	case ESR_EC_MSR_TRAP:
++#if DEVELOPMENT || DEBUG
++		if (!is_user) {
++			extern bool elden_pmu_sleh_fixup(arm_saved_state_t *state) __attribute__((weak));
++			if (elden_pmu_sleh_fixup && elden_pmu_sleh_fixup(state)) {
++				break;
++			}
++		}
++#endif
+ 		handle_msr_trap(state, esr);
+ 		break;
+ /**
+@@ -827,6 +835,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 			break;
+ 		}
+ #endif /* CONFIG_XNUPOST */
++#if DEVELOPMENT || DEBUG
++		if (!is_user) {
++			extern bool elden_pmu_sleh_fixup(arm_saved_state_t *state) __attribute__((weak));
++			if (elden_pmu_sleh_fixup && elden_pmu_sleh_fixup(state)) {
++				break;
++			}
++		}
++#endif
+ 		handle_uncategorized(&context->ss);
+ 		break;
+ 

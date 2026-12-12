@@ -6,7 +6,7 @@ the already-owned TCL/WBM configuration/pointers, not frame/key/SSID data.
 from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parent
-EXPECTED='f3fe353a613312777d6d04a80f4a2a1af86568a8543579f22ece4be39b238c21'
+EXPECTED='48b15873c160f4108290d1cbb8ee74a6357b7d27cf83f66f68a3449c829f6577'
 OBSERVATION=r'''
 static void diag_line(const char *name,const uint32_t *values,unsigned count){
     if(!owner_io.note)return;
@@ -57,8 +57,8 @@ def source(data):
         if text.count(old)!=1:raise ValueError('Station diagnostic anchor differs: '+old[:70])
         text=text.replace(old,new,1);changes.append((old,new))
     replace('static void station_turn(uint64_t now){',OBSERVATION+'\nstatic void station_turn(uint64_t now){')
-    replace('follow(now);key_turn(now);transmit();port_replies();publish_snapshot();protocol_status(out);',
-            'follow(now);key_turn(now);transmit();tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);')
+    replace('follow(now);key_turn(now);transmit();ps_turn(now);port_replies();publish_snapshot();protocol_status(out);',
+            'follow(now);key_turn(now);transmit();ps_turn(now);tx_diagnostic(now);port_replies();publish_snapshot();protocol_status(out);')
     replace('    if(id==kWmiEvtVdevInstallKeyComplete){',r'''    if(id==kWmiEvtPdevSetHwModeResp){
         uint32_t size=0;const uint8_t *p=wmiFind(payload,bytes,kWmiTagPdevSetHwModeResp,&size);
         if(p&&size>=16){uint32_t values[]={wmiGet(p,0),wmiGet(p,1),wmiGet(p,2),wmiGet(p,3)};diag_line("MODE_REPLY pdev/status/configured/mappings",values,4);}

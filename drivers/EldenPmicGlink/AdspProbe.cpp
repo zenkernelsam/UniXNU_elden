@@ -50,6 +50,9 @@ volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];
 // Shared SM8750 DRV2 lease also used by the canonical A830 platform.
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
 __attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;
+__attribute__((weak)) volatile uint32_t sm8750_scm_owner;
+__attribute__((weak)) volatile uint32_t elden_mm_votes_owner;
+__attribute__((weak)) volatile uint32_t elden_mm_votes[32];
 int elden_recovery_armed(void);
 extern volatile int native_owner_data_status;
 extern volatile int elden_init_exec_accepted;

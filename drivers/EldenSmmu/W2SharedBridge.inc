@@ -45,6 +45,14 @@ struct W2SharedState {
     int error = 0;
 };
 
+extern "C" int elden_smmu_bt_dma_ready(void);
+extern "C" uint32_t elden_smmu_bt_dma_slot(void);
+extern "C" uint32_t elden_smmu_bt_dma_diag(void);
+extern "C" int elden_bt_dma_boot_requested(void) {
+    uint32_t v = 1u;
+    (void)PE_parse_boot_argn("elden-bt-dma", &v, sizeof(v));
+    return v != 0u ? 1 : 0;
+}
 static W2SharedState *gW2Shared = nullptr;
 
 static int w2_same(void *v, uint64_t owner, uint64_t epoch) {
@@ -61,6 +69,19 @@ static int w2_admit(void *v, uint64_t owner, uint64_t epoch, int cleanup) {
     if (!cleanup) {
         if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) return -11;
         if (!__atomic_load_n(&w->committed, __ATOMIC_ACQUIRE) && !elden_wifi_smmu_early_guard()) return -11;
+    }
+    return 0;
+}
+
+extern "C" int elden_smmu_w2_sensor_owner_info(EldenSensorNativeMemory **mem_out, EldenSmmuNativeStatus *status_out, uint64_t *owner_out, uint64_t *epoch_out) {
+    W2SharedState *w = __atomic_load_n(&gW2Shared, __ATOMIC_ACQUIRE);
+    if (!w || !__atomic_load_n(&w->committed, __ATOMIC_ACQUIRE) || !w->native || !w->sensor_mem) return -19;
+    if (mem_out) *mem_out = w->sensor_mem;
+    if (owner_out) *owner_out = (uint64_t)(uintptr_t)w->ctx;
+    if (epoch_out) *epoch_out = kW2Epoch;
+    if (status_out) {
+        int rc = elden_smmu_native_status(w->native, status_out);
+        if (rc) return rc;
     }
     return 0;
 }
@@ -364,7 +385,13 @@ static int initialize_w2_shared(Context *c) {
 
     c->stage = 5;
     rc = elden_smmu_shared_commit(w->shared, owner, kW2Epoch);
-    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u\n", rc, (eca == 1) ? 6u : 5u);
+    EldenSmmuNativeStatus ns = {};
+    (void)elden_smmu_native_status(w->native, &ns);
+    EldenSmmuAdspBypassStatus adsp = {};
+    (void)elden_smmu_shared_adsp_status(w->shared, &adsp);
+    log("\nELDEN_SMMU_SHARED commit rc=%d routes=%u adsp_bypass=%u/4 bt_dma=%u(slot=%u) bt_diag=0x%x fail_mask=0x%x adsp_rc=%d last_off=0x%x last_val=0x%x\n",
+        rc, ns.shared.route_count, adsp.ok, elden_smmu_bt_dma_ready(), elden_smmu_bt_dma_slot(), elden_smmu_bt_dma_diag(), adsp.fail_mask,
+        adsp.error, ns.shared.last_offset, ns.shared.last_value);
     if (rc) { w->error = rc; return rc; }
 
     rc = elden_smmu_peripheral_activate(&w->peripheral, owner, kW2Epoch);
@@ -376,7 +403,6 @@ static int initialize_w2_shared(Context *c) {
 #endif
     if (rc) { w->error = rc; return rc; }
 
-    EldenSmmuNativeStatus ns = {};
     (void)elden_smmu_native_status(w->native, &ns);
     __atomic_store_n(&w->committed, 1u, __ATOMIC_RELEASE);
     c->domain.translation_mode = ns.shared.translation_mode;

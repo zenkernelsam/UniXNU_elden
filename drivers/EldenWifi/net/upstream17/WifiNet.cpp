@@ -528,7 +528,7 @@ void log_busy() {
 // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
 void trafficLog(void *, wait_result_t) {
   for (unsigned second = 1;; ++second) {
-    IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
+    IOSleep(1000); /* GUARDRAIL_ALLOW: background 1s status-logging thread, non-hotpath */ nw_wifi_status st; nw_wifi_status_get(&st);
     if (st.state != NW_STA_UP) continue;
     check_input(); if (second % 10 == 0) log_traffic();
   }
@@ -546,7 +546,7 @@ void autoJoin(void *, wait_result_t) {
   const bool hasPsk = psk[0] != 0; const size_t sl = strlen(ssid), pl = strlen(psk);
   log(6, "wifi-net: auto join of a network with a %zu byte name and a %zu byte key", sl, pl);
   for (unsigned round = 0; round < 40; ++round) {
-    IOSleep(3000);
+    IOSleep(3000); /* GUARDRAIL_ALLOW: background 3s auto-join thread, non-hotpath */
     log_busy();
     if (gUserJoin) { log(6, "wifi-net: auto join stops: the wireless daemon took over"); break; }
     nw_wifi_status st; nw_wifi_status_get(&st);
@@ -578,7 +578,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   // interface's own input thread.
   ifnet_t ifp = nullptr; errno_t e = ifnet_allocate_extended(&p, &ifp);
   if (e || !ifp) { log(3, "wifi-net: ifnet allocation failed: %d", e); return; }
-  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff); ifnet_set_baudrate(ifp, 54000000ULL);
+  ifnet_set_mtu(ifp, 1500); ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_ALLMULTI, 0xffff); ifnet_set_baudrate(ifp, 54000000ULL);
   ifnet_set_hdrlen(ifp, 14); ifnet_set_addrlen(ifp, 6); ifnet_set_eflags(ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
   e = ifnet_attach(ifp, nullptr);
   if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }

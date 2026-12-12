@@ -6,6 +6,9 @@
 #include <libkern/c++/OSSymbol.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <IOKit/IOLib.h>
+#include "PsciIdle.h"
+#include "EldenLlccIsland.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -18,6 +21,7 @@ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), 
 extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
 extern "C" kern_return_t thread_terminate (thread_t);
+extern "C" void thread_set_thread_name (thread_t, const char *);
 
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
@@ -41,6 +45,17 @@ volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr
 // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
 volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
 volatile int32_t armcpu_smp_psci_rc[8];
+// elden-psci-idle status: 0 not configured/off, 1 probing/self-test, 2 active, 3 failed/fused-off.
+volatile uint32_t armcpu_idle_state = 0;
+// Phase L3-A LLCC ISLAND1 (SCID 12) state: 0 off, 1 already_reserved, 2 programmed, 3 refused/blocked.
+volatile uint32_t armcpu_l3_llcc_state = 0, armcpu_l3_llcc_blocked = 0;
+// Phase L3-0 TZ-safe probe state: 0 off, 1 armed/waiting_cdc, 2 done, 3 no_thread.
+volatile uint32_t armcpu_l3_probe_state = 0;
+int elden_recovery_rpc_ready (void) __attribute__ ((weak_import));
+// Phase L3-B empty-set DRV2 + timed s2idle + apps-pc (0x0200c354) state (default off, 7-gate TZ-Safe).
+volatile uint32_t armcpu_l3b_mode = 0, armcpu_l3b_stale = 0, armcpu_l3b_cycles = 0;
+volatile int32_t armcpu_l3_gpi_dma_active = 0;
+volatile uint32_t elden_gpi_dma_active __attribute__ ((weak)) = 0u;
 }
 
 #define ARMCPU_SMP_SLOTS 8
@@ -93,6 +108,10 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
 
 static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static volatile uint32_t gSpiIpiConfigLock = 0;
+static volatile uint32_t gSpiIpiLevelMask = 0;
+
+static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask);
 
 static uint32_t read32 (uintptr_t base, unsigned offset)
 {
@@ -109,14 +128,29 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
 // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
 static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
 {
-  const uint32_t id = kIpiSpiBase + core;
-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
-  write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+  const uint32_t id = kIpiSpiBase + (core & 7);
+  const uint32_t word = (id / 32) * 4;
+  const uint32_t bit = 1U << (id % 32);
+  const uint32_t cfgOffset = 0xc00 + (id / 16) * 4;
+  const uint32_t edgeBit = 2U << ((id % 16) * 2);
+
+  while (__atomic_exchange_n (&gSpiIpiConfigLock, 1U, __ATOMIC_ACQUIRE) != 0) {
+    __asm__ volatile ("yield" ::: "memory");
+  }
+  write32 (dist, 0x180 + word, bit);
+  (void) waitClear (dist, 0, 1U << 31);
+  write32 (dist, 0x280 + word, bit);
+  write32 (dist, 0x80 + word, read32 (dist, 0x80 + word) | bit);
+  write32 (dist, cfgOffset, read32 (dist, cfgOffset) | edgeBit);
+  *reinterpret_cast<volatile uint8_t *> (dist + 0x400 + id) = 0x80;
   *reinterpret_cast<volatile uint64_t *>(dist + 0x6000 + 8ULL * id) = aff & 0xff00ffffffULL;
   __asm__ volatile ("dsb sy" ::: "memory");
-  write32 (dist, 0x100 + (id / 32) * 4, 1U << (id % 32));
+  if ((read32 (dist, cfgOffset) & edgeBit) == 0) {
+    __atomic_fetch_or (&gSpiIpiLevelMask, 1U << (core & 7), __ATOMIC_RELEASE);
+  }
+  write32 (dist, 0x100 + word, bit);
   __asm__ volatile ("dsb sy" ::: "memory");
+  __atomic_store_n (&gSpiIpiConfigLock, 0U, __ATOMIC_RELEASE);
 }
 
 static void spiIpiSend (uintptr_t dist, uint32_t core)
@@ -370,6 +404,622 @@ void ArmCpu::enableGic (void)
 }
 
 
+// elden-psci-idle: XNU CPU idle via SM8750 PSCI CPU_SUSPEND retention states (c4=0x00000004, cl5=0x01000054;
+// apps-pc=0x0200c354 is never requested). Promoted to kModeCluster (c4+cl5, 0 B boot-args delta) in Wave 44-Sprint 1
+// with elden_psci_inhibit_cl5(+1/-1) guarding the 8 Mbps no-dma BT UART firmware download window;
+// elden-psci-idle=0 disables (WFI), elden-psci-idle=1 forces c4-only.
+static bool psciConduit (bool *hvc);
+namespace {
+constexpr uint32_t kDefaultIdleMode = psciidle::kModeCluster;
+psciidle::Control gIdle;
+bool gIdleHvc = false;
+uint32_t gIdleLogSeconds = 30;
+// File-scope BSS buffers keep every function strictly under -fwarn-stack-size=512:
+// gIdleBootLine is used sequentially on the boot CPU before idleThread starts;
+// gIdleSnapThen/gIdleSnapNow/gIdleThreadLine are owned exclusively by the singleton idleThread.
+char gIdleBootLine[256];
+char gIdleThreadLine[256];
+psciidle::Snapshot gIdleSnapThen, gIdleSnapNow;
+
+int64_t idleCall (void *, uint64_t function, uint64_t a, uint64_t b, uint64_t c)
+{
+  register uint64_t x0 __asm__ ("x0") = function;
+  register uint64_t x1 __asm__ ("x1") = a;
+  register uint64_t x2 __asm__ ("x2") = b;
+  register uint64_t x3 __asm__ ("x3") = c;
+  if (gIdleHvc) {
+    __asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  } else {
+    __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :
+                      : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+  }
+  return static_cast<int64_t> (x0);
+}
+
+uint64_t idleNow (void *)
+{
+  uint64_t value;
+  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (value) :: "memory");
+  return value;
+}
+
+const psciidle::Io gIdleIo = {nullptr, idleCall, idleNow};
+
+void idleLog (const char *text)
+{
+  kprintf ("ELDEN_PSCI_IDLE %s\n", text);
+}
+
+// XNU processor_idle hook (osfmk/arm64/cpu.c cpu_idle / cpu_idle_exit), IRQ/FIQ masked on the idle CPU.
+void idleNotify (cpu_id_t, boolean_t enter, uint64_t *)
+{
+  if (!psciidle::running (&gIdle)) { return; }
+  uint64_t mpidr;
+  __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+  if (!enter) {
+    psciidle::exitIdle (&gIdle, mpidr, idleNow (nullptr));
+    return;
+  }
+  uint64_t ctl, cval;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (ctl), "=r" (cval));
+  psciidle::enterIdle (&gIdle, gIdleIo, mpidr, ctl, cval, idleNow (nullptr));
+}
+
+void idleNoteCpu (uint32_t logical, uint64_t mpidr)
+{
+  psciidle::noteCpu (&gIdle, logical, mpidr);
+}
+
+processor_idle_t idleConfigure (bool skipGic)
+{
+  unsigned mode = kDefaultIdleMode, c4Us = 0, clUs = 0, logSeconds = 30, screenOnCl5 = 0;
+  PE_parse_boot_argn ("elden-psci-idle", &mode, sizeof (mode));
+  if (mode == psciidle::kModeOff) { return nullptr; }
+  PE_parse_boot_argn ("elden-psci-idle-c4-us", &c4Us, sizeof (c4Us));
+  PE_parse_boot_argn ("elden-psci-idle-cl-us", &clUs, sizeof (clUs));
+  PE_parse_boot_argn ("elden-psci-idle-log", &logSeconds, sizeof (logSeconds));
+  PE_parse_boot_argn ("elden-psci-screenon-cl5", &screenOnCl5, sizeof (screenOnCl5));
+  gIdleLogSeconds = logSeconds > 3600 ? 3600 : logSeconds;
+  uint64_t hz;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
+  if (skipGic || !psciidle::configure (&gIdle, mode, hz, c4Us, clUs, screenOnCl5 != 0)) {
+    gIdle.mode = psciidle::kModeOff;
+    armcpu_idle_state = 3;
+    idleLog (skipGic ? "idle: off: armcpu-skip-gic" : "idle: off: elden-psci-idle must be 0, 1, or 2");
+    return nullptr;
+  }
+  return &idleNotify;
+}
+
+processor_idle_t idleHook (void)
+{
+  return gIdle.mode != psciidle::kModeOff ? &idleNotify : nullptr;
+}
+
+void idleOff (void)
+{
+  psciidle::Text t = psciidle::text (gIdleBootLine, sizeof (gIdleBootLine));
+  psciidle::put (&t, "idle: off: ");
+  psciidle::put (&t, gIdle.reason != nullptr ? gIdle.reason : "c4 not usable");
+  idleLog (gIdleBootLine);
+  armcpu_idle_state = 3;
+}
+
+__attribute__((noinline)) bool idleSelfTest (unsigned state, uint32_t us)
+{
+  if (state >= psciidle::kStates || psciidle::kState[state].param == psciidle::kAppsPcParam) { return false; }
+  psciidle::Text t = psciidle::text (gIdleBootLine, sizeof (gIdleBootLine));
+  psciidle::put (&t, "idle: self-test ");
+  psciidle::put (&t, psciidle::kState[state].name);
+  psciidle::put (&t, ' ');
+  psciidle::putHex (&t, psciidle::kState[state].param);
+  psciidle::put (&t, " with the timer in ");
+  psciidle::putDec (&t, us);
+  psciidle::put (&t, " us");
+  idleLog (gIdleBootLine);
+  const boolean_t enabled = ml_set_interrupts_enabled (FALSE);
+  uint64_t ctl, cval;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (ctl), "=r" (cval));
+  const uint64_t start = idleNow (nullptr);
+  uint64_t deadline = start + psciidle::ticks (gIdle.hz, us);
+  if ((ctl & 3) == 1 && cval < deadline) { deadline = cval; }
+  const uint64_t on = 1;
+  __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (deadline), "r" (on) : "memory");
+  const int32_t rc = psciidle::result32 (idleCall (nullptr, psciidle::kCpuSuspend64, psciidle::kState[state].param, 0, 0));
+  const uint64_t end = idleNow (nullptr);
+  __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (cval), "r" (ctl) : "memory");
+  ml_set_interrupts_enabled (enabled);
+  const bool ok = psciidle::selfTest (&gIdle, state, rc, start, deadline, end);
+  psciidle::selfTestLine (&gIdle, state, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  return ok;
+}
+
+void idleThread (void *, wait_result_t)
+{
+  thread_set_thread_name (current_thread (), "elden-psci-idle");
+  psciidle::snapshot (&gIdle, &gIdleIo, idleNow (nullptr), &gIdleSnapThen);
+  for (;;) {
+    IOSleep (gIdleLogSeconds * 1000);
+    psciidle::snapshot (&gIdle, &gIdleIo, idleNow (nullptr), &gIdleSnapNow);
+    psciidle::periodLine (&gIdle, &gIdleSnapThen, &gIdleSnapNow, gIdleThreadLine, sizeof (gIdleThreadLine));
+    idleLog (gIdleThreadLine);
+    gIdleSnapThen = gIdleSnapNow;
+    if (!psciidle::running (&gIdle)) { armcpu_idle_state = 3; break; }
+  }
+  thread_terminate (current_thread ());
+}
+
+void idleStart (void)
+{
+  if (gIdle.mode == psciidle::kModeOff) { return; }
+  armcpu_idle_state = 1;
+  bool hvc = false;
+  if (!psciConduit (&hvc)) {
+    psciidle::fail (&gIdle, "no /psci method");
+    idleOff ();
+    return;
+  }
+  gIdleHvc = hvc;
+  idleLog (hvc ? "idle: probing PSCI over HVC" : "idle: probing PSCI over SMC");
+  unsigned appsPcMode = 0;
+  PE_parse_boot_argn ("elden-l3-apps-pc", &appsPcMode, sizeof (appsPcMode));
+  const bool probed = psciidle::probe (&gIdle, gIdleIo, appsPcMode != 0u);
+  psciidle::factsLine (&gIdle, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  if (!probed) { idleOff (); return; }
+  if (!idleSelfTest (psciidle::kC4, 2000)) { idleOff (); return; }
+  if (psciidle::usable (&gIdle, psciidle::kCl5)) { idleSelfTest (psciidle::kCl5, 12000); }
+  if (!psciidle::start (&gIdle)) { idleOff (); return; }
+  armcpu_idle_state = 2;
+  psciidle::configLine (&gIdle, gIdleBootLine, sizeof (gIdleBootLine));
+  idleLog (gIdleBootLine);
+  if (gIdleLogSeconds == 0) { return; }
+  thread_t thread;
+  if (kernel_thread_start (&idleThread, nullptr, &thread) != KERN_SUCCESS) { idleLog ("idle: no log thread"); return; }
+  thread_deallocate (thread);
+}
+
+// Wave 47 Pack #28: Phase L3-0 TZ-safe read-only probe (deferred post-CDC, 0 MMIO writes,
+// 0 raw EL1 LLCC MMIO). Split sub-modes: elden-l3-probe=1 (AOP 0x0c3f0048), =2 (AOP+DRV2),
+// =3 (DRV2 0x16520000). Both flags default to 0 (+0 B boot-args). Never touches kDefaultIdleMode
+// or calls PSCI apps-pc (0x0200c354).
+struct L3MmioWindow {
+  OSSharedPtr<IOMemoryDescriptor> desc;
+  OSSharedPtr<IOMemoryMap> map;
+  uintptr_t va;
+  uint32_t size;
+  bool writable;
+
+  bool open (uint64_t phys, uint32_t bytes, IODirection dir)
+  {
+    va = 0;
+    size = 0;
+    writable = (dir == kIODirectionInOut) || (dir == kIODirectionOut);
+    desc = OSSharedPtr<IOMemoryDescriptor> (
+        IOMemoryDescriptor::withPhysicalAddress (static_cast<IOPhysicalAddress> (phys), bytes, dir), OSNoRetain);
+    if (!desc) { return false; }
+    map = OSSharedPtr<IOMemoryMap> (desc->map (kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    if (!map) {
+      desc.reset ();
+      return false;
+    }
+    va = static_cast<uintptr_t> (map->getVirtualAddress ());
+    size = bytes;
+    return va != 0;
+  }
+
+  uint32_t rd32 (uint32_t off) const
+  {
+    return *reinterpret_cast<const volatile uint32_t *> (va + off);
+  }
+
+  void wr32 (uint32_t off, uint32_t val) const
+  {
+    if (!writable || (va == 0) || (off + sizeof (uint32_t) > size)) { return; }
+    *reinterpret_cast<volatile uint32_t *> (va + off) = val;
+  }
+};
+
+__attribute__ ((noinline))
+static void l3ProbeDrv2ReadOnly (void)
+{
+  L3MmioWindow win = {};
+  if (!win.open (eldenl3::kDrv2Base, eldenl3::kDrv2MapSize, kIODirectionIn)) {
+    kprintf ("ELDEN_L3_PROBE drv2 ok=0 map_fail\n");
+    return;
+  }
+  const uint32_t id = win.rd32 (eldenl3::kDrv2RscId);
+  const uint32_t solver = win.rd32 (eldenl3::kDrv2SolverCfg);
+  const uint32_t cfg = win.rd32 (eldenl3::kDrv2PrntChldCfg);
+  const uint32_t irqEn = win.rd32 (eldenl3::kDrv2IrqEnable);
+  const uint32_t irqSt = win.rd32 (eldenl3::kDrv2IrqStatus);
+  kprintf ("ELDEN_L3_PROBE drv2 ok=1 id=0x%08x(v%u.%u) solver=0x%08x(hw=%u) "
+           "cfg=0x%08x(tcs=%u,ncmd=%u) irq_en=0x%08x irq_st=0x%08x\n",
+           id, (id >> 16) & 0xffu, (id >> 8) & 0xffu,
+           solver, (solver >> 24) & 1u,
+           cfg, (cfg >> 12) & 0x3fu, (cfg >> 27) & 0x1fu,
+           irqEn, irqSt);
+  for (uint32_t t = 0; t < eldenl3::kDrv2ProbeTcsCount; ++t) {
+    const uint32_t base = eldenl3::kDrv2TcsBase + t * eldenl3::kDrv2TcsStride;
+    kprintf ("ELDEN_L3_PROBE drv2 tcs%u ctl=0x%08x st=0x%08x en=0x%08x\n",
+             t, win.rd32 (base + eldenl3::kDrv2TcsControl),
+             win.rd32 (base + eldenl3::kDrv2TcsStatus),
+             win.rd32 (base + eldenl3::kDrv2TcsCmdEnable));
+  }
+}
+
+__attribute__ ((noinline))
+static void l3ProbeAopReadOnly (void)
+{
+  L3MmioWindow win = {};
+  if (!win.open (eldenl3::kAopSramBase, eldenl3::kAopMapSize, kIODirectionIn)) {
+    kprintf ("ELDEN_L3_PROBE aop ok=0 map_fail\n");
+    return;
+  }
+  for (uint32_t i = 0; i < eldenl3::kAopRecordCount; ++i) {
+    const uint32_t off = eldenl3::kAopStatsOffset + i * eldenl3::kAopRecordStride;
+    const uint32_t st = win.rd32 (off + 0x00u);
+    const uint32_t cnt = win.rd32 (off + 0x04u);
+    const uint64_t ent = static_cast<uint64_t> (win.rd32 (off + 0x08u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x0cu)) << 32);
+    const uint64_t ext = static_cast<uint64_t> (win.rd32 (off + 0x10u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x14u)) << 32);
+    const uint64_t acc = static_cast<uint64_t> (win.rd32 (off + 0x18u)) |
+                         (static_cast<uint64_t> (win.rd32 (off + 0x1cu)) << 32);
+    kprintf ("ELDEN_L3_PROBE aop[%u] type=%c%c%c%c(0x%08x) cnt=%u ent=0x%llx ext=0x%llx acc=0x%llx\n",
+             i,
+             eldenl3::sanitizeAscii (static_cast<uint8_t> (st & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 8) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 16) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((st >> 24) & 0xffu)),
+             st, cnt,
+             static_cast<unsigned long long> (ent),
+             static_cast<unsigned long long> (ext),
+             static_cast<unsigned long long> (acc));
+  }
+}
+
+static uint32_t gL3ProbeMode = 0u;
+static uint32_t gL3LlccRequested = 0u;
+
+__attribute__ ((noinline))
+static void l3ProbeThread (void *, wait_result_t)
+{
+  thread_set_thread_name (current_thread (), "elden-l3-probe");
+  uint32_t waitedMs = 0u;
+  bool cdcReady = false;
+  if (elden_recovery_rpc_ready != nullptr) {
+    while (waitedMs < eldenl3::kProbeWaitMaxMs) {
+      if (elden_recovery_rpc_ready () != 0) {
+        cdcReady = true;
+        break;
+      }
+      IOSleep (eldenl3::kProbeWaitStepMs);
+      waitedMs += eldenl3::kProbeWaitStepMs;
+    }
+    if (cdcReady) {
+      IOSleep (eldenl3::kProbePostCdcSettleMs);
+      waitedMs += eldenl3::kProbePostCdcSettleMs;
+    }
+  } else {
+    IOSleep (eldenl3::kProbeFallbackDelayMs);
+    waitedMs = eldenl3::kProbeFallbackDelayMs;
+  }
+  const uint32_t mode = gL3ProbeMode;
+  const bool wantAop = eldenl3::probeWantsAop (mode);
+  const bool wantDrv2 = eldenl3::probeWantsDrv2 (mode);
+  kprintf ("ELDEN_L3_PROBE start mode=%u(%s) cdc_ready=%u waited_ms=%u llcc_raw_mmio=disabled\n",
+           mode, eldenl3::probeModeName (mode), cdcReady ? 1u : 0u, waitedMs);
+  if (wantAop) {
+    l3ProbeAopReadOnly ();
+  }
+  if (wantDrv2) {
+    l3ProbeDrv2ReadOnly ();
+  }
+  if (gL3LlccRequested != 0u) {
+    armcpu_l3_llcc_state = 3u;
+    armcpu_l3_llcc_blocked = 1u;
+    kprintf ("ELDEN_L3_LLCC outcome=refused_tz_xpu writes=0 llcc_blocked=1 "
+             "reason=tb322fc_retail_el1_mmio_blocked\n");
+  }
+  kprintf ("ELDEN_L3_PROBE done mode=%u aop=%u drv2=%u llcc_mmio=0\n",
+           mode, wantAop ? 1u : 0u, wantDrv2 ? 1u : 0u);
+  armcpu_l3_probe_state = 2u;
+}
+
+__attribute__ ((noinline))
+static void l3ProbeAndLlccStart (void)
+{
+  unsigned probeFlag = 0, llccFlag = 0;
+  PE_parse_boot_argn ("elden-l3-probe", &probeFlag, sizeof (probeFlag));
+  PE_parse_boot_argn ("elden-l3-llcc", &llccFlag, sizeof (llccFlag));
+  if ((probeFlag == 0u) && (llccFlag == 0u)) { return; }
+  gL3ProbeMode = probeFlag;
+  gL3LlccRequested = (llccFlag != 0u) ? 1u : 0u;
+  armcpu_l3_probe_state = 1u;
+  thread_t thread = nullptr;
+  if (kernel_thread_start (&l3ProbeThread, nullptr, &thread) != KERN_SUCCESS) {
+    armcpu_l3_probe_state = 3u;
+    kprintf ("ELDEN_L3_PROBE deferred_thread_failed mode=%u\n", gL3ProbeMode);
+    return;
+  }
+  thread_deallocate (thread);
+}
+
+// Wave 47 Pack #37: Phase L3-B Empty-Set DRV2 SLEEP/WAKE TCS + timed s2idle + apps-pc (0x0200c354).
+// 7-Gate TZ-Safe (0 raw EL1 LLCC MMIO; never depends on elden-l3-llcc=1) + 64 B AOP stride.
+// Strictly default OFF (elden-l3-apps-pc=0, +0 B boot-args). Does NOT alter ADT sleep-disabled=1,
+// kDefaultIdleMode, UCSI, PMIC, or DDR/CX/MX active votes (100% DPU Video Mode safe).
+// All large POD structs are static singleton globals (0 C++ constructors -> 0 __mod_init_func; stack <= 128 B).
+static eldenl3::AopSnapshot gL3bAopBefore, gL3bAopAfter;
+static eldenl3::L3bFlushResult gL3bFlushPre, gL3bFlushPost;
+static uint32_t gL3bSec = 30u, gL3bCycles = 3u, gL3bDelaySec = 60u, gL3bWdtTest = 0u;
+
+struct L3bDrv2Ctx {
+  const L3MmioWindow *win;
+  uint64_t pauseTicks;
+};
+
+static uint32_t l3bDrv2Read (void *ctxPtr, uint32_t off)
+{
+  return static_cast<const L3bDrv2Ctx *> (ctxPtr)->win->rd32 (off);
+}
+
+static void l3bDrv2Write (void *ctxPtr, uint32_t off, uint32_t val)
+{
+  static_cast<const L3bDrv2Ctx *> (ctxPtr)->win->wr32 (off, val);
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void l3bDrv2Pause (void *ctxPtr)
+{
+  const uint64_t ticks = static_cast<const L3bDrv2Ctx *> (ctxPtr)->pauseTicks;
+  const uint64_t until = idleNow (nullptr) + ticks;
+  while (idleNow (nullptr) < until) {
+  }
+}
+
+__attribute__ ((noinline))
+static void l3bReadAopSnapshot (eldenl3::AopSnapshot *out)
+{
+  *out = {};
+  L3MmioWindow win = {};
+  if (!win.open (eldenl3::kAopSramBase, eldenl3::kAopMapSize, kIODirectionIn)) { return; }
+  for (uint32_t i = 0; i < eldenl3::kAopRecordCount; ++i) {
+    const uint32_t off = eldenl3::kAopStatsOffset + i * eldenl3::kAopRecordStride;
+    eldenl3::AopStatRecord &rec = out->rec[i];
+    rec.statType = win.rd32 (off + 0x00u);
+    rec.count = win.rd32 (off + 0x04u);
+    rec.lastEntered = static_cast<uint64_t> (win.rd32 (off + 0x08u)) |
+                      (static_cast<uint64_t> (win.rd32 (off + 0x0cu)) << 32);
+    rec.lastExited = static_cast<uint64_t> (win.rd32 (off + 0x10u)) |
+                     (static_cast<uint64_t> (win.rd32 (off + 0x14u)) << 32);
+    rec.accumulated = static_cast<uint64_t> (win.rd32 (off + 0x18u)) |
+                      (static_cast<uint64_t> (win.rd32 (off + 0x1cu)) << 32);
+  }
+  out->ok = true;
+}
+
+static int32_t l3bGpiDmaCount (void)
+{
+  int32_t total = __atomic_load_n (&armcpu_l3_gpi_dma_active, __ATOMIC_ACQUIRE);
+  if (&elden_gpi_dma_active != nullptr) {
+    total += static_cast<int32_t> (__atomic_load_n (&elden_gpi_dma_active, __ATOMIC_ACQUIRE));
+  }
+  return total;
+}
+
+__attribute__ ((noinline))
+static void l3bLogAopDelta (uint32_t cycleIdx)
+{
+  if (!gL3bAopBefore.ok || !gL3bAopAfter.ok) {
+    kprintf ("ELDEN_L3B_AOP cycle=%u ok=0\n", cycleIdx);
+    return;
+  }
+  for (uint32_t i = 0; i < eldenl3::kAopRecordCount; ++i) {
+    const eldenl3::AopStatRecord &b = gL3bAopBefore.rec[i];
+    const eldenl3::AopStatRecord &a = gL3bAopAfter.rec[i];
+    const eldenl3::AopDelta d = eldenl3::computeAopDelta (b, a);
+    kprintf ("ELDEN_L3B_AOP cycle=%u idx=%u type=%c%c%c%c cnt=%u->%u(+%u) dticks=%llu dus=%llu\n",
+             cycleIdx, i,
+             eldenl3::sanitizeAscii (static_cast<uint8_t> (d.statType & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((d.statType >> 8) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((d.statType >> 16) & 0xffu)),
+             eldenl3::sanitizeAscii (static_cast<uint8_t> ((d.statType >> 24) & 0xffu)),
+             b.count, a.count, d.dCount,
+             static_cast<unsigned long long> (d.dAccumTicks),
+             static_cast<unsigned long long> (d.dAccumUs));
+  }
+}
+
+__attribute__ ((noinline))
+static void l3bRunSingleCycle (uint32_t cycleIdx)
+{
+  // Pre-map DRV2 MMIO BEFORE masking IRQs (zero memory allocations in Freeze state; 0 raw EL1 LLCC MMIO).
+  L3MmioWindow drv2Win = {};
+  const bool drv2Mapped = drv2Win.open (eldenl3::kDrv2Base, eldenl3::kDrv2MapSize, kIODirectionInOut);
+
+  l3bReadAopSnapshot (&gL3bAopBefore);
+
+  const uint64_t hz = (gIdle.hz != 0ull) ? gIdle.hz : 19200000ull;
+  const uint64_t pauseTicks = (hz >= 1000000ull) ? (hz / 1000000ull) : 1ull;
+  L3bDrv2Ctx drv2Ctx = {&drv2Win, pauseTicks};
+  const eldenl3::Drv2Io drv2Io = {&drv2Ctx, l3bDrv2Read, l3bDrv2Write, l3bDrv2Pause};
+
+  uint64_t asked = 0, entered = 0, denied = 0, rejected = 0, cl5Fb = 0, appsTicks = 0;
+  bool disarmOk = true;
+
+  const boolean_t irqPrev = ml_set_interrupts_enabled (FALSE);
+
+  eldenl3::L3bGateInput gate = {};
+  gate.mode = __atomic_load_n (&armcpu_l3b_mode, __ATOMIC_ACQUIRE);
+  gate.stale = (__atomic_load_n (&armcpu_l3b_stale, __ATOMIC_ACQUIRE) != 0u);
+  gate.psciOk = gIdle.facts.probed && (gIdle.facts.suspend >= 0);
+  gate.osiActive = psciidle::osiReady (&gIdle);
+  gate.drv2Mapped = drv2Mapped;
+  gate.gpiDmaActive = l3bGpiDmaCount ();
+  gate.cl5Inhibit = psciidle::cl5InhibitCount (&gIdle);
+  gate.screenOff = psciidle::screenOff ();
+
+  const eldenl3::L3bGateReason preReason = eldenl3::prepareEmptyDrv2Sets (gate, drv2Io, &gL3bFlushPre);
+  if (preReason != eldenl3::kL3bOk) {
+    ml_set_interrupts_enabled (irqPrev);
+    kprintf ("ELDEN_L3B_GATE cycle=%u refused=%s(code=%u) osi=%u llcc_mmio=0 drv2=%u "
+             "solver=0x%08x busy=0x%x amc=0x%x foreign=0x%x gpi=%d inh=%d scr_off=%u\n",
+             cycleIdx, eldenl3::l3bGateName (preReason), static_cast<unsigned> (preReason),
+             gate.osiActive ? 1u : 0u, gate.drv2Mapped ? 1u : 0u,
+             gL3bFlushPre.solverCfg, gL3bFlushPre.busyMask, gL3bFlushPre.amcMask, gL3bFlushPre.foreignMask,
+             gate.gpiDmaActive, gate.cl5Inhibit, gate.screenOff ? 1u : 0u);
+    return;
+  }
+
+  // Save virtual timer state (same pattern as idleSelfTest), run bounded 1 s slices up to gL3bSec.
+  uint64_t savedCtl = 0, savedCval = 0;
+  __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (savedCtl), "=r" (savedCval));
+  const uint64_t startTicks = idleNow (nullptr);
+  const uint64_t endTicks = startTicks + static_cast<uint64_t> (gL3bSec) * hz;
+  const uint64_t sliceTicks = hz;
+  const uint64_t wdtPeriod = 5ull * hz;
+  uint64_t lastPet = startTicks;
+  uint32_t failRun = 0;
+
+  while (idleNow (nullptr) < endTicks) {
+    const uint64_t now = idleNow (nullptr);
+    if ((now - lastPet) >= wdtPeriod) {
+      if ((gL3bWdtTest == 0u) || (gL3bWdtTest != cycleIdx)) {
+        (void) idleCall (nullptr, eldenl3::kGunyahVdogPet, 0, 0, 0);
+      }
+      lastPet = now;
+    }
+    uint64_t nextWake = now + sliceTicks;
+    if (nextWake > endTicks) { nextWake = endTicks; }
+    const uint64_t timerOn = 1ull;
+    __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (nextWake), "r" (timerOn) : "memory");
+
+    const bool liveOk = (l3bGpiDmaCount () == 0) &&
+                        (psciidle::cl5InhibitCount (&gIdle) <= 0) &&
+                        psciidle::screenOff () &&
+                        (failRun < eldenl3::kAppsPcFailLimit);
+    if (liveOk) {
+      asked++;
+      const uint64_t t0 = idleNow (nullptr);
+      const int32_t rc = psciidle::result32 (idleCall (nullptr, psciidle::kCpuSuspend64, eldenl3::kAppsPcPowerState, 0, 0));
+      const uint64_t t1 = idleNow (nullptr);
+      if (rc == psciidle::kSuccess) {
+        entered++;
+        failRun = 0;
+        if (t1 >= t0) { appsTicks += (t1 - t0); }
+      } else if (rc == psciidle::kDenied) {
+        denied++;
+        failRun++;
+      } else {
+        rejected++;
+        failRun++;
+      }
+    } else {
+      cl5Fb++;
+      (void) idleCall (nullptr, psciidle::kCpuSuspend64, psciidle::kState[psciidle::kCl5].param, 0, 0);
+    }
+  }
+
+  __asm__ volatile ("msr cntv_cval_el0, %0\n\tmsr cntv_ctl_el0, %1\n\tisb" :: "r" (savedCval), "r" (savedCtl) : "memory");
+
+  // Immediately disarm TCS 3..6 CMD_ENABLE = 0 while STILL in IRQ-masked Freeze state.
+  gL3bFlushPost = {};
+  disarmOk = eldenl3::disarmDrv2SleepWake (drv2Io, &gL3bFlushPost);
+  if (!disarmOk) {
+    __atomic_store_n (&armcpu_l3b_stale, 1u, __ATOMIC_RELEASE);
+  }
+
+  ml_set_interrupts_enabled (irqPrev);
+
+  __atomic_add_fetch (&armcpu_l3b_cycles, 1u, __ATOMIC_ACQ_REL);
+  l3bReadAopSnapshot (&gL3bAopAfter);
+
+  kprintf ("ELDEN_L3B_S2IDLE cycle=%u/%u sec=%u asked=%llu entered=%llu denied=%llu rejected=%llu "
+           "cl5_fb=%llu ticks=%llu disarm_ok=%u stale=%u llcc_mmio=0\n",
+           cycleIdx, gL3bCycles, gL3bSec,
+           static_cast<unsigned long long> (asked),
+           static_cast<unsigned long long> (entered),
+           static_cast<unsigned long long> (denied),
+           static_cast<unsigned long long> (rejected),
+           static_cast<unsigned long long> (cl5Fb),
+           static_cast<unsigned long long> (appsTicks),
+           disarmOk ? 1u : 0u,
+           __atomic_load_n (&armcpu_l3b_stale, __ATOMIC_ACQUIRE));
+  l3bLogAopDelta (cycleIdx);
+}
+
+static void l3bS2idleThread (void *, wait_result_t)
+{
+  thread_set_thread_name (current_thread (), "elden-l3b-s2idle");
+  IOSleep (gL3bDelaySec * 1000u);
+  for (uint32_t c = 1u; c <= gL3bCycles; ++c) {
+    if (__atomic_load_n (&armcpu_l3b_stale, __ATOMIC_ACQUIRE) != 0u) {
+      kprintf ("ELDEN_L3B_S2IDLE cycle=%u skipped=stale_disarm\n", c);
+      break;
+    }
+    uint32_t waited = 0;
+    while (!psciidle::screenOff () && waited < 60u) {
+      IOSleep (1000u);
+      waited++;
+    }
+    l3bRunSingleCycle (c);
+    IOSleep (5000u);
+  }
+  thread_terminate (current_thread ());
+}
+
+__attribute__ ((noinline))
+static void l3bAppsPcStart (void)
+{
+  unsigned mode = 0, sec = 30u, cycles = 3u, delaySec = 60u, wdtTest = 0u;
+  PE_parse_boot_argn ("elden-l3-apps-pc", &mode, sizeof (mode));
+  if (mode == 0u) { return; }
+  PE_parse_boot_argn ("elden-l3-s2idle-sec", &sec, sizeof (sec));
+  PE_parse_boot_argn ("elden-l3-s2idle-cycles", &cycles, sizeof (cycles));
+  PE_parse_boot_argn ("elden-l3-s2idle-delay", &delaySec, sizeof (delaySec));
+  PE_parse_boot_argn ("elden-l3-wdt-test", &wdtTest, sizeof (wdtTest));
+  if (sec < 5u) { sec = 5u; } else if (sec > 120u) { sec = 120u; }
+  if (cycles < 1u) { cycles = 1u; } else if (cycles > 5u) { cycles = 5u; }
+  if (delaySec < 15u) { delaySec = 15u; } else if (delaySec > 180u) { delaySec = 180u; }
+  gL3bSec = sec;
+  gL3bCycles = cycles;
+  gL3bDelaySec = delaySec;
+  gL3bWdtTest = wdtTest;
+  __atomic_store_n (&armcpu_l3b_mode, mode, __ATOMIC_RELEASE);
+  kprintf ("ELDEN_L3B_INIT mode=%u sec=%u cycles=%u delay=%u wdt_test=%u osi=%u llcc_mmio=0\n",
+           mode, gL3bSec, gL3bCycles, gL3bDelaySec, gL3bWdtTest, psciidle::osiReady (&gIdle) ? 1u : 0u);
+  thread_t thread;
+  if (kernel_thread_start (&l3bS2idleThread, nullptr, &thread) != KERN_SUCCESS) {
+    kprintf ("ELDEN_L3B_INIT thread_start_failed\n");
+    return;
+  }
+  thread_deallocate (thread);
+}
+}  // namespace
+
+extern "C" void elden_psci_inhibit_cl5 (int delta)
+{
+  psciidle::inhibitCl5 (&gIdle, static_cast<int32_t> (delta));
+}
+
+extern "C" void elden_l3_gpi_dma_inhibit (int delta)
+{
+  if (delta > 0) {
+    __atomic_add_fetch (&armcpu_l3_gpi_dma_active, static_cast<int32_t> (delta), __ATOMIC_ACQ_REL);
+  } else if (delta < 0) {
+    int32_t cur = __atomic_load_n (&armcpu_l3_gpi_dma_active, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+      int32_t next = cur + static_cast<int32_t> (delta);
+      if (next < 0) { next = 0; }
+      if (__atomic_compare_exchange_n (&armcpu_l3_gpi_dma_active, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { break; }
+    }
+  }
+}
+
 bool ArmCpu::start (IOService *provider)
 {
   unsigned skip = 0;
@@ -389,6 +1039,7 @@ bool ArmCpu::start (IOService *provider)
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
   logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));
   secondary = logicalId != static_cast<uint32_t> (ml_get_boot_cpu_number ());
+  idleNoteCpu (logicalId, physical);
   if (secondary) {
     if (!IOCPU::start (provider)) { return false; }
     armcpu_smp_step[logicalId] = 1;
@@ -414,6 +1065,7 @@ bool ArmCpu::start (IOService *provider)
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
   info.cluster_type = ml_get_boot_cluster_type ();
+  info.processor_idle = idleConfigure (skipGic);
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
@@ -441,6 +1093,9 @@ bool ArmCpu::start (IOService *provider)
   }
   gController = controller;
   initCPU (true);
+  idleStart ();
+  l3ProbeAndLlccStart ();
+  l3bAppsPcStart ();
   registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
@@ -498,6 +1153,7 @@ bool ArmCpu::finishSecondary (void)
   info.log_id = logicalId;
   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
   info.cluster_type = ml_get_boot_cluster_type ();
+  info.processor_idle = idleHook ();
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
@@ -660,6 +1316,11 @@ void ArmCpu::interrupt (void)
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
     } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+      const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+      if ((__atomic_load_n (&gSpiIpiLevelMask, __ATOMIC_ACQUIRE) & (1U << (intid - kIpiSpiBase))) != 0) {
+        write32 (gDist, 0x280 + (intid / 32) * 4, 1U << (intid % 32));
+        __asm__ volatile ("dsb sy" ::: "memory");
+      }
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
       armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
       armcpu_irq_phase = 4;
@@ -902,4 +1563,20 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
     if (gSpi[slot].id == intid) { return gSpi[slot].count; }
   }
   return 0;
+}
+
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  if (gDist == 0 || intid < 32) { return kIOReturnNotReady; }
+  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+  if (intid >= interrupts) { return kIOReturnNotReady; }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool found = false;
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { found = true; }
+  }
+  if (!found) { return kIOReturnNotFound; }
+  write32 (gDist, (masked ? 0x180 : 0x100) + (intid / 32) * 4, 1U << (intid % 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
 }

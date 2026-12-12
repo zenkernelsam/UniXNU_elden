@@ -3,8 +3,13 @@
  * owner exception. Only our exact signed helper is admitted; MAC/signature
  * errors and subsequent executable-page checks are not changed. */
 extern int elden_bt_runtime_ready(void);
+extern int elden_reboot_in_progress(void) __attribute__((weak_import));
 static int elden_bt_owner_launch(proc_t p,struct image_params *imgp,int error,os_reason_t reason)
 {
+    if(elden_reboot_in_progress && elden_reboot_in_progress()){
+        printf("ELDEN_BT_OWNER_LAUNCH refused pid=%d reason=shutdown\n",p?proc_pid(p):-1);
+        return 0;
+    }
     if(!p || !imgp || strcmp(proc_best_name(p),"BlueTool") ||
        error!=EPERM || !reason || reason->osr_namespace!=OS_REASON_CODESIGNING ||
        reason->osr_code!=CODESIGNING_EXIT_REASON_LAUNCH_CONSTRAINT_VIOLATION ||

@@ -25,8 +25,22 @@ typedef struct {
     /* Serialize read/modify/write of the shared GCC vote with other users. */
     int (*gcc_lock)(void *,bool acquire);
 } EldenWcnUartIo;
+#define ELDEN_BT_DMA_RX_COUNT 4u
+#define ELDEN_BT_DMA_RX_SIZE 2048u
+#define ELDEN_BT_DMA_TX_SIZE 4096u
+typedef struct {
+    uint8_t *tx_va;uint64_t tx_pa;uint32_t tx_size;
+    uint8_t *rx_va[ELDEN_BT_DMA_RX_COUNT];uint64_t rx_pa[ELDEN_BT_DMA_RX_COUNT];uint32_t rx_size;
+    void (*cache_sync)(void *,uint8_t *va,size_t bytes,bool for_device,bool is_tx);
+    bool enabled;
+} EldenWcnUartDma;
 typedef struct {
     EldenWcnUartIo io;PbGeni engine;
+    EldenWcnUartDma dma;
+    unsigned dma_rx_head,dma_rx_ready,dma_rx_active;
+    unsigned dma_rx_len[ELDEN_BT_DMA_RX_COUNT],dma_rx_off;
+    unsigned dma_tx_count,dma_rx_count,dma_line_errors,dma_errors;
+    bool dma_active,dma_rx_busy;
     uint32_t vote,rcg[5],pin[4],configuration[40];
     uint32_t baud,level;
     unsigned stage,tx_bytes,rx_bytes,discarded_rx;
@@ -44,6 +58,8 @@ int elden_wcn_uart_baud(EldenWcnUart *,uint32_t baud);
 int elden_wcn_uart_flow(EldenWcnUart *,bool ready);
 int elden_wcn_uart_write(EldenWcnUart *,const uint8_t *,size_t,unsigned timeout_ms);
 int elden_wcn_uart_read(EldenWcnUart *,uint8_t *,size_t,size_t *bytes);
+bool elden_wcn_uart_is_idle(const EldenWcnUart *);
+void elden_wcn_uart_ensure_cgc(EldenWcnUart *);
 /* Requires the same physical owner to verify radio-stopped. Outstanding RX
  * can then be discarded explicitly; unknown SE state retains every resource. */
 int elden_wcn_uart_release(EldenWcnUart *);

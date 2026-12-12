@@ -29,9 +29,9 @@ EldenBtBootReply elden_bt_boot_reply(const char *message,const char *script,cons
         if(error)return (EldenBtBootReply){error,false};
     }
     if(!strcmp(script,"deepsleep")){
-        /* A verified stop needs no further physical action. Active-controller sleep is
-         * not implemented by the one-shot shutdown owner and must not pass. */
-        if(s->state==EldenBtBootStopped)return (EldenBtBootReply){0,identity};
+        /* Align with QcaBluetooth/userland/BlueTool.c: allow deepsleep in Ready or Stopped
+         * state so toggling Bluetooth OFF in Settings never triggers ENOTSUP -> SIGABRT. */
+        if(s->state==EldenBtBootStopped||s->state==EldenBtBootReady)return (EldenBtBootReply){0,identity};
         return (EldenBtBootReply){ENOTSUP,false};
     }
     if(s->state==EldenBtBootReady)return (EldenBtBootReply){identity?0:EPROTO,identity};

@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 10063b1..e1d3n04 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1916,6 +1916,13 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	bool corpse_source = false;
+ 	task_t task = proc_task(p);
+ 	switch_diag_proc_exit(p, rv);
++#if DEVELOPMENT || DEBUG
++	{
++		extern void elden_fault_proc_exit(int pid, unsigned signal) __attribute__((weak));
++		unsigned sig = (unsigned)(rv & 0x7f);
++		if (elden_fault_proc_exit && sig) elden_fault_proc_exit(proc_pid(p), sig);
++	}
++#endif
+ 
+ 
+ 

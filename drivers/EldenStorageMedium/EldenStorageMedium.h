@@ -19,5 +19,24 @@ static bool elden_storage_solid_state(IORegistryEntry *device){
     OSDictionary *result=OSDynamicCast(OSDictionary,check);
     OSString *value=result?OSDynamicCast(OSString,result->getObject("Medium Type")):nullptr;
     bool same=value&&value->isEqualTo("Solid State");
-    if(check)check->release();return same;
+    if(check)check->release();
+    if(!same)return false;
+    OSObject *oldProto=device->copyProperty("Protocol Characteristics",gIOServicePlane);
+    OSDictionary *priorProto=OSDynamicCast(OSDictionary,oldProto);
+    if(oldProto&&!priorProto){oldProto->release();return false;}
+    OSDictionary *proto=priorProto?OSDictionary::withDictionary(priorProto):OSDictionary::withCapacity(2);
+    if(oldProto)oldProto->release();
+    if(!proto)return false;
+    OSString *location=OSString::withCString("Internal");
+    OSString *interconnect=OSString::withCString("Virtual");
+    bool protoWritten=location&&interconnect&&proto->setObject("Physical Interconnect Location",location)&&
+        proto->setObject("Physical Interconnect",interconnect)&&device->setProperty("Protocol Characteristics",proto);
+    if(interconnect)interconnect->release();if(location)location->release();proto->release();
+    if(!protoWritten)return false;
+    OSObject *checkProto=device->copyProperty("Protocol Characteristics");
+    OSDictionary *resProto=OSDynamicCast(OSDictionary,checkProto);
+    OSString *locVal=resProto?OSDynamicCast(OSString,resProto->getObject("Physical Interconnect Location")):nullptr;
+    OSString *icVal=resProto?OSDynamicCast(OSString,resProto->getObject("Physical Interconnect")):nullptr;
+    bool protoSame=locVal&&locVal->isEqualTo("Internal")&&icVal&&icVal->isEqualTo("Virtual");
+    if(checkProto)checkProto->release();return protoSame;
 }

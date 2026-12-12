@@ -2,8 +2,12 @@
 // Elden lifecycle for catalog ShengHidInput: qualified keyboard/consumer source
 // and an independently enabled board digitizer. Physical SPI has its own owner.
 #include "OriginalHidDeviceABI.h"
+#include "EldenPhysButtonsV2.h"
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
@@ -26,8 +30,15 @@ IOService *native_hid_input_allocate(void);
 IOService *native_hid_touch_allocate(void);
 #endif
 void elden_preview_after_input(void) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 // Idle contact producer until the separate NT36536 driver is qualified.
 volatile uint32_t native_touch_seq,native_touch_count,native_touch_hid_reports;
+// Optional bus0/EE0 SPMI transaction gate shared with ADC, WCN and RTC.
+typedef void (*EldenButtonsSpmiDelay)(void *,unsigned);
+int elden_spmi_transaction_acquire(unsigned owner,void *context,EldenButtonsSpmiDelay delay) __attribute__((weak_import));
+int elden_spmi_transaction_release(unsigned owner,bool uncertain) __attribute__((weak_import));
+// [0] stage (0=off,1=mapped,2=running,<0=err), [1] pon_apid, [2] volup_apid, [3] polls, [4] reports, [5] stable_mask, [6] spmi_errors, [7] last_rc
+volatile int32_t elden_buttons_stats[8];
 volatile int native_touch_xs[12],native_touch_ys[12],native_touch_ids[12];
 }
 static IOService *active;
@@ -37,13 +48,24 @@ static unsigned touchReady;
 static OSObject *touchObject;
 static unsigned touchSinkGeneration;
 static unsigned digitizerPublished;
+static unsigned buttonBuiltInPublished;
 static unsigned hidStopRequested,guardRunning,tapPending,tapAttempted,swipeAttempted;
+static unsigned rpcTouchBudgetUsed;
+static const unsigned kEldenUiRpcMaxActions=48u;
+struct EldenUiRpcParams { unsigned x1,y1,x2,y2,used; bool isSwipe; };
+static EldenUiRpcParams rpcTouchParams;
 #endif
 static IOLock *sinkLock;
 static void (*touchSink)(void *);
 static void *touchContext;
 static void (*buttonSink)(void *,uint32_t);
 static void *buttonContext;
+static OSObject *buttonObject;
+static unsigned buttonStopRequested,buttonPollActive;
+static unsigned powerPending;
+static uint32_t wakeLastGen;
+static uint64_t wakeLastNs;
+static constexpr uint64_t kWakeCooldownNs=1500000000ULL;
 static unsigned attempted,ready,pending,events[8],lastDriver;
 static void say(const char *text){elden_usb_preview_line(text,(unsigned)strlen(text));}
 // Registration for later qualified board producers. The current virtual-only
@@ -61,8 +83,304 @@ extern "C" void native_touch_set_sink(void (*fn)(void *),void *context){
 #endif
 }
 extern "C" void native_buttons_set_sink(void (*fn)(void *,uint32_t),void *context){
-    if(!sinkLock)return;IOLockLock(sinkLock);buttonSink=fn;buttonContext=context;IOLockUnlock(sinkLock);
+    OSObject *owned=fn?static_cast<OSObject *>(context):nullptr;if(owned)owned->retain();
+    if(!sinkLock){if(owned)owned->release();return;}
+    IOLockLock(sinkLock);OSObject *old=buttonObject;buttonObject=owned;buttonSink=fn;buttonContext=context;IOLockUnlock(sinkLock);
+    if(old)old->release();
 }
+// Pure-scalar, read-only physical buttons poller for Lenovo Y700 Elden (TB322FC / SM8750).
+// Hardware wiring (elden-recovered-reference.dts + sm8750-lenovo-elden.dts + pmk8550.dtsi):
+//   - Power:       PMK8550 SID 0, pon_hlos@1300 (PPID 0x013), INT_RT_STS (0x10) bit 7 (active-high)
+//   - Volume Down: PMK8550 SID 0, pon_hlos@1300 (PPID 0x013), INT_RT_STS (0x10) bit 6 (active-high)
+//   - Volume Up:   PM8550  SID 1, pinctrl@8800 gpio6 -> 0x8d00 (PPID 0x18D), INT_RT_STS (0x10) bit 0 (active-low)
+// Maps ONLY SPMI v7.2 core/cnfg/obsrvr; chnls (0x0c500000) is never mapped. Zero PMIC writes.
+namespace {
+constexpr uint64_t kBtnSpmiCorePhys=0x0c400000ULL,kBtnSpmiCoreBytes=0x3000ULL;
+constexpr uint64_t kBtnSpmiCnfgPhys=0x0c42d000ULL,kBtnSpmiCnfgBytes=0x4000ULL;
+constexpr uint64_t kBtnSpmiObsPhys=0x0c440000ULL,kBtnSpmiObsBytes=0x8000ULL;
+constexpr uint32_t kBtnSpmiVersion=0x70020000u,kBtnSpmiApids=896u,kBtnSpmiEe=0u;
+constexpr uint32_t kBtnApidMapOff=0x2000u,kBtnObsStride=0x20u;
+constexpr uint32_t kBtnPonPpid=0x013u,kBtnVolUpPpid=0x18du;
+constexpr uint8_t kBtnRegRtSts=0x10u;
+constexpr uint8_t kBtnPonPwrBit=1u<<7,kBtnPonResinBit=1u<<6,kBtnGpioValBit=1u<<0;
+// Report 2 bits matching NativeHidInput.cpp pure 0x0C/0x01 Consumer Control descriptor.
+constexpr uint32_t kBtnReportPower=1u<<1,kBtnReportVolUp=1u<<2,kBtnReportVolDown=1u<<3;
+constexpr unsigned kBtnSpmiOwnerButtons=4u,kBtnSpmiOwnerRtcFallback=3u;
+constexpr unsigned kBtnPollMs=20u,kBtnDebounceTicks=2u,kBtnPowerPressDebounceTicks=3u,kBtnBurstMaxTransitions=20u,kBtnMaxConsecErrors=16u,kBtnMaxLogs=32u;
+constexpr uint64_t kBtnBurstWindowNs=1000000000ULL;
+struct EldenPhysicalButtons {
+    IOMemoryMap *coreMap,*cnfgMap,*obsMap;
+    volatile uint32_t *core,*cnfg,*obs;
+    IOWorkLoop *loop;
+    IOTimerEventSource *timer;
+    int ponApid,volUpApid;
+    uint32_t stableMask,candidateMask;
+    unsigned candidateTicks,consecErrors,logsEmitted;
+    uint64_t burstWindowNs;
+    unsigned burstCount;
+    bool seeded;
+};
+static EldenPhysicalButtons gPhysButtons;
+static EldenPhysBtnCoordState gPhysBtnCoord;
+static void btnDelayUs(void *,unsigned us){IODelay(us);}
+static uint32_t btnRead32(volatile uint32_t *base,uint32_t byteOff){
+    uint32_t v=base[byteOff/4u];
+    __asm__ volatile("dsb sy":::"memory");
+    return v;
+}
+static void btnWrite32(volatile uint32_t *base,uint32_t byteOff,uint32_t value){
+    __asm__ volatile("dsb sy":::"memory");
+    base[byteOff/4u]=value;
+    __asm__ volatile("dsb sy":::"memory");
+}
+static volatile uint32_t *btnMapWindow(uint64_t phys,uint64_t size,IOMemoryMap **outMap){
+    IODeviceMemory *mem=IODeviceMemory::withRange(phys,size);
+    IOMemoryMap *map=mem?mem->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+    if(mem)mem->release();
+    if(!map)return nullptr;
+    *outMap=map;
+    return reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+}
+static int btnFindApid(uint32_t ppid){
+    int found=-1;
+    for(uint32_t i=0;i<kBtnSpmiApids;++i){
+        uint32_t entry=btnRead32(gPhysButtons.core,kBtnApidMapOff+4u*i);
+        if(!entry||((entry>>8)&0xfffu)!=ppid)continue;
+        uint32_t owner=btnRead32(gPhysButtons.cnfg,4u*i)&7u;
+        if(found<0||owner==kBtnSpmiEe)found=(int)i;
+    }
+    return found;
+}
+static int btnSpmiObserverRead8(int apid,uint8_t reg,uint8_t *out){
+    if(!out||apid<0||(uint32_t)apid>=kBtnSpmiApids||reg!=kBtnRegRtSts||!gPhysButtons.obs)return -22;
+    unsigned gateOwner=0u;
+    if(&elden_spmi_transaction_acquire&&&elden_spmi_transaction_release){
+        int grc=elden_spmi_transaction_acquire(kBtnSpmiOwnerButtons,nullptr,btnDelayUs);
+        if(grc==-22){
+            gateOwner=kBtnSpmiOwnerRtcFallback;
+            grc=elden_spmi_transaction_acquire(gateOwner,nullptr,btnDelayUs);
+        }else{
+            gateOwner=kBtnSpmiOwnerButtons;
+        }
+        if(grc)return grc;
+    }
+    const uint32_t chOff=(uint32_t)apid*kBtnObsStride;
+    const uint32_t cmd=(1u<<27)|((uint32_t)reg<<4); // OP_EXT_READL, 1 byte
+    int rc=-110;
+    bool timedOut=true;
+    btnWrite32(gPhysButtons.obs,chOff+0x00u,cmd);
+    for(unsigned n=0;n<1000u;++n){
+        uint32_t st=btnRead32(gPhysButtons.obs,chOff+0x08u);
+        if(st&1u){
+            timedOut=false;
+            if(st&0xeu){rc=-5;break;}
+            *out=(uint8_t)(btnRead32(gPhysButtons.obs,chOff+0x18u)&0xffu);
+            rc=0;
+            break;
+        }
+        IODelay(1);
+    }
+    if(gateOwner){
+        int rel=elden_spmi_transaction_release(gateOwner,timedOut);
+        if(!rc&&rel)rc=rel;
+    }
+    return rc;
+}
+static void btnDispatch(uint32_t mask){
+    if(!sinkLock)return;
+    IOLockLock(sinkLock);
+    void (*fn)(void *,uint32_t)=buttonSink;
+    void *ctx=buttonContext;
+    OSObject *obj=buttonObject;
+    if(obj)obj->retain();
+    IOLockUnlock(sinkLock);
+    if(fn&&obj){
+        fn(ctx,mask&0xeu);
+        elden_buttons_stats[4]=elden_buttons_stats[4]+1;
+    }
+    if(obj)obj->release();
+}
+static void btnSetCoordMask(bool isVirt,uint32_t mask){
+    if(!sinkLock)return;
+    const uint32_t clean=mask&kEldenPhysBtnMaskValid;
+    IOLockLock(sinkLock);
+    if(isVirt)__atomic_store_n(&gPhysBtnCoord.virtMask,clean,__ATOMIC_RELEASE);
+    else __atomic_store_n(&gPhysBtnCoord.physMask,clean,__ATOMIC_RELEASE);
+    const uint32_t merged=elden_phys_btn_compute_merged(
+        __atomic_load_n(&gPhysBtnCoord.physMask,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&gPhysBtnCoord.virtMask,__ATOMIC_ACQUIRE));
+    if(merged==gPhysBtnCoord.lastDispatchedMask){
+        IOLockUnlock(sinkLock);
+        return;
+    }
+    gPhysBtnCoord.lastDispatchedMask=merged;
+    void (*fn)(void *,uint32_t)=buttonSink;
+    void *ctx=buttonContext;
+    OSObject *obj=buttonObject;
+    if(obj)obj->retain();
+    IOLockUnlock(sinkLock);
+    if(fn&&obj){
+        fn(ctx,merged);
+        elden_buttons_stats[4]=elden_buttons_stats[4]+1;
+        __atomic_fetch_add(&gPhysBtnCoord.mergedDispatches,1u,__ATOMIC_RELAXED);
+    }
+    if(obj)obj->release();
+}
+static void btnSetPhysMask(uint32_t mask){
+    if(__atomic_load_n(&gPhysBtnCoord.v2Enabled,__ATOMIC_ACQUIRE))btnSetCoordMask(false,mask);
+    else btnDispatch(mask);
+}
+static void btnSetVirtMask(uint32_t mask){
+    btnSetCoordMask(true,mask);
+}
+static int btnSampleRaw(uint32_t *outMask){
+    uint8_t pon=0u,gpio=0xffu;
+    int rc=btnSpmiObserverRead8(gPhysButtons.ponApid,kBtnRegRtSts,&pon);
+    if(rc)return rc;
+    uint32_t mask=0u;
+    if(pon&kBtnPonPwrBit)mask|=kBtnReportPower;
+    if(pon&kBtnPonResinBit)mask|=kBtnReportVolDown;
+    if(gPhysButtons.volUpApid>=0){
+        rc=btnSpmiObserverRead8(gPhysButtons.volUpApid,kBtnRegRtSts,&gpio);
+        if(rc)return rc;
+        if(!(gpio&kBtnGpioValBit))mask|=kBtnReportVolUp;
+    }
+    *outMask=mask;
+    return 0;
+}
+static void btnPollTick(OSObject *,IOTimerEventSource *sender){
+    const bool v2=(__atomic_load_n(&gPhysBtnCoord.v2Enabled,__ATOMIC_ACQUIRE)!=0u);
+    if(__atomic_load_n(&buttonStopRequested,__ATOMIC_ACQUIRE)){
+        if(gPhysButtons.stableMask){gPhysButtons.stableMask=0u;btnSetPhysMask(0u);}
+        __atomic_store_n(&buttonPollActive,0u,__ATOMIC_RELEASE);
+        return;
+    }
+    elden_buttons_stats[3]=elden_buttons_stats[3]+1;
+    uint32_t raw=0u;
+    int rc=btnSampleRaw(&raw);
+    if(rc){
+        elden_buttons_stats[6]=elden_buttons_stats[6]+1;
+        elden_buttons_stats[7]=rc;
+        gPhysButtons.consecErrors=gPhysButtons.consecErrors+1u;
+        gPhysButtons.candidateMask=gPhysButtons.stableMask;
+        gPhysButtons.candidateTicks=0u;
+        if(rc==-5||gPhysButtons.consecErrors>=kBtnMaxConsecErrors){
+            if(gPhysButtons.stableMask){gPhysButtons.stableMask=0u;btnSetPhysMask(0u);}
+            elden_buttons_stats[0]=-6;
+            __atomic_store_n(&buttonPollActive,0u,__ATOMIC_RELEASE);
+            char line[128];snprintf(line,sizeof(line),"\nELDEN_BUTTONS disabled rc=%d consec=%u\n",rc,gPhysButtons.consecErrors);say(line);
+            return;
+        }
+        sender->setTimeoutMS(kBtnPollMs);
+        return;
+    }
+    gPhysButtons.consecErrors=0u;
+    const uint32_t offState=(&elden_screen_off_state)?__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE):0u;
+    const bool screenOff=((offState&1u)!=0u);
+    if(!gPhysButtons.seeded){
+        gPhysButtons.seeded=true;
+        gPhysButtons.stableMask=raw;
+        gPhysButtons.candidateMask=raw;
+        gPhysButtons.candidateTicks=0u;
+        if(v2)__atomic_store_n(&gPhysBtnCoord.physMask,raw&kEldenPhysBtnMaskValid,__ATOMIC_RELEASE);
+        elden_buttons_stats[5]=(int32_t)raw;
+        const unsigned nextMs=elden_phys_btn_next_poll_ms(v2,screenOff,gPhysButtons.stableMask,0u,raw);
+        if(v2)gPhysBtnCoord.lastPollWasSleep=(nextMs==kEldenPhysBtnSleepPollMs)?1u:0u;
+        sender->setTimeoutMS(nextMs);
+        return;
+    }
+    if(raw==gPhysButtons.stableMask){
+        gPhysButtons.candidateMask=raw;
+        gPhysButtons.candidateTicks=0u;
+    }else if(raw==gPhysButtons.candidateMask){
+        gPhysButtons.candidateTicks=gPhysButtons.candidateTicks+1u;
+        const bool powerPressEdge=(raw&kBtnReportPower)&&!(gPhysButtons.stableMask&kBtnReportPower);
+        const unsigned neededTicks=powerPressEdge?kBtnPowerPressDebounceTicks:kBtnDebounceTicks;
+        if(gPhysButtons.candidateTicks>=neededTicks){
+            uint64_t nowNs=0ULL;
+            absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+            if(nowNs<gPhysButtons.burstWindowNs||(nowNs-gPhysButtons.burstWindowNs)>kBtnBurstWindowNs){
+                gPhysButtons.burstWindowNs=nowNs;
+                gPhysButtons.burstCount=0u;
+            }
+            gPhysButtons.burstCount=gPhysButtons.burstCount+1u;
+            if(gPhysButtons.burstCount>kBtnBurstMaxTransitions){
+                if(gPhysButtons.stableMask){gPhysButtons.stableMask=0u;btnSetPhysMask(0u);}
+                elden_buttons_stats[0]=-7;
+                __atomic_store_n(&buttonPollActive,0u,__ATOMIC_RELEASE);
+                char line[128];snprintf(line,sizeof(line),"\nELDEN_BUTTONS disabled chatter=%u\n",gPhysButtons.burstCount);say(line);
+                return;
+            }
+            const uint32_t prevStable=gPhysButtons.stableMask;
+            gPhysButtons.stableMask=raw;
+            gPhysButtons.candidateTicks=0u;
+            elden_buttons_stats[5]=(int32_t)raw;
+            if(elden_phys_btn_should_stamp_wake(v2,prevStable,raw,offState)){
+                __atomic_store_n(&wakeLastGen,offState,__ATOMIC_RELEASE);
+                __atomic_store_n(&wakeLastNs,nowNs?nowNs:1ULL,__ATOMIC_RELEASE);
+            }
+            btnSetPhysMask(raw);
+            if(gPhysButtons.logsEmitted<kBtnMaxLogs){
+                gPhysButtons.logsEmitted=gPhysButtons.logsEmitted+1u;
+                char line[128];
+                snprintf(line,sizeof(line),"\nELDEN_BUTTONS mask=0x%x pwr=%u vup=%u vdn=%u reports=%d\n",
+                    raw,(raw&kBtnReportPower)?1u:0u,(raw&kBtnReportVolUp)?1u:0u,(raw&kBtnReportVolDown)?1u:0u,elden_buttons_stats[4]);
+                say(line);
+            }
+        }
+    }else{
+        gPhysButtons.candidateMask=raw;
+        gPhysButtons.candidateTicks=1u;
+    }
+    const unsigned nextMs=elden_phys_btn_next_poll_ms(v2,screenOff,gPhysButtons.stableMask,gPhysButtons.candidateTicks,raw);
+    if(v2){
+        if(nextMs==kEldenPhysBtnSleepPollMs){
+            __atomic_fetch_add(&gPhysBtnCoord.sleepPolls,1u,__ATOMIC_RELAXED);
+            gPhysBtnCoord.lastPollWasSleep=1u;
+        }else{
+            if(gPhysBtnCoord.lastPollWasSleep&&screenOff){
+                __atomic_fetch_add(&gPhysBtnCoord.snapBacks,1u,__ATOMIC_RELAXED);
+            }
+            gPhysBtnCoord.lastPollWasSleep=0u;
+        }
+    }
+    sender->setTimeoutMS(nextMs);
+}
+static void startPhysicalButtons(IOService *owner){
+    unsigned enabled=0u,physV2=kEldenPhysBtnDefault;
+    PE_parse_boot_argn("elden-buttons",&enabled,sizeof(enabled));
+    PE_parse_boot_argn("elden-phys-btn",&physV2,sizeof(physV2));
+    const bool useV2=(physV2==1u);
+    if((!useV2&&enabled!=1u)||!owner||elden_buttons_stats[0]!=0)return;
+    gPhysButtons.core=btnMapWindow(kBtnSpmiCorePhys,kBtnSpmiCoreBytes,&gPhysButtons.coreMap);
+    gPhysButtons.cnfg=btnMapWindow(kBtnSpmiCnfgPhys,kBtnSpmiCnfgBytes,&gPhysButtons.cnfgMap);
+    gPhysButtons.obs=btnMapWindow(kBtnSpmiObsPhys,kBtnSpmiObsBytes,&gPhysButtons.obsMap);
+    if(!gPhysButtons.core||!gPhysButtons.cnfg||!gPhysButtons.obs){elden_buttons_stats[0]=-1;say("\nELDEN_BUTTONS spmi map failed\n");return;}
+    elden_buttons_stats[0]=1;
+    const uint32_t ver=btnRead32(gPhysButtons.core,0u);
+    const uint32_t apids=btnRead32(gPhysButtons.core,4u)&0x7ffu;
+    if(ver!=kBtnSpmiVersion||apids!=kBtnSpmiApids){elden_buttons_stats[0]=-2;elden_buttons_stats[7]=(int32_t)ver;say("\nELDEN_BUTTONS spmi layout mismatch\n");return;}
+    gPhysButtons.ponApid=btnFindApid(kBtnPonPpid);
+    gPhysButtons.volUpApid=btnFindApid(kBtnVolUpPpid);
+    elden_buttons_stats[1]=gPhysButtons.ponApid;
+    elden_buttons_stats[2]=gPhysButtons.volUpApid;
+    if(gPhysButtons.ponApid<0){elden_buttons_stats[0]=-3;say("\nELDEN_BUTTONS pon apid absent\n");return;}
+    gPhysButtons.loop=IOWorkLoop::workLoop();
+    gPhysButtons.timer=gPhysButtons.loop?IOTimerEventSource::timerEventSource(owner,&btnPollTick):nullptr;
+    if(!gPhysButtons.loop||!gPhysButtons.timer||gPhysButtons.loop->addEventSource(gPhysButtons.timer)!=kIOReturnSuccess){
+        elden_buttons_stats[0]=-4;say("\nELDEN_BUTTONS timer setup failed\n");return;
+    }
+    __atomic_store_n(&gPhysBtnCoord.v2Enabled,useV2?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&buttonStopRequested,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&buttonPollActive,1u,__ATOMIC_RELEASE);
+    elden_buttons_stats[0]=2;
+    gPhysButtons.timer->setTimeoutMS(kBtnPollMs);
+    char line[160];
+    snprintf(line,sizeof(line),"\nELDEN_BUTTONS started spmi=v7.2 apids=%u pon=%d volup=%d poll=%ums/%ums debounce=%u v2=%u\n",
+        apids,gPhysButtons.ponApid,gPhysButtons.volUpApid,kBtnPollMs,useV2?kEldenPhysBtnSleepPollMs:kBtnPollMs,kBtnDebounceTicks,useV2?1u:0u);
+    say(line);
+}
+} // namespace
 static bool eventDriver(IORegistryEntry *parent,unsigned depth){
     if(!depth)return false;
     OSIterator *it=parent->getChildIterator(gIOServicePlane);if(!it)return false;
@@ -116,6 +434,41 @@ static bool publishDigitizer(IORegistryEntry *driver){
     if(changed){char line[180];snprintf(line,sizeof(line),"\nELDEN_TOUCH_HID service-publish=%u before=%u,%u usage=13,4 built-in=1 integrated=1\n",ok,oldPage,oldUsage);say(line);}
     return ok;
 }
+static bool ensureButtonBuiltIn(IORegistryEntry *entry){
+    if(trueProperty(entry,"Built-In"))return true;
+    return entry->setProperty("Built-In",kOSBooleanTrue)&&trueProperty(entry,"Built-In");
+}
+static bool publishButtonBuiltIn(IORegistryEntry *driver){
+    bool changed=!trueProperty(driver,"Built-In");
+    bool ok=ensureButtonBuiltIn(driver);
+    OSIterator *parents=driver->getParentIterator(gIOServicePlane);IORegistryEntry *parent=nullptr;
+    if(parents){parent=OSDynamicCast(IORegistryEntry,parents->getNextObject());if(parent)parent->retain();parents->release();}
+    if(parent){changed|=!trueProperty(parent,"Built-In");ok=ensureButtonBuiltIn(parent)&&ok;parent->release();}
+    else ok=false;
+    __atomic_store_n(&buttonBuiltInPublished,(unsigned)ok,__ATOMIC_RELEASE);
+    if(changed){char line[160];snprintf(line,sizeof(line),"\nELDEN_HID button-built-in=%u driver=%u\n",ok,trueProperty(driver,"Built-In"));say(line);}
+    return ok;
+}
+static void buttonGuard(void *context,wait_result_t){
+    IOService *device=static_cast<IOService *>(context);unsigned stopAt=180000;
+    for(unsigned ms=0;ms<stopAt&&!__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE);ms+=2){
+        IORegistryEntry *driver=copyEventDriver(device,4);
+        if(driver){
+            publishButtonBuiltIn(driver);IOService *service=OSDynamicCast(IOService,driver);
+            if(stopAt==180000&&service&&(service->getState()&kIOServiceRegisteredState)&&ms+10000<stopAt)stopAt=ms+10000;
+            driver->release();
+        }
+        IOSleep(2);
+    }
+    device->release();__atomic_sub_fetch(&guardRunning,1u,__ATOMIC_RELEASE);thread_terminate(current_thread());
+}
+static void startButtonGuard(IOService *device){
+    if(__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE))return;
+    __atomic_add_fetch(&guardRunning,1u,__ATOMIC_ACQ_REL);
+    device->retain();thread_t t=nullptr;
+    if(kernel_thread_start(buttonGuard,device,&t)==KERN_SUCCESS)thread_deallocate(t);
+    else{device->release();__atomic_sub_fetch(&guardRunning,1u,__ATOMIC_RELEASE);say("\nELDEN_HID button built-in guard unavailable\n");}
+}
 static void digitizerGuard(void *context,wait_result_t){
     IOService *device=static_cast<IOService *>(context);unsigned stopAt=180000;
     for(unsigned ms=0;ms<stopAt&&!__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE);ms+=2){
@@ -161,6 +514,10 @@ extern "C" void native_hid_live_checkpoint(IOService *device){
             unsigned remaining=16;describeTouchBranch(device,0,remaining);
         }
         if(device!=active)return;
+    } else if(device==active&&!__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)){
+        IORegistryEntry *driver=copyEventDriver(device,4);
+        if(driver){publishButtonBuiltIn(driver);driver->release();}
+        else __atomic_store_n(&buttonBuiltInPublished,0u,__ATOMIC_RELEASE);
     }
 #endif
     if(found!=lastDriver){lastDriver=found;char line[100];snprintf(line,sizeof(line),"\nELDEN_HID event-driver=%u virtual-source=1\n",found);say(line);}
@@ -187,6 +544,93 @@ extern "C" int elden_hid_request_home(void){
     if(!elden_hid_home_ready())return -1;
     return __sync_bool_compare_and_swap(&pending,0,1)?0:-2;
 }
+static void powerKeyWorker(void *arg,wait_result_t){
+    const uint32_t expectedOffGen=(uint32_t)(uintptr_t)arg;
+    if(expectedOffGen!=0u){
+        if(!(&elden_screen_off_state)||
+           __atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)!=expectedOffGen){
+            char line[128];
+            snprintf(line,sizeof(line),"\nELDEN_HID wake-only aborted gen=%u\n",expectedOffGen);
+            say(line);
+            __atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);
+            thread_terminate(current_thread());
+            return;
+        }
+    }
+    const bool v2=(__atomic_load_n(&gPhysBtnCoord.v2Enabled,__ATOMIC_ACQUIRE)!=0u);
+    if(v2){
+        if(expectedOffGen!=0u&&
+           (__atomic_load_n(&gPhysBtnCoord.physMask,__ATOMIC_ACQUIRE)&kBtnReportPower)!=0u){
+            __atomic_fetch_add(&gPhysBtnCoord.virtConflictSkipped,1u,__ATOMIC_RELAXED);
+            char line[128];
+            snprintf(line,sizeof(line),"\nELDEN_HID wake-only skipped phys_pwr=1 gen=%u\n",expectedOffGen);
+            say(line);
+            __atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);
+            thread_terminate(current_thread());
+            return;
+        }
+        btnSetVirtMask(kBtnReportPower);
+        IOSleep(100);
+        btnSetVirtMask(0u);
+    }else{
+        const uint32_t baseMask=gPhysButtons.stableMask&0xeu;
+        btnDispatch(baseMask|kBtnReportPower);
+        IOSleep(100);
+        btnDispatch(baseMask);
+    }
+    char line[128];
+    snprintf(line,sizeof(line),"\nELDEN_HID virtual-power sent=1 release=0 wake_gen=%u\n",expectedOffGen);
+    say(line);
+    __atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+static int eldenHidRequestPowerInternal(uint32_t expectedOffGen){
+    if(!active || !__atomic_load_n(&ready,__ATOMIC_ACQUIRE) ||
+       native_owner_data_status!=0 || elden_init_exec_accepted!=1 ||
+       __atomic_load_n(&buttonStopRequested,__ATOMIC_ACQUIRE) || !sinkLock)return -1;
+    IOLockLock(sinkLock);
+    const bool hasSink=(buttonSink!=nullptr && buttonObject!=nullptr);
+    IOLockUnlock(sinkLock);
+    if(!hasSink)return -1;
+    if(!__sync_bool_compare_and_swap(&powerPending,0u,1u))return -4;
+    thread_t thread=nullptr;
+    if(kernel_thread_start(powerKeyWorker,(void *)(uintptr_t)expectedOffGen,&thread)!=KERN_SUCCESS){__atomic_store_n(&powerPending,0u,__ATOMIC_RELEASE);return -3;}
+    thread_deallocate(thread);return 0;
+}
+extern "C" int elden_hid_request_power(void){
+    return eldenHidRequestPowerInternal(0u);
+}
+extern "C" int elden_hid_request_wake_only(uint32_t off_gen){
+    if(!(&elden_screen_off_state))return -19;
+    if((off_gen&1u)==0u)return -22;
+    const uint32_t cur=__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE);
+    if((cur&1u)==0u)return -114;
+    if(cur!=off_gen)return -116;
+    if(__atomic_load_n(&gPhysBtnCoord.v2Enabled,__ATOMIC_ACQUIRE)){
+        const uint32_t curPhys=__atomic_load_n(&gPhysBtnCoord.physMask,__ATOMIC_ACQUIRE);
+        if(!elden_phys_btn_allow_dt2w_wake(true,curPhys)){
+            __atomic_fetch_add(&gPhysBtnCoord.dt2wSuppressed,1u,__ATOMIC_RELAXED);
+            return -16;
+        }
+    }
+    uint64_t nowNs=0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&nowNs);
+    const uint64_t prevNs=__atomic_load_n(&wakeLastNs,__ATOMIC_ACQUIRE);
+    if(prevNs!=0ULL && nowNs>=prevNs && (nowNs-prevNs)<kWakeCooldownNs)return -11;
+    const uint32_t lastGen=__atomic_load_n(&wakeLastGen,__ATOMIC_ACQUIRE);
+    if(lastGen==cur)return -16;
+    if(!__sync_bool_compare_and_swap(&wakeLastGen,lastGen,cur))return -16;
+    const int rc=eldenHidRequestPowerInternal(cur);
+    if(rc!=0){
+        __sync_bool_compare_and_swap(&wakeLastGen,cur,lastGen);
+        return rc;
+    }
+    __atomic_store_n(&wakeLastNs,nowNs?nowNs:1ULL,__ATOMIC_RELEASE);
+    char line[128];
+    snprintf(line,sizeof(line),"\nELDEN_HID wake-only accepted gen=%u\n",cur);
+    say(line);
+    return 0;
+}
 static void worker(void *,wait_result_t){
     for(unsigned n=0;n<12000 && (!elden_recovery_armed() || native_owner_data_status!=0);++n)IOSleep(10);
     if(!elden_recovery_armed() || native_owner_data_status!=0){say("\nELDEN_HID refused: baseline not ready\n");thread_terminate(current_thread());return;}
@@ -208,6 +652,10 @@ static void worker(void *,wait_result_t){
     if(device && device->metaCast("IOHIDDevice") && device->init() &&
        (attached=device->attach(resource)) && device->start(resource)){
         active=device;say("\nELDEN_HID started virtual keyboard/consumer source; physical-touch=unqualified\n");
+#if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
+        startButtonGuard(active);
+#endif
+        startPhysicalButtons(active);
     }else{if(attached)device->detach(resource);OSSafeReleaseNULL(device);say("\nELDEN_HID start failed\n");}
 #if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
     unsigned enableTouch=0,combined=0;PE_parse_boot_argn("elden-touch-hid",&enableTouch,sizeof(enableTouch));
@@ -305,6 +753,59 @@ static void swipeWorker(void *,wait_result_t){
     if(!error&&!release&&elden_preview_after_input)elden_preview_after_input();
     __atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());
 }
+// Bounded arbitrary-coordinate software touch RPC for elden-ui-replay=1 only.
+// Reuses elden_touch_hid_publish(); never touches physical SPI or DMA routes.
+static void rpcTouchWorker(void *,wait_result_t){
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const EldenUiRpcParams p=rpcTouchParams;
+    char line[220];
+    if(!p.isSwipe){
+        int down=-1,up=-1;
+        if(!__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)){
+            elden_nvt_frame f={};f.count=1;f.contacts[0].id=0;
+            f.contacts[0].x=(uint16_t)p.x1;f.contacts[0].y=(uint16_t)p.y1;f.contacts[0].width=1;
+            down=elden_touch_hid_publish(&f);IOSleep(100);
+            elden_nvt_frame empty={};up=elden_touch_hid_publish(&empty);
+            if(!down&&!up&&elden_preview_after_input)elden_preview_after_input();
+        }
+        snprintf(line,sizeof(line),"\nELDEN_UI_REPLAY tap x=%u y=%u down=%d up=%d used=%u/%u source=software\n",
+            p.x1,p.y1,down,up,p.used,kEldenUiRpcMaxActions);say(line);
+    }else{
+        int error=0;unsigned sent=0;
+        for(unsigned step=0;step<25;++step){
+            if(__atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)){error=-4;break;}
+            int32_t sx=(int32_t)p.x1+((int32_t)p.x2-(int32_t)p.x1)*(int32_t)step/24;
+            int32_t sy=(int32_t)p.y1+((int32_t)p.y2-(int32_t)p.y1)*(int32_t)step/24;
+            elden_nvt_frame f={};f.count=1;f.contacts[0].id=0;
+            f.contacts[0].x=(uint16_t)sx;f.contacts[0].y=(uint16_t)sy;f.contacts[0].width=1;
+            error=elden_touch_hid_publish(&f);if(error)break;++sent;IOSleep(16);
+        }
+        elden_nvt_frame empty={};int release=elden_touch_hid_publish(&empty);
+        snprintf(line,sizeof(line),"\nELDEN_UI_REPLAY swipe x1=%u y1=%u x2=%u y2=%u sent=%u error=%d release=%d used=%u/%u source=software\n",
+            p.x1,p.y1,p.x2,p.y2,sent,error,release,p.used,kEldenUiRpcMaxActions);say(line);
+        if(!error&&!release&&elden_preview_after_input)elden_preview_after_input();
+    }
+    __atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);thread_terminate(current_thread());
+}
+static int eldenHidQueueUiRpc(unsigned x1,unsigned y1,unsigned x2,unsigned y2,bool isSwipe){
+    if(x1>32767u||y1>32767u||x2>32767u||y2>32767u)return -5;
+    unsigned enabled=0;PE_parse_boot_argn("elden-ui-replay",&enabled,sizeof(enabled));
+    if(enabled!=1||!elden_touch_hid_ready()||!__atomic_load_n(&digitizerPublished,__ATOMIC_ACQUIRE)||
+       __atomic_load_n(&hidStopRequested,__ATOMIC_ACQUIRE)||native_touch_count||
+       native_owner_data_status||!elden_init_exec_accepted)return -1;
+    if(!__sync_bool_compare_and_swap(&tapPending,0u,1u))return -4;
+    unsigned used=0;
+    for(;;){
+        unsigned cur=__atomic_load_n(&rpcTouchBudgetUsed,__ATOMIC_ACQUIRE);
+        if(cur>=kEldenUiRpcMaxActions){__atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);return -2;}
+        if(__sync_bool_compare_and_swap(&rpcTouchBudgetUsed,cur,cur+1u)){used=cur+1u;break;}
+    }
+    rpcTouchParams={x1,y1,x2,y2,used,isSwipe};
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    thread_t thread=nullptr;
+    if(kernel_thread_start(rpcTouchWorker,nullptr,&thread)!=KERN_SUCCESS){__atomic_store_n(&tapPending,0u,__ATOMIC_RELEASE);return -3;}
+    thread_deallocate(thread);return 0;
+}
 #endif
 extern "C" int elden_hid_request_settings_tap(void){
 #if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
@@ -336,19 +837,34 @@ extern "C" int elden_hid_request_swipe_up(void){
     return -1;
 #endif
 }
+extern "C" int elden_hid_request_tap(unsigned x,unsigned y){
+#if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
+    return eldenHidQueueUiRpc(x,y,x,y,false);
+#else
+    (void)x;(void)y;return -1;
+#endif
+}
+extern "C" int elden_hid_request_swipe(unsigned x1,unsigned y1,unsigned x2,unsigned y2){
+#if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
+    return eldenHidQueueUiRpc(x1,y1,x2,y2,true);
+#else
+    (void)x1;(void)y1;(void)x2;(void)y2;return -1;
+#endif
+}
 extern "C" int elden_hid_request_stop(void){
+    __atomic_store_n(&buttonStopRequested,1u,__ATOMIC_RELEASE);
 #if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
     __atomic_store_n(&hidStopRequested,1u,__ATOMIC_RELEASE);
-    return !__atomic_load_n(&tapPending,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&guardRunning,__ATOMIC_ACQUIRE);
+    return !__atomic_load_n(&tapPending,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&guardRunning,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&buttonPollActive,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&powerPending,__ATOMIC_ACQUIRE);
 #else
-    return 1;
+    return !__atomic_load_n(&buttonPollActive,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&powerPending,__ATOMIC_ACQUIRE);
 #endif
 }
 extern "C" int elden_hid_stop_ready(void){
 #if defined(ELDEN_TOUCH_HID_BUILD) && ELDEN_TOUCH_HID_BUILD
-    return !__atomic_load_n(&tapPending,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&guardRunning,__ATOMIC_ACQUIRE);
+    return !__atomic_load_n(&tapPending,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&guardRunning,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&buttonPollActive,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&powerPending,__ATOMIC_ACQUIRE);
 #else
-    return 1;
+    return !__atomic_load_n(&buttonPollActive,__ATOMIC_ACQUIRE)&&!__atomic_load_n(&powerPending,__ATOMIC_ACQUIRE);
 #endif
 }
 extern "C" void elden_hid_input_start(void){

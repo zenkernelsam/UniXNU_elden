@@ -14,7 +14,7 @@ typedef struct {uint32_t regs[0x2000/4];uint32_t cb0;unsigned writes;int held;} 
 static Model m;
 static EldenSmmuBootRoute route={8,7,0x80001401,7,0x1f300,1};
 static void reset(void){
-    cases++;state=EldenSmmuBootOpen;owner=NULL;intended=(EldenSmmuBootRoute){0};published=(EldenSmmuBootRoute){0};
+    cases++;state=EldenSmmuBootOpen;owner=NULL;intended=(EldenSmmuBootRoute){0};published=(EldenSmmuBootRoute){0};set_epoch=0;set_count=0;set_mode=0;reservation_ready=0;memset(planned_set,0,sizeof(planned_set));memset(published_set,0,sizeof(published_set));
     memset(&m,0,sizeof(m));m.cb0=0xe0;
     m.regs[0]=ELDEN_TOUCH_DMA_CR0;m.regs[0x20/4]=ELDEN_TOUCH_DMA_ID0;
     m.regs[0x24/4]=ELDEN_TOUCH_DMA_ID1;m.regs[0x28/4]=ELDEN_TOUCH_DMA_ID2;
@@ -97,6 +97,50 @@ int main(void){
         CHECK(!elden_smmu_boot_route_expected(0x800+4*route.slot,0,&value));
         CHECK(value==(reserve_rc?0:route.smr));
     }
+    /* Wave 36r2: ADSP session=1 bypass (0x1001/0x1041/0x1061/0x1081, s2cr=0u -> CB0, bank=0)
+     * coexisting with Wi-Fi(1) + Camera(1) + Sensor(4) = 10 routes total. */
+    reset();
+    const EldenSmmuBootRoute full10[EldenSmmuBootMaxRoutes]={
+        {8, 7, 0x80001401u, 7u, 0x1f300u, 1u},
+        {9, 8, 0x80001c00u, 8u, 0x1f300u, 1u},
+        {10, 9, 0x80001003u, 9u, 0x1f300u, 1u},
+        {11, 9, 0x80001043u, 9u, 0x1f300u, 1u},
+        {12, 9, 0x80001063u, 9u, 0x1f300u, 1u},
+        {13, 9, 0x80001083u, 9u, 0x1f300u, 1u},
+        {14, 0, 0x80001001u, 0u, 0u, 0u},
+        {15, 0, 0x80001041u, 0u, 0u, 0u},
+        {16, 0, 0x80001061u, 0u, 0u, 0u},
+        {17, 0, 0x80001081u, 0u, 0u, 0u},
+    };
+    CHECK(!elden_smmu_boot_routes_reserve(&m,1u,full10,EldenSmmuBootMaxRoutes));
+    CHECK(!elden_smmu_boot_routes_commit(&m,1u,full10,EldenSmmuBootMaxRoutes));
+    CHECK(!elden_smmu_boot_route_seal());
+    for(unsigned i=0;i<4;i++){
+        uint32_t s2cr_exp=0,smr_exp=0;
+        CHECK(!elden_smmu_boot_route_expected(0xc00+4*(14+i),ELDEN_TOUCH_DMA_UNUSED_S2CR,&s2cr_exp));
+        CHECK(!elden_smmu_boot_route_expected(0x800+4*(14+i),0,&smr_exp));
+        CHECK(s2cr_exp==0u&&smr_exp==full10[6+i].smr);
+    }
+    uint32_t cb0_cbar=0,cb0_cba2r=0;
+    CHECK(!elden_smmu_boot_route_expected(0x1000,0x1f000u,&cb0_cbar));
+    CHECK(!elden_smmu_boot_route_expected(0x1800,1u,&cb0_cba2r));
+    CHECK(cb0_cbar==0x1f000u&&cb0_cba2r==1u);
+    /* Wave 36r2: reserve core 6 routes, commit 6+2 partial bypass (non-cascading) */
+    reset();
+    CHECK(!elden_smmu_boot_routes_reserve(&m,1u,full10,6));
+    CHECK(!elden_smmu_boot_routes_commit(&m,1u,full10,8));
+    CHECK(!elden_smmu_boot_route_seal());
+    uint32_t p_s2cr=0,p_smr=0;
+    CHECK(!elden_smmu_boot_route_expected(0xc00+4*15,ELDEN_TOUCH_DMA_UNUSED_S2CR,&p_s2cr)&&p_s2cr==0u);
+    CHECK(!elden_smmu_boot_route_expected(0x800+4*16,0,&p_smr)&&p_smr==0u);
+    /* Reject TYPE=BYPASS (0x00010000u), non-zero bank/cbar/cba2r, or duplicate SMR */
+    reset();
+    EldenSmmuBootRoute bad_bp[4]={full10[6],full10[7],full10[8],full10[9]};
+    bad_bp[0].bank=10;CHECK(elden_smmu_boot_routes_reserve(&m,1u,bad_bp,4)==-22);
+    bad_bp[0]=full10[6];bad_bp[0].s2cr=0x00010000u;CHECK(elden_smmu_boot_routes_reserve(&m,1u,bad_bp,4)==-22);
+    bad_bp[0]=full10[6];bad_bp[0].cbar=0x1f300u;CHECK(elden_smmu_boot_routes_reserve(&m,1u,bad_bp,4)==-22);
+    bad_bp[0]=full10[6];bad_bp[0].cba2r=1u;CHECK(elden_smmu_boot_routes_reserve(&m,1u,bad_bp,4)==-22);
+    bad_bp[0]=full10[6];bad_bp[1].smr=full10[6].smr;CHECK(elden_smmu_boot_routes_reserve(&m,1u,bad_bp,4)==-22);
     printf("%u boot/route scenarios / %u checks passed; original rejection reproduced; MMIO modeled\n",cases,checks);
     return 0;
 }

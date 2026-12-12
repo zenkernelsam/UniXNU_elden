@@ -53,6 +53,26 @@
       "output": "EldenWifiSmmu4KTableMemory.h",
       "output_sha256": "b851879a3e2cf2994fdcc7da05ef9cfb78d3d674408d5b3f869651dc82da3d7f"
     },
+    "ArmSmmu4KLive.c": {
+      "original_sha256": "de3d7a55c92f825dfa7fe512f84fc146facabcee26af5eb4fdd85898ea1daafa",
+      "output": "EldenWifiSmmu4KLive.c",
+      "output_sha256": "e115e1c2a833831cf0acbaec1db477f330253945abbfe97e09c8abf703d60b22"
+    },
+    "ArmSmmu4KLive.h": {
+      "original_sha256": "15d4d11c1bf603499de3de5ff9b429d8bc76445364c58157f217fa1ec72d399f",
+      "output": "EldenWifiSmmu4KLive.h",
+      "output_sha256": "832b40812edddcf48c78856719cea25fc294bfb6da356723fcdb9897ac67f699"
+    },
+    "ArmSmmu4KStreams.c": {
+      "original_sha256": "359610de6974c1885b4b7bbf72e6b321a013e1cc44200e1a8f566d09722c009a",
+      "output": "EldenWifiSmmu4KStreams.c",
+      "output_sha256": "0c2ff29566735877fa1a35cfa6ae76d82e11fb9b0437f905506062ce9f42022a"
+    },
+    "ArmSmmu4KStreams.h": {
+      "original_sha256": "1cfca0b4e3acba420cc829098b52d61c4905ec64d2aa57883dedae9dfb212969",
+      "output": "EldenWifiSmmu4KStreams.h",
+      "output_sha256": "673f2612ee619ef0b89da4d8c4b87ad47f3400eccd29a1f0bf67536045cb177a"
+    },
     "LICENSE": {
       "original_sha256": "7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f",
       "output": "LICENSE",

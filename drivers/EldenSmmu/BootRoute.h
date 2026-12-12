@@ -7,7 +7,7 @@ extern "C" {
 typedef struct {
     uint32_t slot,bank,smr,s2cr,cbar,cba2r;
 } EldenSmmuBootRoute;
-enum {EldenSmmuBootMaxRoutes=6};
+enum {EldenSmmuBootMaxRoutes=11};
 /* One atomic early transaction may contain exact Wi-Fi1401, camera1c00 and
  * all4 ADSP sessionN(100N/104N/106N/108N,N3..8) routes. No masks/aliases or
  * other consumers. Shared sensor rows must share the same actual bank image;

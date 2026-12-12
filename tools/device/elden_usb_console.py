@@ -19,18 +19,76 @@ import hashlib
 
 VID,PID,SERIAL=0x1209,0x7004,'ELDEN-XNU'
 
+# Physical HID coordinates (0..32767, 0..32767) are fixed to native portrait 1904x3040.
+# orient=4 (landscape-right, default Y700 Elden boot): x=v*32767 (top->bottom), y=(1-u)*32767 (left->right).
+# Verified on Wave 43s1 frame-3 (238x380): Home Bar sits at x=236/238 (x_norm~32500..32700), y=148..232 (center 16384).
+LANDSCAPE_UNLOCK_SWIPES={
+    'landscape-right':(32700,16384,14000,16384),
+    'landscape-left':(67,16384,18767,16384),
+    'portrait':(16384,32700,16384,14000),
+}
+
 def control_ready(kind,last_status,home_sent,home_release_ok,swipe_release_ok):
     if not last_status or last_status.get('fastboot')!='ready':return False
     return ((home_sent and home_release_ok) or swipe_release_ok) if kind=='tap-settings' else True
 
 def control_request(value,session):
-    if not isinstance(value,dict) or set(value)!={'id','session','command'}:
-        raise ValueError('control request must contain id, session, command only')
+    if not isinstance(value,dict) or 'id' not in value or 'session' not in value or 'command' not in value:
+        raise ValueError('control request must contain id, session, command')
     if not isinstance(value['id'],str) or not re.fullmatch('[a-z0-9-]{1,64}',value['id']):
         raise ValueError('invalid control request id')
-    if value['session']!=session or value['command'] not in ('home','tap-settings','swipe-up','fastboot'):
-        raise ValueError('wrong session or unsupported control command')
-    return value['id'],value['command'],(value['command']+' '+session+'\n').encode('ascii')
+    if value['session']!=session:
+        raise ValueError('wrong session')
+    cmd=value['command']
+    if cmd in ('home','power','tap-settings','swipe-up','fastboot','frame','health','exits','diag-ls'):
+        if set(value)!={'id','session','command'}:
+            raise ValueError('control request must contain id, session, command only')
+        return value['id'],cmd,(cmd+' '+session+'\n').encode('ascii')
+    if cmd=='diag-tail':
+        if set(value)!={'id','session','command','path'} or not isinstance(value['path'],str) or not value['path'].startswith('/') or '\n' in value['path'] or '\r' in value['path']:
+            raise ValueError('diag-tail requires id, session, command, path starting with /')
+        return value['id'],cmd,f"diag-tail {session} {value['path']}\n".encode('ascii')
+    if cmd=='kthread':
+        if set(value)!={'id','session','command','name'} or not isinstance(value['name'],str) or not value['name'] or '\n' in value['name'] or '\r' in value['name']:
+            raise ValueError('kthread requires id, session, command, name')
+        return value['id'],cmd,f"kthread {session} {value['name']}\n".encode('ascii')
+    if cmd=='swipe-landscape':
+        if not set(value).issubset({'id','session','command','orientation'}):
+            raise ValueError('swipe-landscape accepts id, session, command, and optional orientation only')
+        orient=value.get('orientation','landscape-right')
+        if orient not in LANDSCAPE_UNLOCK_SWIPES:
+            raise ValueError('swipe-landscape orientation must be landscape-right, landscape-left, or portrait')
+        x1,y1,x2,y2=LANDSCAPE_UNLOCK_SWIPES[orient]
+        return value['id'],cmd,f'swipe {session} {x1} {y1} {x2} {y2}\n'.encode('ascii')
+    if cmd=='tap':
+        if set(value)!={'id','session','command','x','y'}:
+            raise ValueError('tap request must contain id, session, command, x, y only')
+        x,y=value['x'],value['y']
+        if type(x) is not int or type(y) is not int or not (0<=x<=32767 and 0<=y<=32767):
+            raise ValueError('tap coordinates must be integers in 0..32767')
+        return value['id'],cmd,f'tap {session} {x} {y}\n'.encode('ascii')
+    if cmd=='swipe':
+        if set(value)!={'id','session','command','x1','y1','x2','y2'}:
+            raise ValueError('swipe request must contain id, session, command, x1, y1, x2, y2 only')
+        coords=(value['x1'],value['y1'],value['x2'],value['y2'])
+        if any(type(v) is not int or not 0<=v<=32767 for v in coords):
+            raise ValueError('swipe coordinates must be integers in 0..32767')
+        return value['id'],cmd,f'swipe {session} {coords[0]} {coords[1]} {coords[2]} {coords[3]}\n'.encode('ascii')
+    if cmd=='frame-hd':
+        if set(value)!={'id','session','command','scale'}:
+            raise ValueError('frame-hd requires id, session, command, scale')
+        sc=value['scale']
+        if type(sc) is not int or sc not in (2,4):
+            raise ValueError('frame-hd scale must be 2 or 4')
+        return value['id'],cmd,f'frame-hd {session} {sc}\n'.encode('ascii')
+    if cmd=='frame-roi':
+        if set(value)!={'id','session','command','x','y','w','h'}:
+            raise ValueError('frame-roi requires id, session, command, x, y, w, h')
+        x,y,w,h=value['x'],value['y'],value['w'],value['h']
+        if any(type(v) is not int for v in (x,y,w,h)) or w<16 or h<16 or x<0 or y<0 or x+w>1904 or y+h>3040 or w*h>2400000:
+            raise ValueError('frame-roi out of bounds')
+        return value['id'],cmd,f'frame-roi {session} {x} {y} {w} {h}\n'.encode('ascii')
+    raise ValueError('wrong session or unsupported control command')
 
 class ConsoleLines:
     """Keep every complete line in large USB reads; bound only fragments."""
@@ -157,12 +215,17 @@ def windows_instance_matches(port, records):
     if isinstance(records,dict):records=[records]
     matches=[r for r in (records or []) if r.get('FriendlyName','').endswith('('+port.device+')')]
     expected='USB\\VID_1209&PID_7004\\'+SERIAL
-    if len(matches)==1 and matches[0].get('InstanceId','').upper()==expected:
-        return matches[0]['InstanceId']
+    if len(matches)==1:
+        inst=matches[0].get('InstanceId','').upper()
+        if inst==expected or inst.startswith('USB\\VID_1209&PID_7004&MI_00\\'):
+            return matches[0]['InstanceId']
     return None
 
 def admitted(port):
     if port.vid!=VID or port.pid!=PID:return False
+    hwid=(getattr(port,'hwid','') or '').upper()
+    loc=(getattr(port,'location','') or '').lower()
+    if 'MI_02' in hwid or loc.endswith(':x.2') or ':x.2' in hwid.lower():return False
     if port.serial_number==SERIAL:return True
     if port.serial_number or os.name!='nt':return False
     # A COM number or VID/PID alone is insufficient; require the exact live PnP identity.
@@ -292,11 +355,13 @@ def main():
                                        'ELDEN_DISPLAY frame=','ELDEN_TOUCH chip='):
                             if line.startswith(prefix) and prefix not in milestones_seen:
                                 milestones_seen.add(prefix);report['milestones'].append(dict(prefix=prefix,line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
-                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up')):
+                        if line.startswith(('ELDEN_CPU ','ELDEN_UI_REPLAY ','ELDEN_HID virtual-power','ELDEN ACK POWER','ELDEN ERR power','ELDEN ACK TAP_SETTINGS','ELDEN ERR tap-settings','ELDEN ACK SWIPE_UP','ELDEN ERR swipe-up','ELDEN ACK TAP ','ELDEN ERR tap','ELDEN ACK SWIPE ','ELDEN ERR swipe','ELDEN ACK FRAME ','ELDEN ERR frame','ELDEN ACK FRAME_HD ','ELDEN ERR frame-hd','ELDEN ACK FRAME_ROI ','ELDEN ERR frame-roi','ELDEN ACK DIAG_LS','ELDEN ERR diag-ls','ELDEN ACK DIAG_TAIL','ELDEN ERR diag-tail','ELDEN_KTHREAD','ELDEN ERR kthread')):
                             report['control_events'].append(dict(line=line,elapsed=time.monotonic()-started,utc=datetime.datetime.now(datetime.timezone.utc).isoformat()))
                             meta.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
                         if line=='ELDEN_UI_REPLAY swipe-up sent=25 error=0 release=0 source=software':
                             swipe_release_ok=any(e.get('command')=='swipe-up' and e.get('state')=='send-attempt' for e in report['control_events'])
+                        if line.startswith('ELDEN_UI_REPLAY swipe ') and line.endswith(' sent=25 error=0 release=0 source=software'):
+                            swipe_release_ok=swipe_release_ok or any(e.get('command') in ('swipe','swipe-landscape') and e.get('state')=='send-attempt' for e in report['control_events'])
                         if line.startswith('ELDEN_HID event-driver=1'):hid_ready=True
                         frame=re.fullmatch(r'ELDEN_DISPLAY frame=\d+ kind=0 pixels=(\d+) bounds=(\d+),(\d+)-(\d+),(\d+)',line)
                         if frame:

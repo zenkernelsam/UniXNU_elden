@@ -37,6 +37,11 @@
 #include <unistd.h>
 
 #include "../../../package/PianoWifi/PianoWifiNet.h"
+#if defined(__has_include) && __has_include("piano-wifi-sae.h")
+#include "piano-wifi-sae.h"
+#else
+#include "upstream/piano-wifi-sae.h"
+#endif
 
 #define DEFAULT_PROFILE "/private/var/db/piano-wifi/profile"
 
@@ -125,22 +130,37 @@ enum { KI_VERSION = 0x0007, KI_PAIRWISE = 0x0008, KI_INSTALL = 0x0040, KI_ACK = 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 static void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 
-static void mic_of(const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
+static bool is_sha256_akm(uint8_t akm) { return akm == 8 || akm == 6; }
+static uint16_t key_desc_ver(uint8_t akm) { return akm == 8 ? 0u : akm == 6 ? 3u : 2u; }
+
+static void mic_of_akm(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
 {
   uint8_t copy[PIANO_WIFI_8021X_EAPOL_MAX];
   memcpy(copy, frame, len);
   memset(copy + K_MIC, 0, 16);
-  uint8_t digest[CC_SHA1_DIGEST_LENGTH];
-  CCHmac(kCCHmacAlgSHA1, kck, 16, copy, len, digest);
-  memcpy(mic, digest, 16);
-  wipe(digest, sizeof digest);
+  if (is_sha256_akm(akm)) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, kck, 16, copy, len, digest);
+    memcpy(mic, digest, 16);
+    wipe(digest, sizeof digest);
+  } else {
+    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA1, kck, 16, copy, len, digest);
+    memcpy(mic, digest, 16);
+    wipe(digest, sizeof digest);
+  }
+}
+
+static void mic_of(const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
+{
+  mic_of_akm(2, kck, frame, len, mic);
 }
 
 // An outgoing EAPOL-Key frame (version 2 of 802.1X); returns its length.
 static uint8_t gEapolVersion = 2;   // the 802.1X version our frames carry: the access point's own (from its message 1)
 
-static size_t build_key(uint8_t *f, uint16_t info, const uint8_t replay[8], const uint8_t *nonce, const uint8_t *data,
-                        uint16_t data_len, const uint8_t kck[16])
+static size_t build_key_akm(uint8_t akm, uint8_t *f, uint16_t info, const uint8_t replay[8], const uint8_t *nonce,
+                            const uint8_t *data, uint16_t data_len, const uint8_t kck[16])
 {
   size_t len = K_DATA + data_len;
   memset(f, 0, len);
@@ -151,16 +171,23 @@ static size_t build_key(uint8_t *f, uint16_t info, const uint8_t replay[8], cons
   if (nonce) memcpy(f + K_NONCE, nonce, 32);
   put_be16(f + K_DATALEN, data_len);
   if (data_len) memcpy(f + K_DATA, data, data_len);
-  if (info & KI_MIC) mic_of(kck, f, len, f + K_MIC);
+  if (info & KI_MIC) mic_of_akm(akm, kck, f, len, f + K_MIC);
   return len;
+}
+
+static size_t build_key(uint8_t *f, uint16_t info, const uint8_t replay[8], const uint8_t *nonce, const uint8_t *data,
+                        uint16_t data_len, const uint8_t kck[16])
+{
+  return build_key_akm(2, f, info, replay, nonce, data, data_len, kck);
 }
 
 // The GTK KDE of decrypted key data (dd, length, 00-0F-AC, type 1, then key id/tx, reserved, the GTK); also checks that the
 // RSN element in the key data matches the one the kext saw in the beacon.
-static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, size_t ap_rsn_len, bool want_rsn, uint8_t gtk[32],
-                          size_t *gtk_len, uint8_t *gtk_index)
+static int parse_key_data_ex(const uint8_t *d, size_t n, const uint8_t *ap_rsn, size_t ap_rsn_len, bool want_rsn,
+                             bool want_igtk, uint8_t gtk[32], size_t *gtk_len, uint8_t *gtk_index,
+                             uint8_t igtk[16], uint8_t *igtk_index, uint64_t *igtk_ipn, bool *have_igtk_out)
 {
-  bool rsn_ok = !want_rsn, have_gtk = false;
+  bool rsn_ok = !want_rsn, have_gtk = false, have_igtk = false;
   for (size_t i = 0; i + 2 <= n;) {
     uint8_t id = d[i], len = d[i + 1];
     if (id == 0xdd && len == 0) break;                    // padding
@@ -174,10 +201,25 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
       *gtk_len = gl;
       have_gtk = true;
     }
+    if (id == 0xdd && len >= 28 && d[i + 2] == 0x00 && d[i + 3] == 0x0f && d[i + 4] == 0xac && d[i + 5] == 9) {
+      uint16_t kid = piano_sae_le16(d + i + 6);
+      if (kid != 4 && kid != 5) return -4;
+      if (igtk && igtk_index && igtk_ipn) {
+        uint64_t ipn = 0;
+        for (int b = 5; b >= 0; b--) ipn = (ipn << 8) | d[i + 8 + b];
+        *igtk_index = (uint8_t)kid;
+        *igtk_ipn = ipn;
+        memcpy(igtk, d + i + 14, 16);
+      }
+      have_igtk = true;
+    }
     i += 2 + (size_t)len;
   }
+  if (have_igtk_out) *have_igtk_out = have_igtk;
   if (!rsn_ok) return -2;
-  return have_gtk ? 0 : -3;
+  if (!have_gtk) return -3;
+  if (want_igtk && !have_igtk) return -4;
+  return 0;
 }
 
 // ------------------------------------------------------------------------------------------------------- the exchange
@@ -189,7 +231,7 @@ struct handshake {
   uint8_t ptk[48];                  // KCK 16, KEK 16, TK 16 (CCMP-128)
   uint8_t ap_rsn[64], own_rsn[64];
   size_t ap_rsn_len, own_rsn_len;
-  uint8_t pairwise, group;
+  uint8_t pairwise, group, akm;
   int bad_mic;
 };
 
@@ -228,7 +270,8 @@ static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
   bool an_first = memcmp(h->anonce, h->snonce, 32) < 0;
   memcpy(data + 12, an_first ? h->anonce : h->snonce, 32);
   memcpy(data + 44, an_first ? h->snonce : h->anonce, 32);
-  prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+  if (is_sha256_akm(h->akm)) piano_sae_kdf_sha256(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
+  else prf_sha1(pmk, 32, "Pairwise key expansion", data, sizeof data, h->ptk, 48);
   wipe(data, sizeof data);
 }
 
@@ -244,7 +287,8 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
 {
   if (len < K_DATA || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
   uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN);
-  if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != 2) { say("a key frame of %zu bytes with key data %u or descriptor version %u: ignored", len, data_len, info & KI_VERSION); return 0; }
+  const uint16_t kver = key_desc_ver(h->akm);
+  if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != kver) { say("a key frame of %zu bytes with key data %u or descriptor version %u (want %u): ignored", len, data_len, info & KI_VERSION, kver); return 0; }
   if (h->replay_seen && memcmp(f + K_REPLAY, h->replay, 8) <= 0 && (info & KI_MIC)) { say("a key frame with an old replay counter: ignored"); return 0; }
   uint8_t *kck = h->ptk, *kek = h->ptk + 16, *tk = h->ptk + 32;
   uint8_t out[PIANO_WIFI_8021X_EAPOL_MAX];
@@ -255,7 +299,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     h->replay_seen = true;
     arc4random_buf(h->snonce, 32);
     derive_ptk(pmk, h);
-    size_t n = build_key(out, 2 | KI_PAIRWISE | KI_MIC, h->replay, h->snonce, h->own_rsn, (uint16_t)h->own_rsn_len, kck);
+    size_t n = build_key_akm(h->akm, out, kver | KI_PAIRWISE | KI_MIC, h->replay, h->snonce, h->own_rsn, (uint16_t)h->own_rsn_len, kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 1 (%zu bytes) answered with message 2 (%zu bytes): %d", len, n, rc);
     h->state = 1;
@@ -264,50 +308,58 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC) && (info & KI_INSTALL)) {  // message 3
     if (h->state < 1) { say("four-way message 3 before message 1: ignored"); return 0; }
     uint8_t mic[16];
-    mic_of(kck, f, len, mic);
+    mic_of_akm(h->akm, kck, f, len, mic);
     if (memcmp(mic, f + K_MIC, 16) != 0) {
       say("four-way message 3: the MIC does not match (a wrong passphrase?): ignored");
       return ++h->bad_mic >= 3 ? -1 : 0;
     }
     memcpy(h->replay, f + K_REPLAY, 8);
-    uint8_t plain[256], gtk[32], gtk_index = 0;
+    uint8_t plain[256], gtk[32], igtk[16], gtk_index = 0, igtk_index = 0;
     size_t plain_len = sizeof plain, gtk_len = 0;
+    uint64_t igtk_ipn = 0;
+    bool have_igtk = false;
     if (!(info & KI_ENCRYPTED) || aes_unwrap(kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0) {
       say("four-way message 3: its key data does not unwrap");
       return -1;
     }
-    int pr = parse_key_data(plain, plain_len, h->ap_rsn, h->ap_rsn_len, true, gtk, &gtk_len, &gtk_index);
+    int pr = parse_key_data_ex(plain, plain_len, h->ap_rsn, h->ap_rsn_len, true, h->akm == 8,
+                               gtk, &gtk_len, &gtk_index, igtk, &igtk_index, &igtk_ipn, &have_igtk);
     wipe(plain, sizeof plain);
     if (pr == -2) { say("four-way message 3: its RSN element differs from the beacon's (a downgrade?): leaving"); return -1; }
-    if (pr != 0) { say("four-way message 3: no usable group key in its key data (%d)", pr); return -1; }
-    size_t n = build_key(out, 2 | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
+    if (pr != 0) { say("four-way message 3: no usable group/IGTK key in its key data (%d)", pr); return -1; }
+    size_t n = build_key_akm(h->akm, out, kver | KI_PAIRWISE | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 3 (%zu bytes) checked, answered with message 4 (%zu bytes): %d", len, n, rc);
     int r1 = send_key(send, ctx, h, 0, 0, h->pairwise ? h->pairwise : 4, tk, 16, 0);
     int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
-    wipe(gtk, sizeof gtk);
-    say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d", r1, gtk_index, gtk_len, r2);
+    int r3 = 0;
+    if (have_igtk) r3 = send_key(send, ctx, h, 2, igtk_index, 6, igtk, 16, igtk_ipn);
+    wipe(gtk, sizeof gtk); wipe(igtk, sizeof igtk);
+    say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d, igtk (index %u) %d", r1, gtk_index, gtk_len, r2, igtk_index, r3);
     h->state = 2;
-    return (r1 == 0 && r2 == 0) ? 1 : -1;
+    return (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
-    mic_of(kck, f, len, mic);
+    mic_of_akm(h->akm, kck, f, len, mic);
     if (h->state < 2 || memcmp(mic, f + K_MIC, 16) != 0) { say("group message 1: not after the four-way or a wrong MIC: ignored"); return 0; }
     memcpy(h->replay, f + K_REPLAY, 8);
-    uint8_t plain[256], gtk[32], gtk_index = 0;
+    uint8_t plain[256], gtk[32], igtk[16], gtk_index = 0, igtk_index = 0;
     size_t plain_len = sizeof plain, gtk_len = 0;
+    uint64_t igtk_ipn = 0;
+    bool have_igtk = false;
     if (aes_unwrap(kek, 16, f + K_DATA, data_len, plain, &plain_len) != 0 ||
-        parse_key_data(plain, plain_len, NULL, 0, false, gtk, &gtk_len, &gtk_index) != 0) {
+        parse_key_data_ex(plain, plain_len, NULL, 0, false, false, gtk, &gtk_len, &gtk_index, igtk, &igtk_index, &igtk_ipn, &have_igtk) != 0) {
       wipe(plain, sizeof plain);
       say("group message 1: its key data does not unwrap or carries no group key: ignored");
       return 0;
     }
     wipe(plain, sizeof plain);
-    size_t n = build_key(out, 2 | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
+    size_t n = build_key_akm(h->akm, out, kver | KI_MIC | KI_SECURE, h->replay, NULL, NULL, 0, kck);
     int rc = send_eapol(send, ctx, h, out, n);
     int r2 = send_key(send, ctx, h, 1, gtk_index, h->group ? h->group : 4, gtk, (uint8_t)gtk_len, le64_of(f + K_RSC));
-    wipe(gtk, sizeof gtk);
+    if (have_igtk) (void)send_key(send, ctx, h, 2, igtk_index, 6, igtk, 16, igtk_ipn);
+    wipe(gtk, sizeof gtk); wipe(igtk, sizeof igtk);
     say("group rekey (index %u): message 2 %d, key %d", gtk_index, rc, r2);
     return 0;
   }
@@ -320,7 +372,9 @@ struct profile {
   uint8_t ssid[32];
   size_t ssid_len;
   char psk[65];
+  uint8_t security;
   bool wpa2;
+  bool is_raw_pmk;
 };
 
 static int read_profile(const char *path, struct profile *p)
@@ -353,7 +407,11 @@ static int read_profile(const char *path, struct profile *p)
   for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
     if (!strncmp(line, "ssid=", 5)) { p->ssid_len = strlen(line + 5); if (p->ssid_len > 32) p->ssid_len = 0; else memcpy(p->ssid, line + 5, p->ssid_len); }
     else if (!strncmp(line, "psk=", 4)) { if (strlen(line + 4) <= 64) snprintf(p->psk, sizeof p->psk, "%s", line + 4); }
-    else if (!strncmp(line, "security=", 9)) p->wpa2 = !strcmp(line + 9, "wpa2-psk");
+    else if (!strncmp(line, "security=", 9)) {
+      if (!strcmp(line + 9, "wpa2-psk")) { p->security = 1; p->wpa2 = true; }
+      else if (!strcmp(line + 9, "wpa3-sae")) { p->security = 2; p->wpa2 = true; }
+      else if (!strcmp(line + 9, "auto")) { p->security = 3; p->wpa2 = true; }
+    }
   }
   wipe(buf, sizeof buf);
   size_t pl = strlen(p->psk);
@@ -410,14 +468,19 @@ static bool load_pmk(const char *path, struct pmk_state *ps)
 static bool profile_from_wire(const struct piano_wifi_8021x_profile *wire, struct profile *out)
 {
   if (!wire || wire->version != PIANO_WIFI_8021X_PROFILE_VERSION || wire->ssid_len < 1 || wire->ssid_len > 32 ||
-      wire->psk_len > 64 || (wire->security != 0 && wire->security != 1))
+      wire->psk_len > 64 || wire->security > 3)
     return false;
+  const bool is_pmk = (wire->flags & PIANO_WIFI_8021X_PROFILE_FLAG_PMK) != 0 || (wire->security == 1 && wire->psk_len == 64);
+  if (wire->security == 0 && (wire->psk_len != 0 || is_pmk)) return false;
   if (wire->security == 1 && wire->psk_len != 64 && (wire->psk_len < 8 || wire->psk_len > 63)) return false;
-  if (wire->security == 0 && wire->psk_len != 0) return false;
+  if (wire->security == 2 && (is_pmk || wire->psk_len < 1)) return false;
+  if (wire->security == 3 && (wire->psk_len < 1 || (is_pmk && wire->psk_len != 64))) return false;
   memset(out, 0, sizeof *out);
   out->ssid_len = wire->ssid_len;
   memcpy(out->ssid, wire->ssid, out->ssid_len);
-  out->wpa2 = wire->security == 1;
+  out->security = wire->security;
+  out->wpa2 = wire->security != 0;
+  out->is_raw_pmk = is_pmk;
   if (wire->psk_len) memcpy(out->psk, wire->psk, wire->psk_len);
   out->psk[wire->psk_len] = 0;
   return true;
@@ -467,9 +530,28 @@ static int open_port(void)
   return s;
 }
 
+static int send_auth_tx(send_fn send, void *ctx, uint32_t generation, uint16_t auth_seq, uint16_t status,
+                        const uint8_t *body, size_t body_len)
+{
+  struct piano_wifi_8021x_auth_frame af = {
+    .generation = generation, .auth_alg = 3, .auth_seq = auth_seq, .status = status, .body_len = (uint16_t)body_len
+  };
+  return send(ctx, PIANO_WIFI_8021X_AUTH_TX, &af, sizeof af, body, body_len);
+}
+
+static int send_auth_done(send_fn send, void *ctx, uint32_t generation, uint16_t status, const uint8_t *pmkid)
+{
+  struct piano_wifi_8021x_auth_done ad = { .generation = generation, .status = status, .has_pmkid = pmkid ? 1u : 0u };
+  if (pmkid) memcpy(ad.pmkid, pmkid, 16);
+  int rc = send(ctx, PIANO_WIFI_8021X_AUTH_DONE, &ad, sizeof ad, NULL, 0);
+  wipe(&ad, sizeof ad);
+  return rc;
+}
+
 static int run(const char *profile_path, bool once)
 {
   struct pmk_state ps = {0};
+  struct piano_sae_ctx sae = {0};
   load_pmk(profile_path, &ps);   // a profile already there is ready before the first association; none is no reason to exit
   for (int tries = 0; (gSock = open_port()) < 0; tries++) {
     if (tries % 30 == 0) say("the 802.1X port is not there yet (%s): waiting", strerror(-gSock));
@@ -529,11 +611,13 @@ static int run(const char *profile_path, bool once)
         h.own_rsn_len = l.own_rsn_len <= 64 ? l.own_rsn_len : 0;
         memcpy(h.ap_rsn, l.ap_rsn, h.ap_rsn_len);
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
-        h.pairwise = l.pairwise; h.group = l.group;
+        h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         associated_at = time(NULL);
         say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): the four-way handshake's turn",
             l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
-        if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.wpa2) {
+        if (l.akm == 8 && sae.confirmed && sae.generation == l.generation) {
+          memcpy(ps.pmk, sae.pmk, 32); ps.have = true;
+        } else if (menu_profile_valid && menu_profile_generation == l.generation && menu_profile.wpa2) {
           if (!set_pmk_profile(&menu_profile, &ps)) {
             menu_profile_valid = false;
             say("the menu join profile's key could not be derived (generation %u)", l.generation);
@@ -571,6 +655,61 @@ static int run(const char *profile_path, bool once)
         say("left the association (generation %u)", h.generation);
         associated_at = 0;
       }
+    } else if (hd.type == PIANO_WIFI_8021X_AUTH_START && body_len >= sizeof(struct piano_wifi_8021x_auth_start)) {
+      struct piano_wifi_8021x_auth_start st;
+      memcpy(&st, body, sizeof st);
+      piano_sae_reset(&sae);
+      const struct profile *ap = (menu_profile_valid && menu_profile_generation == st.generation) ? &menu_profile : NULL;
+      if (!ap || ap->is_raw_pmk || st.group != PIANO_SAE_GROUP_P256 ||
+          !piano_sae_init(&sae, st.generation, (st.flags & PIANO_WIFI_8021X_AUTH_FLAG_H2E) != 0,
+                          st.own, st.bssid, ap->ssid, ap->ssid_len, ap->psk, strlen(ap->psk))) {
+        say("SAE auth start refused (generation %u)", st.generation);
+        send_auth_done(sock_send, NULL, st.generation, 1, NULL);
+      } else {
+        uint8_t cbody[160]; size_t clen = 0; uint16_t cst = 0;
+        if (piano_sae_build_commit(&sae, cbody, sizeof cbody, &clen, &cst, NULL, 0) == PIANO_SAE_RC_OK) {
+          int rc = send_auth_tx(sock_send, NULL, st.generation, 1, cst, cbody, clen);
+          say("SAE commit sent (generation %u, status %u, %zu bytes): %d", st.generation, cst, clen, rc);
+        } else {
+          send_auth_done(sock_send, NULL, st.generation, 1, NULL);
+        }
+        wipe(cbody, sizeof cbody);
+      }
+    } else if (hd.type == PIANO_WIFI_8021X_AUTH_RX && body_len >= sizeof(struct piano_wifi_8021x_auth_frame)) {
+      struct piano_wifi_8021x_auth_frame af;
+      memcpy(&af, body, sizeof af);
+      if (sae.active && af.generation == sae.generation && sizeof af + af.body_len <= body_len) {
+        const uint8_t *payload = body + sizeof af;
+        if (af.auth_seq == 1) {
+          uint8_t tok[64]; size_t tlen = 0;
+          int rc = piano_sae_process_commit(&sae, af.status, payload, af.body_len, tok, sizeof tok, &tlen);
+          if (rc == PIANO_SAE_RC_RETRY_TOKEN) {
+            uint8_t cbody[224]; size_t clen = 0; uint16_t cst = 0;
+            if (piano_sae_build_commit(&sae, cbody, sizeof cbody, &clen, &cst, tok, tlen) == PIANO_SAE_RC_OK)
+              send_auth_tx(sock_send, NULL, sae.generation, 1, cst, cbody, clen);
+            wipe(cbody, sizeof cbody);
+          } else if (rc == PIANO_SAE_RC_OK) {
+            uint8_t fbody[64]; size_t flen = 0;
+            if (piano_sae_build_confirm(&sae, fbody, sizeof fbody, &flen) == PIANO_SAE_RC_OK)
+              send_auth_tx(sock_send, NULL, sae.generation, 2, 0, fbody, flen);
+            wipe(fbody, sizeof fbody);
+          } else {
+            send_auth_done(sock_send, NULL, sae.generation, 1, NULL);
+            piano_sae_reset(&sae);
+          }
+        } else if (af.auth_seq == 2) {
+          int rc = piano_sae_verify_confirm(&sae, af.status, payload, af.body_len);
+          if (rc == PIANO_SAE_RC_DONE) {
+            memcpy(ps.pmk, sae.pmk, 32); ps.have = true;
+            send_auth_done(sock_send, NULL, sae.generation, 0, sae.pmkid);
+            say("SAE confirm verified (generation %u)", sae.generation);
+          } else {
+            send_auth_done(sock_send, NULL, sae.generation, 14, NULL);
+            say("SAE confirm failed (generation %u): wrong key", sae.generation);
+            piano_sae_reset(&sae);
+          }
+        }
+      }
     } else if (hd.type == PIANO_WIFI_8021X_RESULT && body_len >= sizeof(struct piano_wifi_8021x_result)) {
       struct piano_wifi_8021x_result r;
       memcpy(&r, body, sizeof r);
@@ -578,6 +717,7 @@ static int run(const char *profile_path, bool once)
     }
     wipe(msg, sizeof msg);
   }
+  piano_sae_reset(&sae);
   wipe(ps.pmk, sizeof ps.pmk);
   wipe(&menu_profile, sizeof menu_profile);
   wipe(&h, sizeof h);

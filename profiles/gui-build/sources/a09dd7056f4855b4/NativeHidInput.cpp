@@ -6,12 +6,19 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
+class IOCatalogue;
+extern IOCatalogue *gIOCatalogue;
+extern "C" bool elden_touch_catalogue_add(IOCatalogue *,OSArray *,bool) __asm__("__ZN11IOCatalogue10addDriversEP7OSArrayb");
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
 extern "C" bool native_hid_input_requested(void);
-extern "C" void elden_touch_set_sink_v2(int (*)(void *), void *) __attribute__((weak_import));
+extern "C" void native_touch_set_sink(void (*)(void *), void *) __attribute__((weak_import));
 // Optional hardware buttons fed by the board button driver: a mask of report 2 bits, sent on every change.
 extern "C" void native_buttons_set_sink(void (*)(void *, uint32_t), void *) __attribute__((weak_import));
 // Optional touch digitizer fed by the board touch probe (kits/sheng/TouchProbe.cpp): finger set published with a seqlock.
@@ -19,18 +26,13 @@ extern "C" {
 extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
 extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
-// Keyboard Application collection ensures the original generic keyboard
-// personality can match. Report 2 carries the Consumer buttons, bit 0 Menu (Home),
-// bit 1 Power, bit 2 Volume Increment, bit 3 Volume Decrement. Report 1 is an
-// ordinary boot keyboard report.
+// Pure Consumer Control Application collection (0x05/0x0C, 0x09/0x01) matching
+// 21H461 SwitchHIDDevice.cpp (no 0x01/0x06 Keyboard collection and no 0x07/xx
+// KeyboardOrKeypad usages so IOHIDEventService keeps keyboardDevice=false).
+// Report 2: bit 0 Menu (Home), bit 1 Power, bit 2 Volume+, bit 3 Volume-.
 static const unsigned char descriptor[]={
-    0x05,0x01,0x09,0x06,0xa1,0x01,0x85,0x01,
-    0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
-    0x75,0x01,0x95,0x08,0x81,0x02,
-    0x75,0x08,0x95,0x01,0x81,0x03,
-    0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
-    0x75,0x08,0x95,0x06,0x81,0x00,
-    0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
@@ -161,10 +163,85 @@ static void install(IORegistryEntry *driver) {
     native_touch_edge_stats[0]=1;
 }
 }  // namespace edge
+static constexpr uint32_t kEldenTouchVendorID=0x17efu;
+static constexpr uint32_t kEldenTouchProductID=0x3653u;
+static constexpr uint32_t kEldenTouchProbeScore=10000u;
+static constexpr uint32_t kEldenButtonVendorID=0x17efu;
+static constexpr uint32_t kEldenButtonProductID=0x5102u;
+static constexpr uint32_t kEldenButtonProbeScore=10000u;
+static bool registerScopedEventDriverPersonality(
+    bool &registered,uint32_t vid,uint32_t pid,uint32_t usagePage,uint32_t usageVal,uint32_t probeScore,const char *tag,bool builtIn,bool disableKeyboard
+) {
+    if(registered)return true;
+    if(!gIOCatalogue)return false;
+    OSDictionary *dict=OSDictionary::withCapacity(13);
+    OSDictionary *pair=OSDictionary::withCapacity(2);
+    OSArray *pairs=OSArray::withCapacity(1);
+    OSArray *personalities=OSArray::withCapacity(1);
+    const OSNumber *page=OSNumber::withNumber(usagePage,32);
+    const OSNumber *usage=OSNumber::withNumber(usageVal,32);
+    const OSNumber *vendor=OSNumber::withNumber(vid,32);
+    const OSNumber *product=OSNumber::withNumber(pid,32);
+    const OSNumber *score=OSNumber::withNumber(probeScore,32);
+    const OSString *ioClass=OSString::withCString("IOHIDEventDriver");
+    const OSString *provider=OSString::withCString("IOHIDInterface");
+    const OSString *bundle=OSString::withCString("com.apple.iokit.IOHIDFamily");
+    OSDictionary *kbdEv=disableKeyboard?OSDictionary::withCapacity(3):nullptr;
+    const OSNumber *kbdEvType=disableKeyboard?OSNumber::withNumber(3u,32):nullptr;
+    const OSNumber *kbdEvPage=disableKeyboard?OSNumber::withNumber(0x07u,32):nullptr;
+    const OSNumber *kbdEvUsage=disableKeyboard?OSNumber::withNumber(0x66u,32):nullptr;
+    bool ok=dict && pair && pairs && personalities && page && usage &&
+            vendor && product && score && ioClass && provider && bundle &&
+            (!disableKeyboard || (kbdEv && kbdEvType && kbdEvPage && kbdEvUsage));
+    if(ok && disableKeyboard) {
+        ok=kbdEv->setObject("EventType",kbdEvType) &&
+           kbdEv->setObject("UsagePage",kbdEvPage) &&
+           kbdEv->setObject("Usage",kbdEvUsage);
+    }
+    if(ok) {
+        ok=pair->setObject("DeviceUsagePage",page) &&
+           pair->setObject("DeviceUsage",usage) &&
+           pairs->setObject(pair) &&
+           dict->setObject("IOClass",ioClass) &&
+           dict->setObject("IOProviderClass",provider) &&
+           dict->setObject("CFBundleIdentifier",bundle) &&
+           dict->setObject("IOProbeScore",score) &&
+           dict->setObject("VendorID",vendor) &&
+           dict->setObject("ProductID",product) &&
+           dict->setObject("DeviceUsagePairs",pairs) &&
+           (!builtIn || dict->setObject("Built-In",kOSBooleanTrue)) &&
+           (!disableKeyboard || (dict->setObject("KeyboardEnabledByEvent",kOSBooleanTrue) &&
+                                 dict->setObject("KeyboardEnabled",kOSBooleanFalse) &&
+                                 dict->setObject("KeyboardEnabledEvent",kbdEv))) &&
+           personalities->setObject(dict) &&
+           elden_touch_catalogue_add(gIOCatalogue,personalities,false);
+    }
+    OSSafeReleaseNULL(personalities);OSSafeReleaseNULL(dict);OSSafeReleaseNULL(pair);OSSafeReleaseNULL(pairs);
+    OSSafeReleaseNULL(page);OSSafeReleaseNULL(usage);OSSafeReleaseNULL(vendor);OSSafeReleaseNULL(product);
+    OSSafeReleaseNULL(score);OSSafeReleaseNULL(ioClass);OSSafeReleaseNULL(provider);OSSafeReleaseNULL(bundle);
+    OSSafeReleaseNULL(kbdEv);OSSafeReleaseNULL(kbdEvType);OSSafeReleaseNULL(kbdEvPage);OSSafeReleaseNULL(kbdEvUsage);
+    if(ok)registered=true;
+    char line[160];
+    int n=snprintf(line,sizeof(line),"\n%s add=%u score=%u vid=0x%04x pid=0x%04x usage=0x%02x,0x%02x built-in=%u kbd-gate=%u\n",
+        tag,(unsigned)ok,(unsigned)probeScore,(unsigned)vid,(unsigned)pid,(unsigned)usagePage,(unsigned)usageVal,(unsigned)builtIn,(unsigned)disableKeyboard);
+    if(n>0 && (unsigned)n<sizeof(line))edge::elden_usb_preview_line(line,(unsigned)n);
+    return ok;
+}
+static bool registerTouchEventDriverPersonality() {
+    static bool registered=false;
+    return registerScopedEventDriverPersonality(registered,kEldenTouchVendorID,kEldenTouchProductID,0x0du,0x04u,kEldenTouchProbeScore,"ELDEN_TOUCH_PERSONALITY",true,false);
+}
+// Wave 28r: pure 0x0c/0x01 Consumer Control personality (disableKeyboard=false, matching
+// 21H461 SwitchHIDDevice.cpp) paired with Managed Preferences HardwareKeyboardLastSeen=false.
+static bool registerButtonEventDriverPersonality() {
+    static bool registered=false;
+    return registerScopedEventDriverPersonality(registered,kEldenButtonVendorID,kEldenButtonProductID,0x0cu,0x01u,kEldenButtonProbeScore,"ELDEN_BUTTON_PERSONALITY",true,false);
+}
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
     IOTimerEventSource *timer=nullptr;
+    IOBufferMemoryDescriptor *touchReportBuffer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
     bool touchEnabled=false;
@@ -187,13 +264,16 @@ class NativeHidInput : public IOHIDDevice {
         if(!self || !self->inputLoop)return kIOReturnNotReady;
         IOReturn result=kIOReturnNotReady;
         // Worker context only. The publisher serializes the snapshot across
-        // all attempts; sleep outside the work-loop gate, at most24ms total.
+        // all attempts; Wave 31s2 short retry outside work-loop gate (3x2ms = 6ms max).
         for(unsigned attempt=0;attempt<4;++attempt){
             result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);
             if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;
-            if(attempt!=3)IOSleep(8);
+            if(attempt!=3)IOSleep(2);
         }
         return result;
+    }
+    static void touchNotifyV1(void *context) {
+        (void)touchNotify(context);
     }
     static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnBadArgument;
@@ -241,9 +321,17 @@ class NativeHidInput : public IOHIDDevice {
         }
         if(!slot){self->lastSeq=before;return kIOReturnSuccess;}
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
-        IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+        IOBufferMemoryDescriptor *buffer=self->touchReportBuffer;
+        bool owned=false;
+        if(buffer && buffer->getCapacity()>=sizeof(report)) {
+            buffer->setLength(sizeof(report));
+            memcpy(buffer->getBytesNoCopy(),report,sizeof(report));
+        } else {
+            buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
+            owned=true;
+        }
         IOReturn result=buffer?self->handleReport(buffer,0,0):kIOReturnNoMemory;
-        OSSafeReleaseNULL(buffer);
+        if(owned)OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
         if(result!=kIOReturnSuccess)return result;
@@ -297,7 +385,7 @@ class NativeHidInput : public IOHIDDevice {
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         native_hid_live_checkpoint(self);
-        if(self->touchOnly){source->setTimeoutMS(1000);return;}
+        if(self->touchOnly){self->hasEventDriverCached();source->setTimeoutMS(1000);return;}
         if(!self->down && !hasEventDriver(self,4)) {
             native_hid_input_observed(3,0);
             source->setTimeoutMS(1000);
@@ -317,10 +405,13 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
-    bool secondaryHelper() const {unsigned enabled=0;return touchOnly && PE_parse_boot_argn("elden-touch-helper",&enabled,sizeof(enabled)) && enabled==1;}
+    // Wave 28j: ELDEN_TOUCH_PERSONALITY (score=10000, 0x0d/0x04, Built-In=true) matches
+    // IOHIDEventDriver directly without prepending 0x0c/0x01 Consumer Control (before=12,1).
+    // Keep elden-touch-helper=2 as an explicit cmdline rollback while ignoring PE_builtin_boot_args's =1.
+    bool secondaryHelper() const {unsigned enabled=0;return touchOnly && PE_parse_boot_argn("elden-touch-helper",&enabled,sizeof(enabled)) && enabled==2;}
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(touchOnly&&!secondaryHelper()?"SPI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Lenovo Y700 Touch Screen":"Offline HID input probe");}
+    OSString *newTransportString() const override {return OSString::withCString(touchOnly&&!secondaryHelper()?"SPI":"GPIO");}
+    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Lenovo Y700 Touch Screen":"Elden Built-In Buttons");}
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
@@ -337,36 +428,51 @@ public:
     }
     bool start(IOService *provider) override {
         inputLoop=IOWorkLoop::workLoop();if(!inputLoop)return false;
-        // Request the normal generic HID event personality for this owned
-        // keyboard. This is a matching property, not a client entitlement.
-        if(!setProperty("HIDDefaultBehavior",true))return false;
+        // Do NOT set HIDDefaultBehavior=true: scoped IOProbeScore=10000 personalities match
+        // IOHIDEventDriver directly (matching SwitchHIDDevice.cpp on 21H461) without exposing
+        // this built-in button device to generic keyboard personalities.
+        setProperty("Built-In",true);
         unsigned touch=0;
         touchEnabled=PE_parse_boot_argn("sheng-touch-hid",&touch,sizeof(touch)) && touch==1;
+        if(!touchOnly){
+            setProperty("VendorID",(unsigned long long)kEldenButtonVendorID,32);
+            setProperty("ProductID",(unsigned long long)kEldenButtonProductID,32);
+            registerButtonEventDriverPersonality();
+        }
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
         // report's fingers as one digitizer collection with a child per finger. Without it a touch screen gets one event per finger,
         // and backboardd takes each as the whole touch set, so no two fingers are ever down together for UIKit (no pinch, no
         // multi-finger or system gestures).
-        if(touchOnly||touchEnabled){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);}
+        if(touchOnly||touchEnabled){
+            setProperty("VendorID",(unsigned long long)kEldenTouchVendorID,32);
+            setProperty("ProductID",(unsigned long long)kEldenTouchProductID,32);
+            setProperty("Built-In",true);
+            setProperty("DisplayIntegrated",true);
+            setProperty("DigitizerCollectionDispatch",true);
+            registerTouchEventDriverPersonality();
+        }
         if(!IOHIDDevice::start(provider))return false;
+        if(touchOnly||touchEnabled) {
+            touchReportBuffer=IOBufferMemoryDescriptor::withCapacity(72,kIODirectionNone);
+            if(!touchReportBuffer){IOHIDDevice::stop(provider);return false;}
+        }
         timer=IOTimerEventSource::timerEventSource(this,tick);
         if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
-            OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
+            OSSafeReleaseNULL(timer);OSSafeReleaseNULL(touchReportBuffer);IOHIDDevice::stop(provider);return false;
         }
-        if(touchOnly||touchEnabled) {
-            if(&elden_touch_set_sink_v2)elden_touch_set_sink_v2(&NativeHidInput::touchNotify,this);
-        }
+        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotifyV1,this);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
         setProperty("OfflineInputProbe",!touchOnly);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
-        if((touchOnly||touchEnabled) && &elden_touch_set_sink_v2)elden_touch_set_sink_v2(nullptr,nullptr);
+        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
         IOHIDDevice::stop(provider);
     }
-    void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
+    void free() override {OSSafeReleaseNULL(touchReportBuffer);OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}
 };
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}

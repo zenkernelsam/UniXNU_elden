@@ -1,0 +1,121 @@
+{
+  "schema": "elden-stage7-repro-closure-v1",
+  "wave": "48s2",
+  "live_champion_baseline": {
+    "wave": "47s9",
+    "commit": "5be25c7",
+    "boot_image_sha256": "d6dd03cd302680bedb2e18fe18073afee276c0db773535e95875994252618fe1",
+    "notes": "Wave 47-Sprint 9 (5be25c7, 33rd consecutive 2/2 certified wave; out-of-box sleep -262 mA, Explore C ultra -167 mA / -74.1%) + A9 kernel hygiene & repro closure refresh."
+  },
+  "source_closed_objects": {
+    "ubc_subr.o": {
+      "status": "source_patch_archived",
+      "patch_file": "patches/xnu/elden-ubc-subr-bt-guard-64.patch",
+      "patch_sha256": "093cd5de7134d6a8d3670cf99626091d98867d9bb8534f3f877bb2aa1e024753",
+      "upstream_repo": "https://github.com/apple-oss-distributions/xnu.git",
+      "upstream_commit": "d8b80295118ef25ac3a784134bcf95cd8e88109f",
+      "base_source_path": "bsd/kern/ubc_subr.c",
+      "base_source_sha256": "484882286fa438f52eeabf38af199538201152b5d067746fd0d44cd6509945d8",
+      "patched_source_sha256": "5d95dbae93c5261a19ca60037c4ad78c71f8272ac333cd27876a7648f9e86bc6",
+      "active_object_bytes": 282968,
+      "active_object_sha256": "d6ae8e77585aaef511bbac3c4579527a8ae71193fa164e96d8b9588d122ea3dc",
+      "generated_header_recipe": "tools/prepare_bt_address17.py generates the 55-rule EldenBtTextGuard.h from original usr/sbin/bluetoothd (55 BT rules + 4 baseline fixups = 59 total).",
+      "scalar_required": true,
+      "no_mod_init_func": true
+    },
+    "TransactionGate.o": {
+      "status": "source_verified_in_repo",
+      "sources": {
+        "drivers/EldenSpmi/TransactionGate.c": "4993b2ad849ce384b520475939072f43ff9f8bc805088f03457179179c9bb729",
+        "drivers/EldenSpmi/TransactionGate.h": "393f82425227a8fab8d71855969cdc5b5b03885327b631e81e66cf45bb9b91c6"
+      },
+      "active_object_bytes": 968,
+      "active_object_sha256": "57e2b51b54d0678b2fdb278917ed8f18da601254ba6998f1a8cbd3b6d5eea970",
+      "exports": [
+        "_elden_spmi_transaction_acquire",
+        "_elden_spmi_transaction_release",
+        "_elden_spmi_transaction_state"
+      ],
+      "compile_recipe": "clang -target arm64-apple-ios17.0 -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -nostdinc -isystem <clang-resource-dir>/include -Wall -Wextra -Werror -I drivers/EldenSpmi -c drivers/EldenSpmi/TransactionGate.c -o TransactionGate.o",
+      "host_unit_test": "tools/test_spmi_transaction_gate.py",
+      "scalar_required": true,
+      "no_mod_init_func": true
+    },
+    "linux-runtime-support.o": {
+      "status": "source_verified_in_repo",
+      "sources": {
+        "tools/linux_runtime_support.c": "5f1b7bdc2bbc567cc23a9bc8334b2a31316e09689a0791bb380004f40fd2d543"
+      },
+      "active_object_bytes": 504,
+      "active_object_sha256": "f9b82c7a9484d06e6f7f010097457dd1a9d1fb19376b71a4d680db3677a77cd3",
+      "exports": [
+        "___cxa_atexit",
+        "___llvm_profile_get_size_for_buffer_internal",
+        "___llvm_profile_write_buffer_internal"
+      ],
+      "compile_recipe": "clang -target arm64-apple-ios17.0 -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -nostdinc -isystem <clang-resource-dir>/include -Wall -Wextra -Werror -c tools/linux_runtime_support.c -o linux-runtime-support.o",
+      "platform_scope": "Linux/WSL LLVM cross-link only; omitted on native macOS Xcode builds.",
+      "scalar_required": true,
+      "no_mod_init_func": true
+    }
+  },
+  "cross_repo_upstream_archives": {
+    "libArmDTPlatform.a": {
+      "bytes": 203864,
+      "sha256": "2239d8a8caaaf95403b0ae91c7c3f482759468cd652fab43e463002a8a024c1f",
+      "members": [
+        {
+          "name": "ArmDTPlatform.o",
+          "bytes": 202336
+        }
+      ],
+      "upstream_source": "UniXNU ArmDTPlatform.cpp + Stage 7 outside-RAM & EldenRtc owner hooks",
+      "build_recipe": "tools/build_elden_rtc.py (with tools/build_current_units.py platform unit overlay) using -mgeneral-regs-only -target-feature -neon -target-feature -fp-armv8"
+    },
+    "libArmCpu.a": {
+      "bytes": 261152,
+      "sha256": "27311ef001626b5eeeb551bb2093c9154730b1708f91f2fb278993e8dbf38ce3",
+      "members": [
+        {
+          "name": "ArmCpu.o",
+          "bytes": 258536
+        }
+      ],
+      "upstream_source": "UniXNU ArmCpu + drivers/EldenCpuActivation/ + drivers/EldenCpuPower/",
+      "build_recipe": "tools/build_current_units.py SM8750 8-core (2 Prime + 6 Perf) scalar compilation with -mgeneral-regs-only"
+    },
+    "libRamBlock.a": {
+      "bytes": 303216,
+      "sha256": "f12f48382eea721c0af2831b7240b8e06f2f347cab2c57b9ea6b5fdd00f2ad0f",
+      "members": [
+        {
+          "name": "NativeRamBlock.o",
+          "bytes": 301304
+        }
+      ],
+      "upstream_source": "UniXNU NativeRamBlock + drivers/EldenDataCapacity/ + drivers/EldenPersistentData/ (ELDEN_DATA_STORE PersistOverlay)",
+      "build_recipe": "tools/build_current_units.py scalar compilation with persistent Data overlay hooks and -mgeneral-regs-only"
+    }
+  },
+  "immutable_external_inputs": {
+    "UEFI-mem16g-outside-earlywdt.fd": {
+      "bytes": 4194304,
+      "sha256": "22f6d1dd69372c45a249e88ad90619fe43819bd6ae1376a7ac42276c6f37ebc5"
+    },
+    "BootShim.bin": {
+      "bytes": 128,
+      "sha256": "34a99858ec2073071553af5b338bec6cd0a048d895f38828ddcbf8a4a7d42e99"
+    }
+  },
+  "wave47_scalar_hygiene_sources": {
+    "patches/xnu/EldenWatchdogPolicy.inc": "f1195c3a583ac518fb9e7031785eb91badd06a5e3a714788e196da795a0cccee",
+    "scripts/elden_hygiene_flags.py": "337f97a05957f5e6c4d26fe8dc96e60c586956551bab94525d7d0b11caf941da",
+    "drivers/EldenWifi/portable/l45/EldenWifiDeepPs.h": "41cf75d3a89f0e4c420775bbeda46083da8daeab0256dd656e9b1323f63cc575",
+    "profiles/v104-display-cache/sources/EldenDpuPanelSleep.h": "ad1fb7f77ecce21e2cfd4bb20ef1adfc409ceb4e500aff80033e8d46a39c9278",
+    "profiles/v104-display-cache/sources/EldenDpuDarkVfp.h": "277113d6a4bc00a6c8986f9df096e20252e537e4e4e01215e8146afdd81f7734",
+    "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h": "68e876211ec916a13f4b3f5ec6f720898fbf410fa579f2e83cacbb61000fe290",
+    "profiles/v104-display-cache/sources/EldenDpuPcc.h": "0ce0e0fd49aa6441fad215844d9756b62fc4f1c570e3576d79ff3cc0b50a0c40",
+    "profiles/v91/sources/cpu/EldenLlccIsland.h": "aa8c526ddf2f7ab8f33fcbbfd82e0f60934a665515802decdcd6ae0f7093b0c4",
+    "scripts/driver-patches/EldenUsbDebugXnu.inc": "0cd197392321714a609f8864d79275888798751806f170ed4f85326654da17ce"
+  }
+}

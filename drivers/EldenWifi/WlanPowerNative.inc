@@ -14,7 +14,7 @@ static int platform_enter(uint64_t deadline=0){
     for(unsigned n=0;n<1000&&now_us(nullptr)<deadline;n++){
         unsigned expected=0;
         if(__atomic_compare_exchange_n(&platform_io_busy,&expected,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return 0;
-        IOSleep(1);
+        IOSleep(1); /* GUARDRAIL_ALLOW: WCN power-state serialization, non-hotpath */
     }
     return -11;
 }
@@ -35,9 +35,20 @@ static int platform_get(Context **out){
     if(!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted)return -11;
     unsigned state=__atomic_load_n(&platform_init_state,__ATOMIC_ACQUIRE);
     if(state==2){*out=__atomic_load_n(&active,__ATOMIC_ACQUIRE);return 0;}
+    if(state==1){
+        for(unsigned n=0;n<1000&&state==1;n++){
+            IOSleep(1); /* GUARDRAIL_ALLOW: WCN platform init wait, non-hotpath */
+            state=__atomic_load_n(&platform_init_state,__ATOMIC_ACQUIRE);
+        }
+        if(state==2){*out=__atomic_load_n(&active,__ATOMIC_ACQUIRE);return 0;}
+    }
     if(state)return -11;
     unsigned expected=0;
-    if(!__atomic_compare_exchange_n(&platform_init_state,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return -11;
+    if(!__atomic_compare_exchange_n(&platform_init_state,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
+        for(unsigned n=0;n<1000&&__atomic_load_n(&platform_init_state,__ATOMIC_ACQUIRE)==1;n++)IOSleep(1); /* GUARDRAIL_ALLOW: WCN platform init wait, non-hotpath */
+        if(__atomic_load_n(&platform_init_state,__ATOMIC_ACQUIRE)==2){*out=__atomic_load_n(&active,__ATOMIC_ACQUIRE);return 0;}
+        return -11;
+    }
     Context *c=new Context;
     if(!c||!c->map()){
         if(c)delete c;__atomic_store_n(&platform_init_state,3,__ATOMIC_RELEASE);return -12;
@@ -104,7 +115,7 @@ static int wlan_shutdown(uint64_t deadline){
             if(c&&(elden_wcn_shared_snapshot(&c->shared,&snap)||snap.held||snap.state[EldenWcnWlan]!=EldenWcnLeaseOff))rc=-71;
             return wlan_api_leave(rc);
         }
-        IOSleep(10);
+        IOSleep(10); /* GUARDRAIL_ALLOW: WCN shutdown quiesce wait, non-hotpath */
     }
     return -110;
 }

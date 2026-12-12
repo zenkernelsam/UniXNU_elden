@@ -52,5 +52,72 @@ int main(void){
         reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));f.regs[reg]^=1;
         CHECK(elden_aw99706_set_level(&s,24)==EldenBlVerify&&f.count==0);
     }
-    printf("AW99706: %u checks, original trace, zero/off/re-enable, no MTP or configuration writes\n",checks);return 0;
+    /* Wave 41s2: level==0 blank path tolerates transient open(0x12)/flags(0x10),
+     * still rejects shorted(0x13), and writes 0x04=0, 0x05=0, 0x0D=0x78. */
+    reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));
+    f.regs[0x10]=0x08;f.regs[0x12]=0x3c;
+    CHECK(!elden_aw99706_set_level(&s,0));
+    CHECK(f.regs[4]==0&&f.regs[5]==0&&f.regs[0x0d]==0x78&&!s.enabled&&s.level==0);
+    /* shorted(0x13) remains fatal even on level==0 */
+    reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));
+    f.regs[0x13]=0x01;
+    CHECK(elden_aw99706_set_level(&s,0)==EldenBlFault&&s.failed&&f.count==0);
+    /* elden_aw99706_force_blank succeeds even after s.failed==true and clears 0x0D to 0x78 */
+    f.regs[0x13]=0;
+    CHECK(!elden_aw99706_force_blank(&s));
+    CHECK(f.regs[4]==0&&f.regs[5]==0&&f.regs[0x0d]==0x78&&!s.enabled&&s.level==0&&s.failed);
+    /* force_blank rejects POR-reset chip (0x0D==0) without writing */
+    reset(&f);f.regs[0x0d]=0;s.led_config=0;s.io=io;
+    CHECK(elden_aw99706_force_blank(&s)==EldenBlConfiguration&&f.count==0);
+    /* 10x sleep/wake cycles (0x78 <-> 0xF8) with wake transient flags tolerated by gAwWakeGrace */
+    reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));
+    for(unsigned cyc=0;cyc<10;++cyc){
+        f.regs[0x10]=0x08;f.regs[0x12]=0x04;
+        CHECK(!elden_aw99706_set_level(&s,0));
+        CHECK(f.regs[0x0d]==0x78&&!s.enabled);
+        f.regs[0x10]=0;f.regs[0x12]=0;
+        CHECK(!elden_aw99706_set_level(&s,1597));
+        CHECK(f.regs[0x0d]==0xf8&&s.enabled&&s.level==1597);
+        /* Immediate post-wake transient flags absorbed by gAwWakeGrace */
+        f.regs[0x10]=0x08;f.regs[0x12]=0x3c;
+        CHECK(!elden_aw99706_set_level(&s,1600+(cyc&7)));
+        CHECK(f.regs[0x0d]==0xf8&&s.enabled);
+        f.regs[0x10]=0;f.regs[0x12]=0;
+    }
+    /* Host model of BacklightRuntime displayOff/savedLevel gating + restore */
+    {
+        bool displayOff=false;uint16_t savedLevel=1597;uint16_t logicalLevel=1597;
+        uint16_t fadeTo=1597;
+        reset(&f);CHECK(!elden_aw99706_inspect(&s,&io));
+        CHECK(!elden_aw99706_set_level(&s,logicalLevel));
+        /* Display off -> hwLevel forced to 0, savedLevel preserved */
+        displayOff=true;
+        unsigned hw=displayOff?0u:logicalLevel;
+        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==1597);
+        /* Delayed fade to non-zero target while displayOff updates savedLevel to fade.to */
+        fadeTo=2048;logicalLevel=1800;if(fadeTo>0)savedLevel=fadeTo;
+        hw=displayOff?0u:logicalLevel;
+        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==2048);
+        /* Wave 41s3: fade-out to 0 (fade.to==0) with non-zero intermediate steps
+         * (2048 -> 1200 -> 300 -> 45 -> 0) MUST NOT overwrite savedLevel */
+        fadeTo=0;
+        const uint16_t fadeOutSteps[]={1200,300,45,0};
+        for(unsigned i=0;i<sizeof(fadeOutSteps)/sizeof(fadeOutSteps[0]);++i){
+            logicalLevel=fadeOutSteps[i];
+            if(fadeTo>0)savedLevel=fadeTo;
+            hw=displayOff?0u:logicalLevel;
+            CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0x78&&savedLevel==2048);
+        }
+        /* Also verify fade-out while displayOff==false does not clobber savedLevel */
+        displayOff=false;fadeTo=0;logicalLevel=45;
+        if(fadeTo>0)savedLevel=fadeTo;
+        CHECK(savedLevel==2048);
+        /* Display wake when logicalLevel==0 restores full savedLevel=2048 (not dim 45) */
+        logicalLevel=0;
+        if(!displayOff&&logicalLevel==0)logicalLevel=savedLevel?savedLevel:1597;
+        hw=displayOff?0u:logicalLevel;
+        CHECK(!elden_aw99706_set_level(&s,hw)&&f.regs[0x0d]==0xf8&&s.level==2048&&s.enabled);
+    }
+    printf("AW99706: %u checks, original trace, zero/off/re-enable, force_blank, displayOff gating, no MTP or configuration writes\n",checks);
+    return 0;
 }

@@ -90,6 +90,22 @@ int main(){
     join.key_length=12;CHECK(request(true,kAssociate,&join,sizeof join)==EINVAL);
     join.key_cipher=10;memcpy(join.key,"testpassword",12);
     CHECK(!request(true,kAssociate,&join,sizeof join)&&joins==2&&key_sent=="testpassword");
+    // Wave 40 #04: WPA3-SAE / PMF Apple80211 IOCTL bridge checks
+    uint8_t caps12[12]={};CHECK(!request(false,kCardCaps,caps12,sizeof caps12)&&(caps12[6]&0x10u));
+    uint8_t caps23[23]={};CHECK(!request(false,kCardCaps,caps23,sizeof caps23)&&(caps23[6]&0x10u));
+    CHECK(!request(true,kClearPmksaCache,nullptr,0));
+    assoc_request sae={};sae.version=1;sae.auth_lower=1;sae.auth_upper=0x1000u;sae.ssid_length=4;memcpy(sae.ssid,"test",4);
+    sae.key_cipher=10;sae.key_length=16;memcpy(sae.key,"wpa3secret\0\0\0\0\0\0",16);sae.flags=0xc0u;
+    const uint8_t saeRsn[28]={48,26,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,8,0xc0,0,0,0,0,0x0f,0xac,6};
+    sae.rsn_ie_len=sizeof saeRsn;memcpy(sae.rsn_ie,saeRsn,sizeof saeRsn);
+    CHECK(!request(true,kAssociate,&sae,sizeof sae)&&joins==3&&key_sent=="wpa3secret");
+    uint32_t authOut[3]={};CHECK(!request(false,kAuthType,authOut,sizeof authOut)&&authOut[2]==0x1000u);
+    uint8_t ieBuf[64]={};CHECK(request(false,kRsnIe,ieBuf,sizeof ieBuf)==ENOENT);
+    status.state=NW_STA_ASSOC;memcpy(status.bssid,b.bssid,6);
+    bsses[0].ie_len=31;memcpy(bsses[0].ie,saeRsn,28);bsses[0].ie[28]=244;bsses[0].ie[29]=1;bsses[0].ie[30]=0x20;
+    CHECK(!request(false,kRsnIe,ieBuf,sizeof ieBuf)&&!memcmp(ieBuf,saeRsn,sizeof saeRsn));
+    uint8_t rsnxeBuf[16]={};CHECK(!request(false,kRsnXe,rsnxeBuf,sizeof rsnxeBuf)&&rsnxeBuf[0]==244&&rsnxeBuf[1]==1&&rsnxeBuf[2]==0x20);
+    status.state=NW_STA_IDLE;
     status.state=NW_STA_UP;status.freq_mhz=5180;status.signal_dbm=-43;memcpy(status.ssid,"test",4);status.ssid_len=4;
     events->connect_done(NW_RES_OK);CHECK(world.running&&gAssocResult==kAssocOk);
     events->connect_done(NW_RES_BAD_KEY);CHECK(gAssocResult==kAssocBadKey);

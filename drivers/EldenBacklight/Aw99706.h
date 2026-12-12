@@ -28,6 +28,7 @@ enum {EldenBlOk=0,EldenBlArgument=-1,EldenBlIo=-2,EldenBlIdentity=-3,
 int elden_aw99706_inspect(EldenAw99706 *state,const EldenBacklightIo *io);
 int elden_aw99706_set_level(EldenAw99706 *state,unsigned level);
 int elden_aw99706_check_health(EldenAw99706 *state);
+int elden_aw99706_force_blank(EldenAw99706 *state);
 #ifdef __cplusplus
 }
 #endif

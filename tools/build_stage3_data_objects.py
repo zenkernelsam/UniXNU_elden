@@ -298,7 +298,7 @@ def build_ramblock_archive(out_dir: Path):
     obj = out_dir / 'NativeRamBlock.o'
     cmd[cmd.index('-o') + 1] = str(obj)
     insert_at = cmd.index('-cc1') + 1
-    cmd = cmd[:insert_at] + ['-D', 'ELDEN_DATA_STORE=1'] + cmd[insert_at:]
+    cmd = cmd[:insert_at] + ['-D', 'ELDEN_DATA_STORE=1', '-I', str(ROOT / 'drivers/EldenPersistentData')] + cmd[insert_at:]
 
     cwd = WORK_BASE / 'clean-bt-kernel-linux2/native/build/project/records/cpu-guard-20261111/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT'
     r = subprocess.run(cmd, cwd=cwd, capture_output=True)

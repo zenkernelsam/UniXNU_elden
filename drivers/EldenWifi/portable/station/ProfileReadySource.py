@@ -7,8 +7,8 @@ to the existing root-only socket's actual session by the kernel.
 import hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-STATION_SHA='516e1acd649bb4351932ebc678391270dac0a2dfbdb0373a2ff76443c6851781'
-HELPER_SHA='7fae6d9b36858816c907b47af292561f4248ad569890678dd86a980fd5b0ad31'
+STATION_SHA='1533ee391042e7c2a1be8f5f6a7f48101698631165fef2e7dba240c417de86ca'
+HELPER_SHA='0e22e8d6ef2005415e328bed8b10029a5ef274beab3692a5fb2a5d62725db507'
 
 def sha(data):return hashlib.sha256(data).hexdigest()
 
@@ -44,7 +44,7 @@ static bool elden_prepare_profile(const struct piano_wifi_8021x_profile *wire,
     if(!ready){
       wipe(ps->pmk,sizeof ps->pmk);ps->have=false;*prepared_generation=0;
       *profile=incoming;
-      if(!incoming.wpa2||set_pmk_profile(profile,ps)){
+      if(!incoming.wpa2||incoming.security==2||set_pmk_profile(profile,ps)||incoming.security==3){
         *prepared_generation=wire->generation;answer.status=0;
       }else answer.status=EIO;
     }else answer.status=0;

@@ -11,7 +11,7 @@ def service():
         nonlocal text
         if text.count(a)!=1:raise ValueError('Ambiguous key-store delta')
         text=text.replace(a,b)
-    replace('extern "C" bool native_aks_state_enabled(void);','extern "C" bool native_aks_state_enabled(void);\nextern "C" bool native_aks_key_operations_enabled(void);')
+    replace('extern "C" bool native_aks_state_enabled(void);','extern "C" bool native_aks_state_enabled(void);\nextern "C" bool native_aks_key_operations_enabled(void);\n#include "EldenAksCompat.h"\nextern "C" bool native_aks_appleid_compat_enabled(void);')
     first=text.index('bool deviceKey(uint8_t key[32]) {');last=text.index('void wrapTag(',first)
     text=text[:first]+'''bool deviceKey(uint8_t key[32]) {
     if (!native_aks_key_operations_enabled()) return false;
@@ -32,6 +32,22 @@ def service():
     replace('case kSelUnwrapKey: rc = unwrapKey(args); break;','case kSelUnwrapKey: if (native_aks_key_operations_enabled()) rc = unwrapKey(args); break;')
     replace('case kSelBagUuid: rc = bagUuid(args); break;','case kSelBagUuid: if (native_aks_key_operations_enabled()) rc = bagUuid(args); break;')
     replace('case kSelGeneration:\n','case kSelGeneration:\n            if (!native_aks_key_operations_enabled()) break;\n')
+    replace('        default: break;',
+            '        default:\n'
+            '            if (native_aks_appleid_compat_enabled()) {\n'
+            '                /* Wave 42-05: 21H461 read/bookkeeping selector fallback only;\n'
+            '                 * Passcode/Keybag write selectors remain kAksUnsupported. */\n'
+            '                static uint32_t elden_aks_notify_state = 0U;\n'
+            '                uint32_t out_cnt = args->scalarOutputCount;\n'
+            '                EldenAksDispatchResult dr = elden_aks_dispatch_selector(\n'
+            '                    selector, args->scalarInputCount, &out_cnt,\n'
+            '                    args->scalarOutput, &elden_aks_notify_state);\n'
+            '                if (dr.handled) {\n'
+            '                    args->scalarOutputCount = out_cnt;\n'
+            '                    rc = (IOReturn)dr.result;\n'
+            '                }\n'
+            '            }\n'
+            '            break;')
     replace('!setProperty("KeyOperationsAvailable", true)','!setProperty("KeyOperationsAvailable", native_aks_key_operations_enabled())')
     return text.encode()
 
@@ -49,15 +65,24 @@ static unsigned device_identity_ready;
 extern "C" bool native_aks_key_operations_enabled(void){
     return stateRequested==2 && native_aks_state_enabled() && __atomic_load_n(&device_identity_ready,__ATOMIC_ACQUIRE)==1;
 }
+extern "C" bool native_aks_appleid_compat_enabled(void){
+    unsigned disabled=0;
+    if(PE_parse_boot_argn("elden-no-appleid-fix",&disabled,sizeof(disabled)) && disabled!=0)return false;
+    return native_aks_key_operations_enabled();
+}
 extern "C" size_t native_aks_device_id(uint8_t *out,size_t capacity){
     if(!out || capacity<sizeof(device_identity) || !native_aks_key_operations_enabled())return 0;
     memcpy(out,device_identity,sizeof(device_identity));return sizeof(device_identity);
 }
 '''+marker)
-    replace('static unsigned attempted,refused,stateRequested,admitted,opens,calls;', 'static unsigned attempted,refused,stateRequested,admitted,opens,calls,keyCalls;')
+    replace('static unsigned attempted,refused,stateRequested,admitted,opens,calls;', 'static unsigned attempted,refused,stateRequested,admitted,opens,calls,keyCalls,errCalls;')
     replace('    if(n<=48){char line[120];', '''    if(selector==10 || selector==11 || selector==23 || selector==40){
         unsigned k=__atomic_add_fetch(&keyCalls,1,__ATOMIC_RELAXED);
         if(k<=32){char keyline[120];snprintf(keyline,sizeof(keyline),"\\nELDEN_KEY_OPERATION call=%u selector=%u result=%x\\n",k,selector,(unsigned)result);say(keyline);}
+    }
+    if(result!=0 && result!=(int32_t)0xe00002f0){
+        unsigned e=__atomic_add_fetch(&errCalls,1,__ATOMIC_RELAXED);
+        if(e<=64){char errline[120];snprintf(errline,sizeof(errline),"\\nELDEN_KEY_ERR err=%u call=%u selector=%u result=%x\\n",e,n,selector,(unsigned)result);say(errline);}
     }
     if(n<=48){char line[120];''')
     replace('    OSSafeReleaseNULL(chosen);','''    if(stateRequested==2 && chosen){

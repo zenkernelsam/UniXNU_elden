@@ -179,7 +179,88 @@ def source():
     text=re.sub(r'gHost\.(ready|poisoned)\s*=\s*(true|false);',store,text)
     for field in ('ready','poisoned'):text=text.replace('gHost.'+field,'__atomic_load_n(&gHost.'+field+',__ATOMIC_ACQUIRE)')
     for key,value in stores.items():text=text.replace(key,value)
-    return text.encode()
+    return wire_verified_table_cache(text).encode()
+
+def wire_verified_table_cache(text):
+    text=replace(text,'''#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  struct vr_view verified = {};
+  vm_offset_t verifiedStorage = 0;
+  vm_size_t verifiedStorageBytes = 0;
+  bool configureVerification ();
+#endif''','''#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  struct vr_view verified = {};
+  vm_offset_t verifiedStorage = 0;
+  vm_size_t verifiedStorageBytes = 0;
+  VrootTable vrootTable = {};
+  vm_offset_t tableHashStorage = 0, tableIndexStorage = 0;
+  vm_size_t tableHashBytes = 0, tableIndexBytes = 0;
+  bool configureVerification ();
+#endif''')
+    text=replace(text,'class NativeUfsBlock : public IOBlockStorageDevice {','''#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+#include "VerifiedTableCache.h"
+static VrootTableCache gVrootCache;
+static IOLock *gVrootLock = nullptr;
+static uint32_t gVrootCacheMiB = 8;
+static bool gVrootCacheParsed = false;
+struct VrootKernelOps {
+  void lock () { IOLockLock (gVrootLock); }
+  void unlock () { IOLockUnlock (gVrootLock); }
+  void sleep (void *event) { IOLockSleep (gVrootLock, event, THREAD_UNINT); }
+  void wakeup (void *event) { IOLockWakeup (gVrootLock, event, false); }
+  bool readPage (const VrootTable &table, uint64_t page, void *dst) {
+    return hostRead4k (0, table.firstLba + page, 1, dst) == kIOReturnSuccess;
+  }
+  bool sha256 (const void *data, size_t bytes, uint8_t out[32]) { return vr_xnu_crypto.sha256 (data, bytes, out) != 0; }
+};
+static bool vrootCacheWanted () {
+  if (!gVrootCacheParsed) {
+    uint32_t mib = 0;
+    if (PE_parse_boot_argn ("native-vroot-cache", &mib, sizeof (mib))) gVrootCacheMiB = mib;
+    gVrootCacheParsed = true;
+  }
+  return gVrootCacheMiB != 0;
+}
+static bool vrootCacheReady () {
+  if (gVrootCache.count) return true;
+  if (gVrootCacheMiB > UINT32_MAX / 256) return false;
+  const uint32_t count = gVrootCacheMiB * 256;
+  const vm_size_t pageBytes = static_cast<vm_size_t> (count) * 4096;
+  const vm_size_t entryBytes = round_page (static_cast<vm_size_t> (count) * sizeof (VrootCacheEntry));
+  vm_offset_t pages = 0, entries = 0;
+  if (!gVrootLock && !(gVrootLock = IOLockAlloc ())) return false;
+  if (kmem_alloc (kernel_map, &pages, pageBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) return false;
+  if (kmem_alloc (kernel_map, &entries, entryBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_ZERO), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    kmem_free (kernel_map, pages, pageBytes); return false;
+  }
+  gVrootCache.pages = reinterpret_cast<uint8_t *> (pages);
+  gVrootCache.entries = reinterpret_cast<VrootCacheEntry *> (entries);
+  gVrootCache.count = count;
+  return true;
+}
+#endif
+class NativeUfsBlock : public IOBlockStorageDevice {''')
+    text=replace(text,'      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);',
+                 '      VrootKernelOps vrootOps;\n      int status = (view->hashes == nullptr && vrootTable.pages)\n        ? vrootVerifyBlock (gVrootCache, vrootOps, vrootTable, *view, index, data, length, &vr_xnu_crypto)\n        : vr_verify_block (view, index, data, length, &vr_xnu_crypto);')
+    text=replace(text,'#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n    const vr_view *view;','#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n    const vr_view *view;\n    const VrootTable &vrootTable;')
+    text=replace(text,'#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n    , &verified','#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK\n    , &verified, vrootTable')
+    text=replace(text,'''#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (verifiedStorage) {
+    kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);
+    verifiedStorage = 0;
+  }
+#endif''','''#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (vrootTable.pages) {
+    VrootKernelOps vrootOps;
+    vrootTableDrop (gVrootCache, vrootOps, vrootTable);
+    if (tableHashStorage) { kmem_free (kernel_map, tableHashStorage, tableHashBytes); tableHashStorage = 0; }
+    if (tableIndexStorage) { kmem_free (kernel_map, tableIndexStorage, tableIndexBytes); tableIndexStorage = 0; }
+  }
+  if (verifiedStorage) {
+    kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);
+    verifiedStorage = 0;
+  }
+#endif''')
+    return text
 
 def pinned_root():
     text=(ROOT/'scripts/driver-patches/EldenPinnedRootXnu.inc').read_text()

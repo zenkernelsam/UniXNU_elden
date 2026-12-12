@@ -1,0 +1,81 @@
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -2510,3 +2510,22 @@
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+ }
++
++/*
++ * W42-02 (aligned with UniXNU-j716f j716f-vm-exit-diag.patch):
++ * Clear early pre-Data-mount EROFS retry throttle timestamp and wake
++ * vm_swapfile_create_needed once persistent /private/var mounts and
++ * /private/var/vm is ready.
++ */
++void j716f_vm_swap_kick(void);
++void
++j716f_vm_swap_kick(void)
++{
++	if (!vm_swap_enabled) {
++		return;
++	}
++	lck_mtx_lock(&vm_swap_data_lock);
++	vm_swapfile_last_failed_to_create_ts = 0;
++	lck_mtx_unlock(&vm_swap_data_lock);
++	thread_wakeup((event_t)&vm_swapfile_create_needed);
++}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8157,6 +8157,32 @@
+ extern void IOLog(const char *format, ...);
+ 
+ static int
++elden_vm_dir_ensure(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct mkdir_args request = {.path = scratch + 0xa00, .mode = 0755};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) {
++		error = mkdir(p, &request, &result);
++	}
++	if (error == EEXIST) {
++		error = 0;
++	}
++	if (!error) {
++		vnode_t vp = NULLVP;
++		if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current()) == 0) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_uid, 0);
++			VATTR_SET(&va, va_gid, 0);
++			(void)vnode_setattr(vp, &va, vfs_context_current());
++			vnode_put(vp);
++		}
++	}
++	return error;
++}
++
++static int
+ native_owner_data_prepare(proc_t p, user_addr_t scratch)
+ {
+ 	uint64_t base = 0, size = 0;
+@@ -8228,6 +8254,18 @@
+ 	if (!error) native_gpu_addon_prepare(p, scratch);
+ #endif
+ 	if (!error) native_staged_apps_prepare(p, scratch, data_mount);
++	if (!error) {
++		uint32_t vm_kick_opt = 1;
++		PE_parse_boot_argn("vm-swap-kick", &vm_kick_opt, sizeof(vm_kick_opt));
++		if (vm_kick_opt != 0) {
++			extern void j716f_vm_swap_kick(void) __attribute__((weak_import));
++			int vm_err = elden_vm_dir_ensure(p, scratch, "/private/var/vm");
++			IOLog("ELDEN_VM /private/var/vm ready err=%d kick=%u\n", vm_err, (unsigned)(&j716f_vm_swap_kick != NULL));
++			if (!vm_err && &j716f_vm_swap_kick) {
++				j716f_vm_swap_kick();
++			}
++		}
++	}
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;

@@ -35,6 +35,7 @@ static int frame(EldenWcnStartup *s){
             unsigned notify=elden_wcn_peripheral_notification(s->h4.buf,s->h4.have);
             if(notify){if(notify==s->expected_notification)s->notifications|=1u<<notify;continue;}
             if(s->h4.buf[0]==4&&s->h4.have>=3&&s->h4.buf[1]==0x10)return fail(s,EldenWcnStartupProtocol);
+            if(s->h4.buf[0]==0x02&&s->h4.have>=5&&s->h4.buf[1]==0xdc&&s->h4.buf[2]==0x2e){s->ignored++;continue;}
             return 1;
         }else if(result==PbH4Junk){if(++s->ignored>512)return fail(s,EldenWcnStartupProtocol);}
     }

@@ -43,12 +43,20 @@ static int rails(EldenWcnPower *p){
 static int read_targets(EldenWcnPower *p){
     for(unsigned i=0;i<EldenWcnRailCount;i++){
         const EldenWcnRailSpec *r=&elden_wcn_rail_specs[i];
-        int rc=p->io.rail_read(p->io.context,(EldenWcnRail)i,&p->before[i]);
-        if(rc)return rc;
-        const EldenWcnRailState *s=&p->before[i];
-        if(s->mv>r->maximum||s->mode==0xee||((s->enable&0x80)&&!(s->status&0x80)))
-            return EldenWcnPowerIdentity;
-        p->target[i]=s->mv>r->minimum?s->mv:r->minimum;
+        for(unsigned attempt=0;;attempt++){
+            int rc=p->io.rail_read(p->io.context,(EldenWcnRail)i,&p->before[i]);
+            if(rc)return rc;
+            const EldenWcnRailState *s=&p->before[i];
+            if(s->mv>r->maximum||s->mode==0xee)
+                return EldenWcnPowerIdentity;
+            if((s->enable&0x80)&&!(s->status&0x80)){
+                if(attempt>=10)return EldenWcnPowerIdentity;
+                p->io.delay_us(p->io.context,1000);
+                continue;
+            }
+            p->target[i]=s->mv>r->minimum?s->mv:r->minimum;
+            break;
+        }
     }
     return 0;
 }

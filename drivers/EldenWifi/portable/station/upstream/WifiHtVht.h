@@ -159,18 +159,35 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.vhtRxMcs = vhtLimit(apTxMap, kOwnVhtMcsMap);
   c.vhtTxMaxRate = apRxHighest;
   c.vhtTxMcs = rxLimited;
-  // 80 MHz: the VHT operation's width 1 and its first centre segment (a channel number)
+  // 80 MHz: VHT operation width 1 (80 MHz), width 2 (160 MHz -> primary 80 MHz sub-segment),
+  // or width 3 (80+80 MHz -> primary 80 MHz seg0). Keeps 80 MHz on Wi-Fi 6/7 160 MHz APs
+  // without programming an invalid 160 MHz center frequency in VHT80 mode (W49-A1).
   const uint32_t width = net.vhtOp[0], seg0 = net.vhtOp[1];
-  if (width >= 1 && seg0) {
-    c.bw80 = true;
-    c.peerFlags |= kWmiPeerFlag80;
-    c.centerFreq = 5000 + 5 * seg0;
-    c.ht40Above = c.bw40 && c.ht40Above;
+  uint32_t seg80 = 0;
+  if (seg0) {
+    if (width == 1 || width == 3) {
+      seg80 = seg0;
+    } else if (width == 2) {
+      const uint32_t c160 = 5000 + 5 * seg0;
+      if (freq < c160 && seg0 > 8) seg80 = seg0 - 8;
+      else if (freq > c160) seg80 = seg0 + 8;
+    }
+  }
+  if (seg80) {
+    const uint32_t center80 = 5000 + 5 * seg80;
+    const uint32_t diff = center80 > freq ? center80 - freq : freq - center80;
+    if (diff == 10 || diff == 30) {
+      c.bw80 = true;
+      c.peerFlags |= kWmiPeerFlag80;
+      c.centerFreq = center80;
+      c.ht40Above = c.bw40 && c.ht40Above;
+    }
   }
   c.phyMode = c.bw80 ? kWmiModeVht80 : c.bw40 ? kWmiModeVht40 : kWmiModeVht20;
   return c;
 }
 
 inline const char *phyKindName(uint32_t kind) { return kind == kPhyVht ? "VHT" : kind == kPhyHt ? "HT" : "legacy"; }
+inline uint32_t phyWidthMhz(const PhyChoice &c) { return c.bw80 ? 80u : c.bw40 ? 40u : 20u; }
 
 }  // namespace pianowifi
