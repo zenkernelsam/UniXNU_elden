@@ -45,6 +45,20 @@ extern "C" {
 bool elden_compat_is_appstore_container(const char *path);
 
 /*
+ * Returns true iff [token, token + token_len) exactly matches one of the 4
+ * internal Elden compatibility dylibs (used to scrub inherited DYLD_INSERT_LIBRARIES
+ * from child processes and non-whitelisted 3rd-party apps at execve).
+ */
+bool elden_compat_is_internal_library(const char *token, size_t token_len);
+
+/*
+ * Returns true iff a whitelisted executable path must reside on a read-only mount
+ * (sealed rootfs). True for all system daemons (under /usr/libexec or /System/Library,
+ * /Applications/AppStore.app/AppStore); false only for AppStore.app containers on Data.
+ */
+bool elden_compat_requires_readonly_mount(const char *path);
+
+/*
  * Resolve which clean-room dylib (if any) should be injected at execve for `path`.
  * Returns NULL if:
  *   - is_third_party_app == true,

@@ -84,3 +84,34 @@ bool elden_install_ipa_admit_21h461(uint32_t min_os_major,
     }
     return true;
 }
+
+bool elden_install_ipa_admit_21h461_v2(uint32_t min_os_major,
+                                       uint32_t min_os_minor,
+                                       uint32_t cryptid,
+                                       bool has_arm64_slice,
+                                       bool has_ipad_family,
+                                       bool has_unsupported_hw_caps,
+                                       bool install_policy_enabled,
+                                       bool fairplay_provider_ready,
+                                       bool has_original_apple_sig,
+                                       bool has_appstore_receipt,
+                                       bool has_embedded_mobileprovision) {
+    if (!has_arm64_slice) {
+        return false;
+    }
+    if (min_os_major > ELDEN_TARGET_OS_MAJOR_21H461 ||
+        (min_os_major == ELDEN_TARGET_OS_MAJOR_21H461 && min_os_minor > ELDEN_TARGET_OS_MINOR_21H461)) {
+        return false;
+    }
+    if (!install_policy_enabled && (!has_ipad_family || has_unsupported_hw_caps)) {
+        return false;
+    }
+    if (cryptid == 0U) {
+        return true;
+    }
+    if (cryptid == 1U) {
+        return fairplay_provider_ready && has_original_apple_sig &&
+               has_appstore_receipt && !has_embedded_mobileprovision;
+    }
+    return false;
+}

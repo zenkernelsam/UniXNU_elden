@@ -6,7 +6,7 @@ static EldenVdog gEldenVdog;
 static bool eldenVdogTrialReady(void)
 {
   if(!elden_recovery_rpc_ready()||elden_recovery_deadline_remaining()<60||
-     !eldenDeadlineDataReady()||gEldenUsb.failed||!gEldenUsb.active||
+     !eldenDeadlineDataReady()||gEldenUsb.failed||(!gEldenUsb.active&&!__atomic_load_n(&gEldenUsbAppleMode,__ATOMIC_ACQUIRE))||
      current_processor()!=gEldenUsb.processor)return false;
   return true;
 }

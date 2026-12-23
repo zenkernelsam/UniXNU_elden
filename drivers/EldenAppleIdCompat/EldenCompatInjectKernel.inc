@@ -39,7 +39,10 @@ elden_compat_resolve_target_library(struct image_params *imgp, bool is_third_par
 
     const char *path = NULL;
     char *vnbuf = NULL;
+    bool vp_readonly = false;
     if (imgp->ip_vp != NULLVP) {
+        mount_t mp = vnode_mount(imgp->ip_vp);
+        vp_readonly = (mp != NULL) && ((vfs_flags(mp) & MNT_RDONLY) != 0U);
         vnbuf = kalloc_data(MAXPATHLEN, Z_WAITOK);
         if (vnbuf != NULL) {
             int vnlen = MAXPATHLEN;
@@ -47,8 +50,14 @@ elden_compat_resolve_target_library(struct image_params *imgp, bool is_third_par
                 path = vnbuf;
             }
         }
-    }
-    if (path == NULL && imgp->ip_strings != NULL) {
+        /* Never fall back to untrusted ip_strings when a live vnode failed vn_getpath(). */
+        if (path == NULL) {
+            if (vnbuf != NULL) {
+                kfree_data(vnbuf, MAXPATHLEN);
+            }
+            return NULL;
+        }
+    } else if (imgp->ip_strings != NULL) {
         const size_t key_len = sizeof(EXECUTABLE_KEY) - 1U;
         if (strncmp(imgp->ip_strings, EXECUTABLE_KEY, key_len) == 0) {
             path = imgp->ip_strings + key_len;
@@ -57,6 +66,10 @@ elden_compat_resolve_target_library(struct image_params *imgp, bool is_third_par
 
     const char *lib = elden_compat_library_for_path_v2(path, is_third_party_app,
                                                        loc_off, aid_off, inst_on);
+    if (lib != NULL && imgp->ip_vp != NULLVP &&
+        elden_compat_requires_readonly_mount(path) && !vp_readonly) {
+        lib = NULL;
+    }
     if (vnbuf != NULL) {
         kfree_data(vnbuf, MAXPATHLEN);
     }
@@ -79,6 +92,54 @@ elden_compat_env_list_contains(const char *list, const char *needle)
     return false;
 }
 
+static bool
+elden_compat_env_has_internal_dyld(struct image_params *imgp)
+{
+    static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
+    const size_t prefix_len = sizeof(prefix) - 1U;
+    char *entry = imgp->ip_endargv;
+    while (entry < imgp->ip_strendp) {
+        const size_t size = strlen(entry) + 1U;
+        if (strncmp(entry, prefix, prefix_len) == 0) {
+            const char *p = entry + prefix_len;
+            while (p != NULL && *p != '\0') {
+                const char *colon = strchr(p, ':');
+                const size_t seg_len = colon ? (size_t)(colon - p) : strlen(p);
+                if (elden_compat_is_internal_library(p, seg_len)) {
+                    return true;
+                }
+                p = colon ? (colon + 1) : NULL;
+            }
+        }
+        entry += size;
+    }
+    return false;
+}
+
+static void
+elden_compat_append_filtered_tokens(char *dst, size_t capacity, size_t prefix_len, const char *list)
+{
+    const char *p = list;
+    while (p != NULL && *p != '\0') {
+        const char *colon = strchr(p, ':');
+        const size_t seg_len = colon ? (size_t)(colon - p) : strlen(p);
+        if (seg_len > 0U && !elden_compat_is_internal_library(p, seg_len)) {
+            size_t cur = strlen(dst);
+            if (cur > prefix_len && cur + 1U < capacity) {
+                dst[cur++] = ':';
+                dst[cur] = '\0';
+            }
+            const size_t avail = (cur + 1U < capacity) ? (capacity - 1U - cur) : 0U;
+            const size_t copy_len = (seg_len < avail) ? seg_len : avail;
+            if (copy_len > 0U) {
+                memcpy(dst + cur, p, copy_len);
+                dst[cur + copy_len] = '\0';
+            }
+        }
+        p = colon ? (colon + 1) : NULL;
+    }
+}
+
 static int
 elden_compat_inject_env(struct image_params *imgp, int pointer_size)
 {
@@ -86,14 +147,15 @@ elden_compat_inject_env(struct image_params *imgp, int pointer_size)
         return 0;
     }
     const char *library = elden_compat_resolve_target_library(imgp, false);
-    if (library == NULL) {
+    if (library == NULL && !elden_compat_env_has_internal_dyld(imgp)) {
         return 0;
     }
 
     static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
     const size_t prefix_len = sizeof(prefix) - 1U;
     const size_t env_span = (size_t)(imgp->ip_strendp - imgp->ip_endargv);
-    const size_t capacity = env_span + sizeof(prefix) + strlen(library) + 2U;
+    const size_t lib_len = (library != NULL) ? strlen(library) : 0U;
+    const size_t capacity = env_span + sizeof(prefix) + lib_len + 2U;
     char *value = kalloc_data(capacity, Z_WAITOK);
     if (value == NULL) {
         return ENOMEM;
@@ -107,10 +169,9 @@ elden_compat_inject_env(struct image_params *imgp, int pointer_size)
             entry += size;
             continue;
         }
-        if (value[prefix_len] != '\0' && entry[prefix_len] != '\0') {
-            strlcat(value, ":", capacity);
-        }
-        strlcat(value, entry + prefix_len, capacity);
+        /* Scrub any inherited internal libElden*.dylib tokens so child processes
+         * and 3rd-party apps never inherit parent daemon injections. */
+        elden_compat_append_filtered_tokens(value, capacity, prefix_len, entry + prefix_len);
         memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
         imgp->ip_strendp -= size;
         imgp->ip_strspace += size;
@@ -118,11 +179,16 @@ elden_compat_inject_env(struct image_params *imgp, int pointer_size)
         imgp->ip_envc--;
     }
 
-    if (!elden_compat_env_list_contains(value + prefix_len, library)) {
+    if (library != NULL && !elden_compat_env_list_contains(value + prefix_len, library)) {
         if (value[prefix_len] != '\0') {
             strlcat(value, ":", capacity);
         }
         strlcat(value, library, capacity);
+    }
+
+    if (value[prefix_len] == '\0') {
+        kfree_data(value, capacity);
+        return 0;
     }
 
     int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);

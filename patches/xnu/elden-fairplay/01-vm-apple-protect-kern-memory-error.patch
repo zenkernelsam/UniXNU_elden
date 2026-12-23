@@ -1,0 +1,14 @@
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -624,8 +624,10 @@
+ 		if (ret) {
+ 			/*
+ 			 * Decryption failed.  Abort the fault.
++			 * Preserve fatal KERN_MEMORY_ERROR (SIGBUS) instead of
++			 * collapsing into KERN_ABORTED retry loop.
+ 			 */
+-			retval = KERN_ABORTED;
++			retval = (ret == KERN_MEMORY_ERROR) ? KERN_MEMORY_ERROR : KERN_ABORTED;
+ 		}
+ 
+ 		assert(VM_PAGE_OBJECT(src_page) == src_page_object);

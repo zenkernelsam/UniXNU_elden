@@ -64,6 +64,20 @@ static void test_compat_inject_whitelist_and_killswitches(void) {
     CHECK(elden_compat_library_for_path("/usr/sbin/fairplayd.H2", false, false, false) == NULL);
     CHECK(elden_compat_library_for_path("relative/path", false, false, false) == NULL);
     CHECK(elden_compat_library_for_path(NULL, false, false, false) == NULL);
+
+    /* Internal dylib token matcher & read-only mount requirement (Wave 52-S20 hygiene) */
+    CHECK(elden_compat_is_internal_library(ELDEN_COMPAT_INSTALL_POLICY_LIB, strlen(ELDEN_COMPAT_INSTALL_POLICY_LIB)));
+    CHECK(elden_compat_is_internal_library(ELDEN_COMPAT_LOCATION_LIBRARY, strlen(ELDEN_COMPAT_LOCATION_LIBRARY)));
+    CHECK(elden_compat_is_internal_library(ELDEN_COMPAT_ACTIVATION_LIBRARY, strlen(ELDEN_COMPAT_ACTIVATION_LIBRARY)));
+    CHECK(elden_compat_is_internal_library(ELDEN_COMPAT_APPLEID_LIBRARY, strlen(ELDEN_COMPAT_APPLEID_LIBRARY)));
+    CHECK(!elden_compat_is_internal_library("/usr/lib/libEldenInstallPolicy.dylib.bak", 40U));
+    CHECK(!elden_compat_is_internal_library("/usr/lib/libSystem.B.dylib", 26U));
+    CHECK(!elden_compat_is_internal_library(NULL, 0U));
+    CHECK(elden_compat_requires_readonly_mount("/usr/libexec/installd"));
+    CHECK(elden_compat_requires_readonly_mount("/usr/libexec/locationd"));
+    CHECK(elden_compat_requires_readonly_mount("/Applications/AppStore.app/AppStore"));
+    CHECK(!elden_compat_requires_readonly_mount(
+        "/private/var/containers/Bundle/Application/12345678-ABCD-1234-ABCD-1234567890AB/AppStore.app/AppStore"));
 }
 
 static void test_amfi_syscall90_and_fencrypted_strip(void) {
@@ -171,6 +185,16 @@ static void test_switch_install_policy_and_tmpfs_harvest(void) {
     CHECK(elden_install_ipa_admit_21h461(18U, 0U, 0U, true, true, false, true) == false);
     CHECK(elden_install_ipa_admit_21h461(15U, 0U, 0U, true, false, true, false) == false);
     CHECK(elden_install_ipa_admit_21h461(15U, 0U, 0U, true, false, true, true) == true);
+
+    /* FP-02 / §8.3 NO-RISK-IPA cryptid=1 + /dev/elden_fp provider-ready gate */
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 1U, true, true, false, false, true, true, true, false) == true);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 1U, true, true, false, true, false, true, true, false) == false);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 1U, true, true, false, true, true, false, true, false) == false);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 1U, true, true, false, true, true, true, false, false) == false);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 1U, true, true, false, true, true, true, true, true) == false);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 2U, true, true, false, true, true, true, true, false) == false);
+    CHECK(elden_install_ipa_admit_21h461_v2(15U, 0U, 0U, true, true, false, false, false, false, false, false) == true);
+    CHECK(elden_install_ipa_admit_21h461_v2(18U, 0U, 1U, true, true, false, true, true, true, true, false) == false);
 
     /* 55a892aac3: /private/var/tmp stays on APFS Data by default + f_uuid v4 formatting */
     CHECK(elden_ephemeral_tmp_should_mount(0U, 0U) == false);

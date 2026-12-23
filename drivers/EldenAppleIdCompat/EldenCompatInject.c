@@ -69,6 +69,52 @@ bool elden_compat_is_appstore_container(const char *path) {
     return false;
 }
 
+static bool cstr_eq_len(const char *token, size_t token_len, const char *literal) {
+    if (token == NULL || literal == NULL) {
+        return false;
+    }
+    const size_t lit_len = cstr_len(literal);
+    if (token_len != lit_len) {
+        return false;
+    }
+    for (size_t i = 0U; i < lit_len; ++i) {
+        if (token[i] != literal[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool elden_compat_is_internal_library(const char *token, size_t token_len) {
+    if (token == NULL || token_len == 0U) {
+        return false;
+    }
+    static const char *const kInternalLibs[4] = {
+        ELDEN_COMPAT_LOCATION_LIBRARY,
+        ELDEN_COMPAT_ACTIVATION_LIBRARY,
+        ELDEN_COMPAT_APPLEID_LIBRARY,
+        ELDEN_COMPAT_INSTALL_POLICY_LIB,
+    };
+    for (size_t i = 0U; i < 4U; ++i) {
+        if (cstr_eq_len(token, token_len, kInternalLibs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool elden_compat_requires_readonly_mount(const char *path) {
+    if (path == NULL || path[0] != '/') {
+        return true;
+    }
+    const size_t pre_len = sizeof(ELDEN_COMPAT_PRETRANSLATED_PREFIX) - 1U;
+    if (cstr_starts_with(path, ELDEN_COMPAT_PRETRANSLATED_PREFIX, pre_len) &&
+        path[pre_len] == '/') {
+        path += pre_len;
+    }
+    return !elden_compat_is_appstore_container(path);
+}
+
 const char *elden_compat_library_for_path_v2(const char *path,
                                              bool is_third_party_app,
                                              bool location_disabled,

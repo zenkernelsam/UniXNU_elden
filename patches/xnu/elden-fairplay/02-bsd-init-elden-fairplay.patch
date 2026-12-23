@@ -1,0 +1,18 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -151,6 +151,7 @@
+ #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
+ #include <netinet/flow_divert.h>        /* flow_divert_init() */
+ #include <net/content_filter.h>         /* for cfil_init() */
+ #include <net/necp.h>                   /* for necp_init() */
++#include <dev/EldenFairPlay.h>          /* for elden_fairplay_init() */
+ #include <net/network_agent.h>          /* for netagent_init() */
+ #include <net/packet_mangler.h>         /* for pkt_mnglr_init() */
+@@ -998,6 +999,7 @@
+ 		char mounthere[] = "/dev"; /* !const because of internal casting */
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
++		elden_fairplay_init();
+ 	}
+ #endif /* DEVFS */

@@ -69,6 +69,25 @@ bool elden_install_ipa_admit_21h461(uint32_t min_os_major,
                                     bool has_unsupported_hw_caps,
                                     bool install_policy_enabled);
 
+/*
+ * FP-02 / §8.3 NO-RISK-IPA extended admission gate:
+ *   - cryptid == 0: identical to elden_install_ipa_admit_21h461().
+ *   - cryptid == 1: admitted ONLY when /dev/elden_fp provider is ready AND the
+ *     bundle preserves original Apple signature + real App Store receipt with
+ *     zero embedded.mobileprovision (no ad-hoc re-signing).
+ */
+bool elden_install_ipa_admit_21h461_v2(uint32_t min_os_major,
+                                       uint32_t min_os_minor,
+                                       uint32_t cryptid,
+                                       bool has_arm64_slice,
+                                       bool has_ipad_family,
+                                       bool has_unsupported_hw_caps,
+                                       bool install_policy_enabled,
+                                       bool fairplay_provider_ready,
+                                       bool has_original_apple_sig,
+                                       bool has_appstore_receipt,
+                                       bool has_embedded_mobileprovision);
+
 #ifdef __cplusplus
 }
 #endif
