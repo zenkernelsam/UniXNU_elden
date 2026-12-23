@@ -536,28 +536,8 @@ rep_once(
     "sysmem_3d.cpp G12-A830-3D force FUNC_ALWAYS when z_write && !z_test",
 )
 
-em_cpp = ROOT / "cpp/pm4-a740/src/emitter.cpp"
-rep_once(
-    em_cpp,
-    """                const auto gras_blt = GRAS_A2D_BLT_CNTL(
-                    A7XX,
-                    .rotate = hw_rot,
-                    .color_format = hw_dst_fmt,
-                    .mask = 0xFu,
-                    .ifmt = dst_ifmt,
-                    .raster_mode = a2d_raster,
-                );""",
-    """                const auto gras_blt = GRAS_A2D_BLT_CNTL(
-                    A7XX,
-                    .rotate = hw_rot,
-                    .color_format = hw_dst_fmt,
-                    .mask = 0xFu,
-                    .ifmt = dst_ifmt,
-                    .raster_mode = a2d_raster,
-                    .scissor = (a2d_rot_bits != 0u),
-                );""",
-    "emitter.cpp G12-ROT-MAP set GRAS_A2D_BLT_CNTL.scissor=true on rotated A2D blit",
-)
+# G13A-LANDSCAPE (W51-S36c): Do NOT set asymmetric GRAS_A2D_BLT_CNTL.scissor=true without
+# RB_A2D_BLT_CNTL.scissor on rotated A2D blits (reverts W51-S36b black-triangle regression).
 
 # ============================================================================
 # 4. air-to-nir fixes + NativeMetal PR #96 nm_air_shader_clone
@@ -782,7 +762,7 @@ mm = ROOT / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
 rep_once(
     mm,
     "#include <algorithm>",
-    "#include <algorithm>\n#include <array>\n#include <condition_variable>\n#include <memory>\n#include <mutex>\n#ifndef NM_V2_BUILD_TAG\n#define NM_V2_BUILD_TAG \"W51-S36b\"\n#endif",
+    "#include <algorithm>\n#include <array>\n#include <condition_variable>\n#include <memory>\n#include <mutex>\n#ifndef NM_V2_BUILD_TAG\n#define NM_V2_BUILD_TAG \"W51-S36c\"\n#endif",
     "MM add C++ headers for PR #96 & single NM_V2_BUILD_TAG",
 )
 
@@ -808,7 +788,9 @@ rep_once(
     // bench harnesses (override anytime via NATIVE_METAL_SINGLE_SAMPLE=0 or =1).
     const char *prog = getprogname();
     if (prog && (strstr(prog, "bench") != nullptr || strstr(prog, "pixreg") != nullptr ||
-                 strstr(prog, "PIXREG") != nullptr)) {
+                 strstr(prog, "PIXREG") != nullptr ||
+                 strcmp(prog, "backboardd") == 0 ||
+                 strcmp(prog, "SpringBoard") == 0)) {
         sCached = 0;
         return NO;
     }

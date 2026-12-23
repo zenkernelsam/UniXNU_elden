@@ -72,9 +72,9 @@ INPUTS = pathlib.Path('/root/elden-r86-inputs')
 REPO_WSL = pathlib.Path('/root/elden-r86-work/UniXNU_elden')
 RESEARCH_PIANO = pathlib.Path('/mnt/d/Desktop/Git/Patch/Y700-Elden/research/UniXNU-xiaomipad8pro-lenzhang')
 
-W51S35_BIN = H33B_OUT / 'w51s36b/NativeAdrenoMetalV2'
-W51S35_CR = H33B_OUT / 'w51s36b/_CodeSignature/CodeResources'
-W51S35_SUMMARY = H33B_OUT / 'w51s36b/summary.json'
+W51S35_BIN = OUT / 'w51s36c/NativeAdrenoMetalV2'
+W51S35_CR = OUT / 'w51s36c/_CodeSignature/CodeResources'
+W51S35_SUMMARY = OUT / 'w51s36c/summary.json'
 H32_MANIFEST = json.loads((H32_OUT / 'manifest-h32-110g.json').read_text('utf-8'))
 APPREGD_BIN = H32_OUT / 'appregd/elden-appregd'
 
@@ -90,8 +90,8 @@ OLD_APPREGD_CDHASH = bytes.fromhex(H28B_MANIFEST['appregd_cdhash'])
 NEW_APPREGD_CDHASH = bytes.fromhex(H32_MANIFEST['appregd_cdhash'])
 APPREGD_EXPECTED_SHA256 = H32_MANIFEST['appregd_sha256']
 assert len(OLD_METAL_CDHASH) == 20 and len(NEW_METAL_CDHASH) == 20 and OLD_METAL_CDHASH != NEW_METAL_CDHASH
-assert S35_META['sha256'] == 'd1ac790646f4c772f7e7c24cc9042247993c285780b5dbbb692d4412a53f565b', 'W51-S36b SHA256 mismatch!'
-assert S35_META['cdhash'] == '5a0de04f034f1b62a354833f56322bba23e1d929', 'W51-S36b CDHash mismatch!'
+assert S35_META['sha256'] == '1a7e93ee68623dfea44ccf420e3e072d94e18b440a2622c8ac0d4462d549bd79', 'W51-S36c SHA256 mismatch!'
+assert S35_META['cdhash'] == '58cd52cd0a25d4e8d122677a724ddadc861deeca', 'W51-S36c CDHash mismatch!'
 assert hashlib.sha256(W51S35_BIN.read_bytes()).hexdigest() == S35_META['sha256']
 assert len(OLD_APPREGD_CDHASH) == 20 and len(NEW_APPREGD_CDHASH) == 20 and OLD_APPREGD_CDHASH != NEW_APPREGD_CDHASH
 assert EXPECTED_LAUNCHD_CDHASH.hex() == '4bc4e2a3909f7297f38e94c93ed305daeb302973'
