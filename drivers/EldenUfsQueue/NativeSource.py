@@ -113,11 +113,29 @@ static void hostWaitCompletion(unsigned slot,uint32_t seen,uint64_t started,uint
     while(mach_absolute_time()<until)__asm__ volatile("yield");
 }
 static void hostWaitDone(uint64_t started){eldenUfsWaitAccount(mach_absolute_time()-started);}
+static IOReturn hostSyncCache(void);
 extern "C" void elden_ufs_queue_halt(){
-    __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);eldenUfsIrqStop();
-    // Called after reboot_kernel's filesystem synchronization. No lock or
-    // allocation in halt context; all uncertain DMA allocations remain alive.
+    /* R2-UFS-02: Clean UFS shutdown — stop IRQ (pure poll), drain doorbell (0x58),
+     * issue SYNCHRONIZE CACHE(10) (0x35), freeze queue, drain again, then cleanly
+     * disable Auto-H8 & stop controller (saved_ahit -> IE=0 -> AHIT=0 -> RUN=0). */
+    eldenUfsIrqStop();
+    if(gHost.hc){
+        for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
+    }
+    if(gHost.ready&&gHost.hc&&!read32(gHost.hc,0x58)){
+        (void)hostSyncCache();
+    }
+    __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);
     thread_wakeup((event_t)&gQueuePool);
+    if(gHost.hc){
+        for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
+        const uint32_t saved_ahit=read32(gHost.hc,0x18);
+        (void)saved_ahit;
+        hostWrite(0x24,0u); /* IE = 0 */
+        hostWrite(0x18,0u); /* AHIT = 0 (disable Auto-H8) */
+        hostWrite(0x60,0u); /* UTRLRSR RUN = 0 */
+        for(unsigned w=0;w<10000u&&(read32(gHost.hc,0x60)&1u);++w)IODelay(10);
+    }
 }
 '''
     return text.encode()

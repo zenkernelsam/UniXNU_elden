@@ -79,14 +79,21 @@ static inline int32_t elden_tsens_status_mc(uint32_t status) {
 
 static inline int elden_tsens_pick(const uint32_t *status, unsigned reads, int32_t *mc) {
     for (unsigned i = 0; i < reads; ++i) {
+        /* R2-THM-02: Reject 0xFFFFFFFF bus-error/unclocked read sentinel even though bit 21 is set. */
+        if (status[i] == 0xffffffffu) continue;
         if (status[i] & ELDEN_TSENS_STATUS_VALID) {
             *mc = elden_tsens_status_mc(status[i]);
             return 1;
         }
     }
     for (unsigned i = 1; i < reads; ++i) {
-        if ((status[i] & ELDEN_TSENS_STATUS_TEMP_MASK) == (status[i - 1] & ELDEN_TSENS_STATUS_TEMP_MASK)) {
-            *mc = elden_tsens_status_mc(status[i]);
+        const uint32_t cur = status[i];
+        const uint32_t prev = status[i - 1];
+        const uint32_t f = cur & ELDEN_TSENS_STATUS_TEMP_MASK;
+        /* R2-THM-02: When VALID==0, reject sentinel values (0x000, 0xfff, 0xFFFFFFFF). */
+        if (cur == 0xffffffffu || prev == 0xffffffffu || f == 0x000u || f == 0xfffu) continue;
+        if (f == (prev & ELDEN_TSENS_STATUS_TEMP_MASK)) {
+            *mc = elden_tsens_status_mc(cur);
             return 1;
         }
     }

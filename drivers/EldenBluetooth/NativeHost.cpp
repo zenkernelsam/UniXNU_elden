@@ -42,9 +42,9 @@ struct Host{
     uint32_t kick=0,room=0;bool withdrawing=false;
     uint8_t clk_gate_enabled=0,clk_gated=0;
     uint8_t perf_tune=0,active_poll_ms=4u;
-    uint64_t idle_since_ms=0;
+    uint64_t idle_since_ms=0,last_traffic_ms=0;
     uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
-    uint32_t consec_drops=0;
+    uint32_t consec_drops=0,last_packets_out=0,last_frames_in=0;
 };
 constexpr uint32_t kEldenBtClkGateDefault=1u; /* Wave 47-P38 default-off (+0 B boot-args); elden-bt-clk-gate=1 opt-in */
 constexpr uint64_t kEldenBtClkGateHoldMs=1000ULL;
@@ -92,7 +92,13 @@ static int put(void *p,uint32_t unit,const uint8_t *data,uint32_t bytes){
     return !e?0:e==ENOBUFS||e==ENOMEM?1:-1;
 }
 static void kick(void *p){Host *h=static_cast<Host *>(p);h->kick=1;IOLockWakeup(h->lock,&h->kick,true);}
-static void wait_room(void *p,unsigned ms){Host *h=static_cast<Host *>(p);IOLockSleepDeadline(h->lock,&h->room,deadline(ms),THREAD_UNINT);}
+/* R1-BT-02: Never block bluetoothd in an uninterruptible 1000ms THREAD_UNINT sleep;
+ * clamp single wait step and use THREAD_ABORTSAFE so backpressure/disconnect stays responsive. */
+static void wait_room(void *p,unsigned ms){
+    Host *h=static_cast<Host *>(p);
+    if(ms>25u)ms=25u;
+    IOLockSleepDeadline(h->lock,&h->room,deadline(ms),THREAD_ABORTSAFE);
+}
 static void wake_room(void *p){Host *h=static_cast<Host *>(p);IOLockWakeup(h->lock,&h->room,false);}
 static void io_log(void *,const char *line){log(line);}
 static errno_t connect(kern_ctl_ref,struct sockaddr_ctl *address,void **info){
@@ -132,8 +138,15 @@ static errno_t send(kern_ctl_ref,u_int32_t unit,void *info,mbuf_t chain,int){
     if(dead){h->consec_drops=0;IOLockUnlock(h->lock);pb_bridge_fail(&h->bridge);return EIO;}
     if(tx_drop){
         ++h->consec_drops;
-        if(h->consec_drops>=16u){h->consec_drops=0;IOLockUnlock(h->lock);pb_bridge_fail(&h->bridge);return EIO;}
-        IOLockUnlock(h->lock);return ENOBUFS;
+        const uint32_t cd=h->consec_drops;
+        /* R1-BT-02: Never permanently trip PbLinkDead / SIGKILL bluetoothd on transient TX backpressure.
+         * Wake the UART worker and return ENOBUFS so bluetoothd backs off and retries cleanly. */
+        h->kick=1;IOLockWakeup(h->lock,&h->kick,true);
+        IOLockUnlock(h->lock);
+        if(cd==16u||(cd>16u&&(cd%64u)==0u)){
+            char dl[128];snprintf(dl,sizeof(dl),"\nELDEN_BT_HOST tx_backpressure consec_drops=%u total_dropped=%u (non-fatal ENOBUFS)",cd,h->bridge.tx_dropped);log(dl);
+        }
+        return ENOBUFS;
     }
     h->consec_drops=0;IOLockUnlock(h->lock);return 0;
 }
@@ -284,10 +297,23 @@ extern "C" void elden_bt_host_run(void){
                 if(screen_off && ibs_sleeping && !uart_idle && sleep_ms<20u)sleep_ms=20u;
             }
         }
-        if(h->perf_tune && bt_read_screen_off()==0u &&
-           h->bridge.client && h->bridge.ready && h->bridge.link==PbLinkUp &&
-           sleep_ms>h->active_poll_ms){
-            sleep_ms=h->active_poll_ms;
+        /* R1-BT-04: Apply fast active_poll_ms (e.g. 2ms via elden-bt-poll-ms=2) ONLY during active
+         * BT traffic windows (<=250ms since last packet/frame/queued bytes); revert to 16ms when idle. */
+        const bool bt_traffic=(h->bridge.packets_out!=h->last_packets_out ||
+                               h->bridge.frames_in!=h->last_frames_in ||
+                               h->bridge.pending!=0u ||
+                               h->bridge.to_uart.head!=h->bridge.to_uart.tail ||
+                               h->bridge.to_client.head!=h->bridge.to_client.tail);
+        h->last_packets_out=h->bridge.packets_out;
+        h->last_frames_in=h->bridge.frames_in;
+        if(bt_traffic)h->last_traffic_ms=now;
+        const bool bt_active_win=(h->last_traffic_ms!=0ULL && now>=h->last_traffic_ms && (now-h->last_traffic_ms)<=250ULL);
+        if(bt_read_screen_off()==0u && h->bridge.client && h->bridge.ready && h->bridge.link==PbLinkUp){
+            if(bt_active_win && sleep_ms>h->active_poll_ms){
+                sleep_ms=h->active_poll_ms;
+            }else if(!bt_active_win && sleep_ms<PbBridgeIdlePollMs){
+                sleep_ms=PbBridgeIdlePollMs;
+            }
         }
         if(sleep_ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline(sleep_ms),THREAD_UNINT);bool kicked=(h->kick!=0u);h->kick=0;IOLockUnlock(h->lock);if(kicked&&h->clk_gated)bt_clk_gate_exit(h);}
     }

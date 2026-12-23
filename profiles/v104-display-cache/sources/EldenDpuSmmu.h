@@ -758,11 +758,8 @@ static __attribute__((noinline)) bool mapSlotFromDescriptor(SmmuState &s,
     cleanCacheRange(&l2[slotL2Base], static_cast<size_t>(kL3PerSlot) * 8u);
     dsbSy();
 
-    if (!tlbInvalidateRange(s, slotIova(slot), written + kGuardPages)) {
-        (void)restoreBankInPlace(s);
-        if (whyOut) *whyOut = "tlb_inv_timeout";
-        return false;
-    }
+    /* R3-SMMU-05: No redundant second full-bank TLBIALL here — BBM above already executed
+     * tlbInvalidateAll(s) while L2==0, and ARMv8 Stage-1 SMMU does not cache invalid (0) entries. */
     if (mappedPagesOut) *mappedPagesOut = written;
     return true;
 }

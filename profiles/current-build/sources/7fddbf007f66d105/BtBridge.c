@@ -239,13 +239,14 @@ static void flush_client(PbBridge *b)
     }
 }
 
-/* 等 ring 腾出 bytes 字节的一条记录。等的时候放开锁，所以回来要重新看状态。 */
+/* R1-BT-02: Bound client-side backpressure wait to 100 ms (10 ms steps) instead of 1000 ms
+ * so bluetoothd's send thread never wedges across transient UART/client stalls. */
 static int room_for(PbBridge *b, PbRing *r, uint32_t bytes)
 {
-    const uint64_t until = now_ms(b) + PbBridgeRoomMs;
+    const uint64_t until = now_ms(b) + 100u;
     while (ring_free(r) < bytes + 2) {
         if (!b->client || b->link == PbLinkDead || now_ms(b) >= until) return 0;
-        b->io->wait_room(b->io->ctx, PbBridgeWaitStepMs);
+        b->io->wait_room(b->io->ctx, 10u);
         if (r == &b->to_client) flush_client(b);
     }
     return 1;

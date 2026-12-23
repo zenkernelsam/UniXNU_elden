@@ -32,6 +32,8 @@ static int write_model(void *p,unsigned w,uint32_t o,uint32_t v){
         if(o==4){
             CHECK(!(v&0xffff0005u)); /* no W1C, IO or bus master */
             if(!m->drop_command)m->cfg[1]=(m->cfg[1]&0xffff0000u)|v;
+        }else if(o>=0x40&&o<0x100&&!(o&3)){
+            m->cfg[o/4]=v;
         }else{
             CHECK(o>=0x10&&o<0x28&&!(o&3));CHECK(!(m->cfg[1]&7));
             unsigned i=(o-0x10)/4;
@@ -130,6 +132,19 @@ int main(void){
     CHECK(elden_pcie_endpoint_identify(&m.endpoint)==0);CHECK(!m.endpoint.bars[0].wide);
     init(&m);m.cfg[1]|=4;CHECK(elden_pcie_endpoint_identify(&m.endpoint)<0);CHECK(!m.write_count);
     init(&m);m.cfg[1]|=1;CHECK(elden_pcie_endpoint_identify(&m.endpoint)<0);CHECK(!m.write_count);
+    /* R1-WIFI-01: Capability list crossing cap >= 0x80 (0x40 -> 0x90 PCIe cap 0x10) must not UB-shift. */
+    init(&m);
+    m.cfg[0x34/4]=0x40u;
+    m.cfg[0x40/4]=0x00009001u; /* PM cap (0x01) -> next=0x90 */
+    m.cfg[0x90/4]=0x00000010u; /* PCIe cap (0x10) -> next=0 */
+    m.cfg[0x98/4]=0x00000000u; /* DevCtl MRRS=0 (128B) */
+    CHECK(elden_pcie_endpoint_identify(&m.endpoint)==0);
+    CHECK(((m.cfg[0x98/4]>>12)&7u)==2u); /* MRRS raised to 512B */
+    /* Cycle guard at cap=0x90 -> 0x90 must terminate cleanly without UB or infinite loop. */
+    init(&m);
+    m.cfg[0x34/4]=0x90u;
+    m.cfg[0x90/4]=0x00009005u; /* MSI cap looping to self at 0x90 */
+    CHECK(elden_pcie_endpoint_identify(&m.endpoint)==0);
     printf("%u scenarios / %u checks passed; physical hardware modeled\n",scenarios,checks);
     return 0;
 }

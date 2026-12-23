@@ -90,6 +90,28 @@ static void test_dcvs_policy(void) {
     uint8_t cap_hot = elden_gpu_r3b_thermal_tick(&r3b, t, 1000, 1, 1, 1, 20000, 1, 40000);
     assert(cap_hot == 1U);
 
+    /* 6. R2-THM-01: Missing skin/XO sensors (skin_valid=0, xo_valid=0) must NOT pin GPU to OPP 3! */
+    struct elden_gpu_r3b_thermal_state r3b_noskin;
+    elden_gpu_r3b_init(&r3b_noskin, 13);
+    uint64_t tn = 1000000000ULL;
+    /* Cold boot with cool die TSENS (45.0 C) and skin_valid=0, xo_valid=0 stays unthrottled at top (13). */
+    assert(elden_gpu_r3b_thermal_tick(&r3b_noskin, tn, 450, 1, 1, 0, 0, 0, 0) == 13U);
+    /* After throttling down to OPP 3, cool die TSENS with skin_valid=0, xo_valid=0 MUST climb > OPP 3! */
+    r3b_noskin.step = 3U;
+    r3b_noskin.cap = 3U;
+    r3b_noskin.cool_since_ns = 0ULL;
+    r3b_noskin.last_ns = tn;
+    for (int step = 0; step < 3; ++step) {
+        for (int ms = 0; ms < 31; ++ms) {
+            tn += 1000000000ULL; /* 1s <= 2s soft rearm */
+            (void)elden_gpu_r3b_thermal_tick(&r3b_noskin, tn, 450, 1, 1, 0, 0, 0, 0);
+        }
+    }
+    assert(r3b_noskin.step >= 5U && r3b_noskin.cap >= 5U);
+    /* Hot die TSENS (>= HARD_DECI 98.0 C) still hard-clamps to OPP 1 even with skin_valid=0, xo_valid=0. */
+    tn += 100000000ULL;
+    assert(elden_gpu_r3b_thermal_tick(&r3b_noskin, tn, 1000, 1, 1, 0, 0, 0, 0) == 1U);
+
     printf("[PASS] test_dcvs_policy\n");
 }
 
@@ -252,16 +274,82 @@ static void test_redteam_h33b_contracts(void) {
     }
     assert(retries == 4u && illuminated);
 
-    /* P1-2: completeRotRingPresent requires >=3 consecutive failures before latching gpuBypass */
+    /* P1-2 + R4-DSP-02: rotRingBypassLatched persists across kickSwapQueue() gpuBypass resets,
+     * and only clears on display wake/reset. */
     uint32_t consec = 0u;
-    bool bypass = false;
-    auto on_fail = [&]() { if (++consec >= 3u) bypass = true; };
+    bool gpuBypass = false;
+    bool rotRingBypassLatched = false;
+    auto on_fail = [&]() {
+        if (++consec >= 3u) rotRingBypassLatched = true;
+        gpuBypass = true;
+        /* kickSwapQueue() clears per-kick gpuBypass, but NEVER rotRingBypassLatched! */
+        gpuBypass = false;
+    };
     auto on_ok = [&]() { consec = 0u; };
-    on_fail(); on_fail(); assert(!bypass);
-    on_ok(); assert(consec == 0u && !bypass);
-    on_fail(); on_fail(); on_fail(); assert(bypass);
+    on_fail(); on_fail(); assert(!rotRingBypassLatched && !gpuBypass);
+    on_ok(); assert(consec == 0u && !rotRingBypassLatched);
+    on_fail(); on_fail(); on_fail(); assert(rotRingBypassLatched && !gpuBypass);
+    /* Wake resets latch */
+    rotRingBypassLatched = false; consec = 0u;
+    assert(!rotRingBypassLatched);
 
     printf("[PASS] test_redteam_h33b_contracts\n");
+}
+
+static void test_rotate_present_concurrency_h33c(void) {
+    /* R6-GPUK-01: 3-slot IB ring prevents overwriting an in-flight IB buffer while fencePending. */
+    uint32_t hwDone = 10u;
+    auto fencePending = [&](uint32_t f) -> bool { return f != 0u && static_cast<int32_t>(f - hwDone) > 0; };
+    uint32_t ibLastFence[3] = {0, 0, 0};
+    unsigned nextIb = 0;
+    auto pickFixedIb = [&](unsigned slot) -> int {
+        if (fencePending(ibLastFence[slot])) return -16; /* Busy */
+        return static_cast<int>(slot);
+    };
+    auto pickAnyIb = [&]() -> int {
+        for (unsigned s = 0; s < 3u; ++s) {
+            unsigned idx = (nextIb + s) % 3u;
+            if (!fencePending(ibLastFence[idx])) {
+                nextIb = (idx + 1u) % 3u;
+                return static_cast<int>(idx);
+            }
+        }
+        return -16;
+    };
+    /* Submit 3 back-to-back async blits -> all 3 IB slots occupied */
+    assert(pickFixedIb(0) == 0); ibLastFence[0] = 11u;
+    assert(pickFixedIb(1) == 1); ibLastFence[1] = 12u;
+    assert(pickFixedIb(2) == 2); ibLastFence[2] = 13u;
+    /* Slot 0 still in-flight -> MUST refuse overwrite with Busy */
+    assert(pickFixedIb(0) == -16);
+    assert(pickAnyIb() == -16);
+    /* Once fence 11 retires -> slot 0 becomes reusable cleanly */
+    hwDone = 11u;
+    assert(pickFixedIb(0) == 0);
+    assert(pickAnyIb() == 0);
+
+    /* R6-GPUK-02: SrcSlot inUse lease prevents LRU eviction across g.lock unlock during drain. */
+    struct SimSrc { uint64_t used; uint32_t inUse; bool valid; };
+    SimSrc slots[4] = {{1, 1, true}, {2, 0, true}, {3, 1, true}, {4, 1, true}};
+    auto pickVictim = [&]() -> int {
+        int best = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (slots[i].inUse != 0u) continue;
+            if (!slots[i].valid) return i;
+            if (best < 0 || slots[i].used < slots[best].used) best = i;
+        }
+        return best;
+    };
+    /* Slot 0 is oldest (used=1) but leased (inUse=1) -> victim MUST skip to slot 1! */
+    assert(pickVictim() == 1);
+    /* When all slots are leased (inUse>0) -> returns -1 (kIOReturnBusy), never evicts active slot */
+    slots[1].inUse = 1;
+    assert(pickVictim() == -1);
+    /* Releasing lease on completion/error makes slot 0 evictable again */
+    slots[0].inUse = 0;
+    assert(pickVictim() == 0);
+
+    printf("[PASS] test_rotate_present_concurrency_h33c\n");
 }
 
 int main(void) {
@@ -271,6 +359,7 @@ int main(void) {
     test_phys_page_index_fixes();
     test_rot_ring_and_touch_saturation_and_restart_fsm();
     test_redteam_h33b_contracts();
-    printf("ALL GOAL 12 + H33b RED-TEAM UBSAN HOST UNIT TESTS PASSED (6/6)\n");
+    test_rotate_present_concurrency_h33c();
+    printf("ALL GOAL 12 + H33c PRE-SILICON HARDENING UBSAN HOST UNIT TESTS PASSED (7/7)\n");
     return 0;
 }

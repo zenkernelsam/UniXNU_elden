@@ -314,6 +314,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             else elden_dpu_dark_vfp::onDisplayOff();
         }
         if(on && wasBlanked) {
+            /* R4-DSP-02: Clear latched rot-ring bypass only on display wake/reset, never per-kick. */
+            rotRingBypassLatched=false;
+            rotRingConsecFails=0u;
             elden_dpu::pcc::onDisplayWake();
             elden_dpu_direct::onDisplayWake();
         }
@@ -462,11 +465,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t presentRotRingSlot=0;
     uint64_t rotRingFlips=0,rotRingFallbacks=0;
     uint32_t rotRingConsecFails=0;
+    bool rotRingBypassLatched=false;
     void releaseRotRing() {
         presentIsRotRing=false;
         presentRotRingSlot=0;
         rotRingShownSlot=-1;
         rotRingReady=false;
+        rotRingBypassLatched=false;
+        rotRingConsecFails=0u;
         for(uint32_t i=0;i<kRotRingSlots;++i) {
             OSSafeReleaseNULL(rotRingBufs[i]);
         }
@@ -544,14 +550,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         ++rotRingFallbacks;
         ++rotRingConsecFails;
         rotRingShownSlot=-1;
+        /* R4-DSP-03: Advance rotRingNextSlot on failure so the failing slot is not hammered. */
+        rotRingNextSlot=(slot+1u)%kRotRingSlots;
         elden_dpu_direct::revertToSplash("rot_ring_scanout_fail",false);
-        /* P1-2: Require >=3 consecutive scanout failures before latching gpuBypass=true so a
-         * single transient jitter never degrades the rest of the session to GOP. */
+        /* P1-2 + R4-DSP-02: Latch persistent rotRingBypassLatched (not cleared by kickSwapQueue)
+         * after >=3 consecutive scanout failures; use gpuBypass=true only for this frame retry. */
         if(rotRingConsecFails>=3u) {
-            gpuBypass=true;
+            rotRingBypassLatched=true;
             IOLog("\nELDEN_DPU_ROT_RING bypass_latched consec_fails=%u total_fallbacks=%llu\n",
                 rotRingConsecFails,rotRingFallbacks);
         }
+        gpuBypass=true;
         transferred=false;
         kickSwapQueue();
     }
@@ -905,7 +914,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 ++presentAsyncTimeouts;
                 if(isRotRing) {
                     ++rotRingFallbacks;
-                    elden_dpu_direct::revertToSplash("rot_ring_timeout");
+                    ++rotRingConsecFails;
+                    rotRingShownSlot=-1;
+                    rotRingNextSlot=(ringSlot+1u)%kRotRingSlots;
+                    if(rotRingConsecFails>=3u) {
+                        rotRingBypassLatched=true;
+                        IOLog("\nELDEN_DPU_ROT_RING bypass_latched reason=timeout consec_fails=%u total_fallbacks=%llu\n",
+                            rotRingConsecFails,rotRingFallbacks);
+                    }
+                    elden_dpu_direct::revertToSplash("rot_ring_timeout",false);
                 }
                 IOLog("\nELDEN_DISPLAY_ASYNC_PRESENT timeout/fallback rc=0x%x timeouts=%llu submitted=%llu irq=%llu timer=%llu\n",
                     (unsigned)prc,presentAsyncTimeouts,presentAsyncSubmitted,presentAsyncIrqDone,presentAsyncTimerDone);
@@ -1494,14 +1511,15 @@ public:
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
         }
         const bool wantRotRing=needsLandscapeRotation(turn,width,height,panelWidth,panelHeight);
-        const bool useRotRing=(!gpuBypass && dpuRotRingEnabled && wantRotRing && !vsyncPausedOff &&
+        const bool useRotRing=(!gpuBypass && !rotRingBypassLatched && dpuRotRingEnabled && wantRotRing && !vsyncPausedOff &&
             elden_dpu_direct::isActive() && gopAsyncPresent &&
             &elden_gpu_rotate_present_submit_to_desc && &elden_gpu_rotate_present_poll &&
             fenceTimer && ensureRotRingAllocated(turn,width,height,panelWidth,panelHeight));
         if(!gpuBypass && elden_dpu_direct::isActive()) {
             if(turn!=0u) {
                 if(!useRotRing) {
-                    elden_dpu_direct::revertToSplash("rotated_fallback");
+                    rotRingShownSlot=-1;
+                    elden_dpu_direct::revertToSplash("rotated_fallback",false);
                 }
             } else {
                 if(!gpuWrote(request,memory,allocation))return;
@@ -1564,7 +1582,15 @@ public:
                         submittedRotRing=true;
                     } else if(subRc!=kIOReturnBusy) {
                         ++rotRingFallbacks;
-                        elden_dpu_direct::revertToSplash("rot_ring_submit_fail");
+                        ++rotRingConsecFails;
+                        rotRingShownSlot=-1;
+                        rotRingNextSlot=(targetSlot+1u)%kRotRingSlots;
+                        if(rotRingConsecFails>=3u) {
+                            rotRingBypassLatched=true;
+                            IOLog("\nELDEN_DPU_ROT_RING bypass_latched reason=submit_fail consec_fails=%u total_fallbacks=%llu\n",
+                                rotRingConsecFails,rotRingFallbacks);
+                        }
+                        elden_dpu_direct::revertToSplash("rot_ring_submit_fail",false);
                         subRc=elden_gpu_rotate_present_submit(memory,allocation,sourceStride,width,height,
                             video.v_baseAddr,bootMapping->getLength(),video.v_rowBytes,panelWidth,panelHeight,turn,
                             &outFence,&outDrainFence);

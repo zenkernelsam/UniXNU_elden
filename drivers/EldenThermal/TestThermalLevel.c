@@ -14,6 +14,15 @@ int main(void) {
     CHECK(elden_tsens_pick(s_valid, 3, &mc) == 1 && mc == 45000);
     const uint32_t s_agree[3] = {300u, 320u, 320u};
     CHECK(elden_tsens_pick(s_agree, 3, &mc) == 1 && mc == 32000);
+    /* R2-THM-02: Reject sentinel values (0x000, 0xfff, 0xFFFFFFFF) when VALID==0 (and 0xFFFFFFFF always). */
+    const uint32_t s_zero[3] = {0x000u, 0x000u, 0x000u};
+    CHECK(elden_tsens_pick(s_zero, 3, &mc) == 0);
+    const uint32_t s_fff[3] = {0xfffu, 0xfffu, 0xfffu};
+    CHECK(elden_tsens_pick(s_fff, 3, &mc) == 0);
+    const uint32_t s_all1[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
+    CHECK(elden_tsens_pick(s_all1, 3, &mc) == 0);
+    const uint32_t s_mixed[3] = {0xffffffffu, ELDEN_TSENS_STATUS_VALID | 415u, 0x000u};
+    CHECK(elden_tsens_pick(s_mixed, 3, &mc) == 1 && mc == 41500);
 
     /* 2. Verify group aggregation across SM8750 4 controllers. */
     int32_t raw[ELDEN_TSENS_CONTROLLERS][ELDEN_TSENS_SENSORS];

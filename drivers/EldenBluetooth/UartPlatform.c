@@ -132,6 +132,11 @@ static void cancel_tx(EldenWcnUart *u);
 #define DMA_IRQ_SBE 4u
 #define DMA_IRQ_RESET_DONE 8u
 #define DMA_IRQ_RX_LINE_ERR ((1u<<5)|(3u<<7))
+/* R1-BT-01: Full TB323FU/QcaBluetooth GENI RX error masks:
+ * S_IRQ cmd/FIFO errors = (7u<<1)|(3u<<24), all 6 GP line errors (parity/framing/break/noise) = 0x3fu<<9. */
+#define ELDEN_GENI_RX_CMD_ERRORS ((7u<<1)|(3u<<24))
+#define ELDEN_GENI_RX_LINE_ERRORS (0x3fu<<9)
+#define ELDEN_GENI_RX_ERRORS (ELDEN_GENI_RX_CMD_ERRORS|ELDEN_GENI_RX_LINE_ERRORS)
 #define DMA_PACK_4X8_0 0x4380eu
 #define DMA_PACK_4X8_1 0xc3e0eu
 #define DMA_RX_STALE_160 160u
@@ -161,8 +166,8 @@ static void dma_rx_arm(EldenWcnUart *u){
     unsigned i=(u->dma_rx_head+u->dma_rx_ready)%ELDEN_BT_DMA_RX_COUNT;
     u->dma.cache_sync(u->io.context,u->dma.rx_va[i],ELDEN_BT_DMA_RX_SIZE,true,false);
     wr(u,EldenWcnUartSe,DMA_RX_IRQ_CLR,0xffffffffu);
-    /* de1b1411: use IRQ_EN_SET register */
-    wr(u,EldenWcnUartSe,DMA_RX_IRQ_SET,DMA_IRQ_DONE|DMA_IRQ_EOT|DMA_IRQ_SBE);
+    /* de1b1411 + R1-BT-01: use IRQ_EN_SET register and enable RX line-error bits */
+    wr(u,EldenWcnUartSe,DMA_RX_IRQ_SET,DMA_IRQ_DONE|DMA_IRQ_EOT|DMA_IRQ_SBE|DMA_IRQ_RX_LINE_ERR);
     wr(u,EldenWcnUartSe,DMA_RX_PTR_L,(uint32_t)u->dma.rx_pa[i]);
     wr(u,EldenWcnUartSe,DMA_RX_PTR_H,(uint32_t)(u->dma.rx_pa[i]>>32));
     wr(u,EldenWcnUartSe,DMA_RX_ATTR,0u);
@@ -251,7 +256,7 @@ int elden_wcn_uart_acquire(EldenWcnUart *u){
         if((rd(u,EldenWcnUartSe,DMA_IF_EN)&1u)==0u)
             wr(u,EldenWcnUartSe,DMA_IF_EN,rd(u,EldenWcnUartSe,DMA_IF_EN)|1u);
         wr(u,EldenWcnUartSe,PB_SE_S_IRQ_EN,
-           rd(u,EldenWcnUartSe,PB_SE_S_IRQ_EN)&~(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST));
+           (rd(u,EldenWcnUartSe,PB_SE_S_IRQ_EN)&~(PB_IRQ_RX_WATERMARK|PB_IRQ_RX_LAST))|ELDEN_GENI_RX_ERRORS);
         wr(u,EldenWcnUartSe,PB_SE_TX_PACK0,DMA_PACK_4X8_0);wr(u,EldenWcnUartSe,PB_SE_TX_PACK1,DMA_PACK_4X8_1);
         wr(u,EldenWcnUartSe,PB_SE_RX_PACK0,DMA_PACK_4X8_0);wr(u,EldenWcnUartSe,PB_SE_RX_PACK1,DMA_PACK_4X8_1);
         wr(u,EldenWcnUartSe,PB_SE_UART_RX_STALE,DMA_RX_STALE_160);
@@ -374,9 +379,11 @@ int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *byt
         uint32_t ri=rd(u,EldenWcnUartSe,DMA_RX_IRQ_STAT);
         if(si)wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,si);
         if(ri)wr(u,EldenWcnUartSe,DMA_RX_IRQ_CLR,ri);
-        if((si&PB_S_IRQ_ERRORS)||(ri&DMA_IRQ_SBE)){u->dma_errors++;return fail(u,EldenWcnUartProtocol,true);}
-        /* de1b1411: line errors stay non-terminal; drop corrupt chunk and continue RX */
-        bool line_err=((si&PB_S_IRQ_GP)!=0u)||((ri&DMA_IRQ_RX_LINE_ERR)!=0u);
+        if((si&ELDEN_GENI_RX_CMD_ERRORS)||(ri&DMA_IRQ_SBE)){u->dma_errors++;return fail(u,EldenWcnUartProtocol,true);}
+        /* R1-BT-01 (qbt_geni.c + tb323fu): Detect all 6 GENI S_IRQ line errors (0x3f<<9) and
+         * DMA RX parity/line errors ((1<<5)|(3<<7)). Flush & re-arm active RX DMA if a line error
+         * arrives mid-transfer so corrupted bytes are never delivered on a subsequent DONE/EOT. */
+        bool line_err=((si&ELDEN_GENI_RX_LINE_ERRORS)!=0u)||((ri&DMA_IRQ_RX_LINE_ERR)!=0u);
         if(line_err)u->dma_line_errors++;
         if(u->dma_rx_busy&&(ri&(DMA_IRQ_DONE|DMA_IRQ_EOT))){
             uint32_t got=rd(u,EldenWcnUartSe,DMA_RX_LEN_IN)&0x00ffffffu;
@@ -387,6 +394,16 @@ int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *byt
                 u->dma_rx_len[u->dma_rx_active]=got;
                 u->dma_rx_ready++;u->dma_rx_count++;
             }
+            dma_rx_arm(u);
+        }else if(line_err&&u->dma_rx_busy){
+            wr(u,EldenWcnUartSe,DMA_RX_IRQ_SET,DMA_IRQ_RESET_DONE);
+            wr(u,EldenWcnUartSe,DMA_RX_FSM_RST,1u);
+            for(unsigned n=0;n<2000;n++){
+                if(rd(u,EldenWcnUartSe,DMA_RX_IRQ_STAT)&DMA_IRQ_RESET_DONE)break;
+                delay(u,10);
+            }
+            wr(u,EldenWcnUartSe,DMA_RX_IRQ_CLR,0xffffffffu);
+            u->dma_rx_busy=false;
             dma_rx_arm(u);
         }
         size_t copied=0;
@@ -405,9 +422,16 @@ int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *byt
         *bytes=copied;u->rx_bytes+=(unsigned)copied;return 0;
     }
     uint32_t irq=rd(u,EldenWcnUartSe,PB_SE_S_IRQ_STATUS);
-    if(irq&(PB_S_IRQ_ERRORS|PB_S_IRQ_GP))return fail(u,EldenWcnUartProtocol,true);
+    if(irq&ELDEN_GENI_RX_CMD_ERRORS)return fail(u,EldenWcnUartProtocol,true);
     uint32_t words=rd(u,EldenWcnUartSe,PB_SE_RX_FIFO_STATUS)&PB_RX_FIFO_WC;
     if(words>u->engine.rx_depth)return fail(u,EldenWcnUartProtocol,true);
+    if(irq&ELDEN_GENI_RX_LINE_ERRORS){
+        /* R1-BT-01: Non-terminal FIFO line error — flush corrupted RX FIFO words & keep transport alive. */
+        u->dma_line_errors++;
+        for(unsigned i=0;i<words;i++)(void)rd(u,EldenWcnUartSe,PB_SE_RX_FIFO);
+        wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,irq);
+        *bytes=0;return 0;
+    }
     if(words>capacity)words=(uint32_t)capacity;
     for(unsigned i=0;i<words;i++)out[i]=(uint8_t)rd(u,EldenWcnUartSe,PB_SE_RX_FIFO);
     wr(u,EldenWcnUartSe,PB_SE_S_IRQ_CLEAR,irq);

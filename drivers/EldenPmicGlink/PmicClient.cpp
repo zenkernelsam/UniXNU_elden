@@ -41,6 +41,7 @@ void elden_cpu_perf_survey_start(void);
 void elden_adc_runtime_start(void);
 void elden_thermal_runtime_start(void);
 unsigned elden_recovery_deadline_remaining(void) __attribute__((weak_import));
+extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 volatile uint32_t elden_pmic_stats[12];
 volatile uint32_t elden_pmic_raw[EldenChargeFieldCount];
 volatile uint64_t elden_pmic_valid;
@@ -833,7 +834,10 @@ static void worker(void *,wait_result_t) {
                 else {clock_interval_to_deadline(1000,kMillisecondScale,&deadline);elden_pmic_stats[0]=2;}
             }
         }
-        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready)||(nativeMode&&nativeDc.phase>EldenDcTrialOff&&nativeDc.phase<EldenDcTrialDone))?5:50,kMillisecondScale);
+        /* R1-PM-03: Back off idle PMIC polling from 50 ms to 500 ms during screen-off idle. */
+        const bool pmicBusy=(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready)||(nativeMode&&nativeDc.phase>EldenDcTrialOff&&nativeDc.phase<EldenDcTrialDone));
+        const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
+        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?5:(screenOff?500:50),kMillisecondScale);
         thread_block(THREAD_CONTINUE_NULL);
     }
 }

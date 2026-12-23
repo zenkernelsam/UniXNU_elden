@@ -35,15 +35,25 @@ extern "C" volatile uint32_t elden_dpu_panel_scanout_stopped __attribute__((weak
 extern "C" volatile uint32_t elden_thermal_info[11] __attribute__((weak_import));
 extern "C" volatile int32_t elden_thermal_now[7] __attribute__((weak_import));
 extern "C" void elden_tsens_sample(void) __attribute__((weak_import));
-static int elden_gpu_tsens_mc(int32_t *out_mc) {
+static volatile uint64_t gEldenTsensLastSampleUs=0ULL;
+static int elden_gpu_tsens_mc(int32_t *out_mc,uint64_t now_us=0ULL) {
     if(!out_mc)return -22;
     const volatile uint32_t *tinfo=elden_thermal_info;
     const volatile int32_t *tnow=elden_thermal_now;
     if(!tinfo || !tnow)return -1;
-    if(tinfo[0]!=2u) {
+    if(!now_us) {
+        uint64_t ns=0ULL;
+        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+        now_us=ns/1000ULL;
+    }
+    const uint64_t last_us=__atomic_load_n(&gEldenTsensLastSampleUs,__ATOMIC_ACQUIRE);
+    /* R2-THM-02: Re-sample TSENS whenever uninitialized or cached sample is >500ms stale. */
+    const bool stale=(tinfo[0]!=2u) || !last_us || (now_us<last_us) || ((now_us-last_us)>=500000ULL);
+    if(stale) {
         void (*tsample)(void)=elden_tsens_sample;
         if(tsample)tsample();
         if(tinfo[0]!=2u)return -1;
+        __atomic_store_n(&gEldenTsensLastSampleUs,now_us,__ATOMIC_RELEASE);
     }
     const int32_t mc=tnow[3]; /* ELDEN_THERMAL_GROUP_GPU (mC) */
     if(mc==ELDEN_GPU_THERMAL_NONE || mc<-40000 || mc>150000)return -1;
@@ -763,9 +773,9 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     const uint32_t effMin=(inColdFloor && kEldenGpuDcvsColdFloorOpp>actMin)?kEldenGpuDcvsColdFloorOpp:actMin;
     /* G12-DCVS Fix 1: Real active-time duty cycle (replaces fake submits/60 proxy). */
     const uint32_t busyPct=elden_gpu_dcvs_estimate_busy_pct(activeUs,winUs,submits,outstanding);
-    /* G12-DCVS Fix 4: Wire thermal cap + R3b soft-rearm guard into DCVS tick. */
+    /* G12-DCVS Fix 4 + R2-THM-02: Fresh <=500ms TSENS sample + thermal cap + R3b guard. */
     int32_t gpuMc=ELDEN_GPU_THERMAL_NONE;
-    if(elden_gpu_tsens_mc(&gpuMc)!=0)gpuMc=ELDEN_GPU_THERMAL_NONE;
+    if(elden_gpu_tsens_mc(&gpuMc,nowUs)!=0)gpuMc=ELDEN_GPU_THERMAL_NONE;
     uint32_t thermalCap=elden_gpu_thermal_cap_level(&dcvsThermalState,gpuMc,0u,topOpp,1);
     if(gpuMc!=ELDEN_GPU_THERMAL_NONE) {
         const uint32_t r3bCap=elden_gpu_r3b_thermal_tick(

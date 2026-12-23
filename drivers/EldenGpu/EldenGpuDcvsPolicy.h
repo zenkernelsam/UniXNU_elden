@@ -265,8 +265,10 @@ static inline void elden_gpu_r3b_init(struct elden_gpu_r3b_thermal_state *st, ui
     }
     *st = (struct elden_gpu_r3b_thermal_state){0};
     st->top = (top_level >= 3U && top_level <= ELDEN_GPU_OPP_COUNT) ? top_level : 7U;
-    st->step = 3U;
-    st->cap = 3U;
+    /* R2-THM-01: Start silicon thermal ladder unthrottled at st->top (not OPP 3) so cool
+     * boots do not stall at 342 MHz; hot TSENS still steps down / hard-clamps cleanly. */
+    st->step = st->top;
+    st->cap = st->top;
     st->skin_cap = ELDEN_GPU_OPP_COUNT;
     st->raw_deci = -400;
 }
@@ -325,8 +327,15 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
     if (skin_valid && xo_valid) {
         st->skin_cap = (st->skin45 || st->xo_hot) ? ELDEN_GPU_R3B_SKIN45_LEVEL
                      : (st->skin25 ? ELDEN_GPU_R3B_SKIN25_LEVEL : ELDEN_GPU_OPP_COUNT);
-    } else if (st->skin_cap > ELDEN_GPU_R3B_SKIN45_LEVEL) {
-        st->skin_cap = ELDEN_GPU_R3B_SKIN45_LEVEL;
+    } else if (skin_valid) {
+        st->skin_cap = st->skin45 ? ELDEN_GPU_R3B_SKIN45_LEVEL
+                     : (st->skin25 ? ELDEN_GPU_R3B_SKIN25_LEVEL : ELDEN_GPU_OPP_COUNT);
+    } else if (xo_valid) {
+        st->skin_cap = st->xo_hot ? ELDEN_GPU_R3B_SKIN45_LEVEL : ELDEN_GPU_OPP_COUNT;
+    } else {
+        /* R2-THM-01: When skin & XO sensors are unavailable (skin_valid=0, xo_valid=0),
+         * rely on live die TSENS instead of capping skin_cap down to SKIN45_LEVEL. */
+        st->skin_cap = ELDEN_GPU_OPP_COUNT;
     }
 
     const int entry = st->healthy && (st->raw_deci < ELDEN_GPU_R3B_SOFT_DECI) && !xo_hard;
@@ -346,7 +355,10 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
         }
     }
 
-    if (!running || !st->healthy || !(skin_valid && xo_valid) ||
+    /* R2-THM-01: Decouple missing skin/XO sensors from die TSENS ladder climb eligibility;
+     * only block step-up when a valid skin/XO sensor actually reports hot or die TSENS is hot. */
+    const int skin_xo_block = (skin_valid && st->skin45) || (xo_valid && (st->xo_hot || xo_hard));
+    if (!running || !st->healthy || skin_xo_block ||
         st->raw_deci >= ELDEN_GPU_R3B_SOFT_DECI || st->filter16 > ELDEN_GPU_R3B_COOL_DECI * 16) {
         st->cool_since_ns = 0ULL;
     } else if (!st->cool_since_ns) {

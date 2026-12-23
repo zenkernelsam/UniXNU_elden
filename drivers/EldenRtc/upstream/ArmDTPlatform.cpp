@@ -245,6 +245,10 @@ static int armdtHaltRestart (unsigned int type)
     return 0;
   }
   if (type == kPERestartCPU) {
+    /* R1-PM-05: Blank AW99706 backlight cleanly on reboot path too. */
+    if (&elden_backlight_power_off_for_halt != nullptr) {
+      elden_backlight_power_off_for_halt ();
+    }
     if (&elden_ufs_queue_halt != nullptr) {
       elden_ufs_queue_halt ();
     }
