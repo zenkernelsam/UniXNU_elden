@@ -2648,10 +2648,83 @@ print('[PASS] 5d libEldenPmicClient.a rebuilt (R1-PM-03 500ms backoff + R2-THM-0
 # ---------------------------------------------------------------------------
 bt_src_dir = WORK / 'bt_src'
 shutil.copytree(H18E_WORK / 'bt_src', bt_src_dir)
-# Sync edited UartPlatform.c and NativeHost.cpp from MAIN_REPO; apply R1-BT-02 room_for patch to bt_src/BtBridge.c
+# Sync edited UartPlatform.{c,h} from MAIN_REPO; apply R1-BT-02/04 incrementally to H18E_WORK's
+# pipeline-transformed bt_src/NativeHost.cpp (preserving RegistrySource/ScanInitSource/DiscoverySource!).
 shutil.copy2(MAIN_REPO / 'drivers/EldenBluetooth/UartPlatform.c', bt_src_dir / 'UartPlatform.c')
 shutil.copy2(MAIN_REPO / 'drivers/EldenBluetooth/UartPlatform.h', bt_src_dir / 'UartPlatform.h')
-shutil.copy2(MAIN_REPO / 'drivers/EldenBluetooth/NativeHost.cpp', bt_src_dir / 'NativeHost.cpp')
+nh_p = bt_src_dir / 'NativeHost.cpp'
+nh_txt = nh_p.read_text('utf-8')
+nh_txt = rep_once(
+    nh_txt,
+    """    uint64_t idle_since_ms=0;
+    uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
+    uint32_t consec_drops=0;""",
+    """    uint64_t idle_since_ms=0,last_traffic_ms=0;
+    uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
+    uint32_t consec_drops=0,last_packets_out=0,last_frames_in=0;""",
+    'h18e NativeHost.cpp R1-BT-04 Host fields',
+)
+nh_txt = rep_once(
+    nh_txt,
+    'static void wait_room(void *p,unsigned ms){Host *h=static_cast<Host *>(p);IOLockSleepDeadline(h->lock,&h->room,deadline(ms),THREAD_UNINT);}',
+    """/* R1-BT-02: Never block bluetoothd in an uninterruptible 1000ms THREAD_UNINT sleep;
+ * clamp single wait step and use THREAD_ABORTSAFE so backpressure/disconnect stays responsive. */
+static void wait_room(void *p,unsigned ms){
+    Host *h=static_cast<Host *>(p);
+    if(ms>25u)ms=25u;
+    IOLockSleepDeadline(h->lock,&h->room,deadline(ms),THREAD_ABORTSAFE);
+}""",
+    'h18e NativeHost.cpp R1-BT-02 wait_room',
+)
+nh_txt = rep_once(
+    nh_txt,
+    """    if(tx_drop){
+        ++h->consec_drops;
+        if(h->consec_drops>=16u){h->consec_drops=0;IOLockUnlock(h->lock);pb_bridge_fail(&h->bridge);return EIO;}
+        IOLockUnlock(h->lock);return ENOBUFS;
+    }""",
+    """    if(tx_drop){
+        ++h->consec_drops;
+        const uint32_t cd=h->consec_drops;
+        /* R1-BT-02: Never permanently trip PbLinkDead / SIGKILL bluetoothd on transient TX backpressure.
+         * Wake the UART worker and return ENOBUFS so bluetoothd backs off and retries cleanly. */
+        h->kick=1;IOLockWakeup(h->lock,&h->kick,true);
+        IOLockUnlock(h->lock);
+        if(cd==16u||(cd>16u&&(cd%64u)==0u)){
+            char dl[128];snprintf(dl,sizeof(dl),"\\nELDEN_BT_HOST tx_backpressure consec_drops=%u total_dropped=%u (non-fatal ENOBUFS)",cd,h->bridge.tx_dropped);log(dl);
+        }
+        return ENOBUFS;
+    }""",
+    'h18e NativeHost.cpp R1-BT-02 non-fatal backpressure',
+)
+nh_txt = rep_once(
+    nh_txt,
+    """        if(h->perf_tune && bt_read_screen_off()==0u &&
+           h->bridge.client && h->bridge.ready && h->bridge.link==PbLinkUp &&
+           sleep_ms>h->active_poll_ms){
+            sleep_ms=h->active_poll_ms;
+        }""",
+    """        /* R1-BT-04: Apply fast active_poll_ms (e.g. 2ms via elden-bt-poll-ms=2) ONLY during active
+         * BT traffic windows (<=250ms since last packet/frame/queued bytes); revert to 16ms when idle. */
+        const bool bt_traffic=(h->bridge.packets_out!=h->last_packets_out ||
+                               h->bridge.frames_in!=h->last_frames_in ||
+                               h->bridge.pending!=0u ||
+                               h->bridge.to_uart.head!=h->bridge.to_uart.tail ||
+                               h->bridge.to_client.head!=h->bridge.to_client.tail);
+        h->last_packets_out=h->bridge.packets_out;
+        h->last_frames_in=h->bridge.frames_in;
+        if(bt_traffic)h->last_traffic_ms=now;
+        const bool bt_active_win=(h->last_traffic_ms!=0ULL && now>=h->last_traffic_ms && (now-h->last_traffic_ms)<=250ULL);
+        if(bt_read_screen_off()==0u && h->bridge.client && h->bridge.ready && h->bridge.link==PbLinkUp){
+            if(bt_active_win && sleep_ms>h->active_poll_ms){
+                sleep_ms=h->active_poll_ms;
+            }else if(!bt_active_win && sleep_ms<PbBridgeIdlePollMs){
+                sleep_ms=PbBridgeIdlePollMs;
+            }
+        }""",
+    'h18e NativeHost.cpp R1-BT-04 2ms/16ms idle backoff',
+)
+nh_p.write_text(nh_txt, encoding='utf-8')
 btb_p = bt_src_dir / 'BtBridge.c'
 btb_txt = btb_p.read_text('utf-8')
 btb_txt = rep_once(
@@ -2708,7 +2781,10 @@ for u_name, src_fname, obj_fname in [
     assert_zero_fp_simd_obj(out_o, obj_fname)
     shutil.copy2(out_o, bt_ar_dir / obj_fname)
 
-assert b'ELDEN_BT_HOST tx_backpressure consec_drops=%u' in (WORK / 'NativeHost.o').read_bytes()
+nh_bytes = (WORK / 'NativeHost.o').read_bytes()
+assert b'ELDEN_BT_REGISTRY device-tree=1' in nh_bytes, 'BT FATAL: ELDEN_BT_REGISTRY missing from NativeHost.o!'
+assert b'ELDEN_BT_DISCOVERY' in nh_bytes, 'BT FATAL: ELDEN_BT_DISCOVERY missing from NativeHost.o!'
+assert b'ELDEN_BT_HOST tx_backpressure consec_drops=%u' in nh_bytes, 'BT FATAL: R1-BT-02 backpressure string missing!'
 bt_members = sorted(p.name for p in bt_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
 new_bt_ar = bt_ar_dir / 'libEldenBluetooth.a'
 run([str(LLVM_AR), '--format=darwin', 'rcs', str(new_bt_ar), *bt_members], 'bt-ar-h33c', WORK, cwd=bt_ar_dir)
