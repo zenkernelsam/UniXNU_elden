@@ -69,9 +69,10 @@ int elden_smmu_usb_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r){
     return 0;
 }
 int elden_smmu_usb_route_set_slot(uint32_t slot,uint32_t smr,uint32_t s2cr){
-    if(slot>=128u||slot==7u)return -22;
+    /* G12-DISP-SMMU: Protect Apps SMMU boot slots 0..6 and touch slot 7, plus boot banks 0..6. */
+    if(slot<8u||slot>=128u)return -22;
     if(smr!=0u&&smr!=0x80000040u)return -22;
-    const int legal_s2cr=(s2cr==0x0300006eu||s2cr==0x00020000u||s2cr<83u);
+    const int legal_s2cr=(s2cr==0x0300006eu||s2cr==0x00020000u||(s2cr>=7u&&s2cr<83u));
     if(!legal_s2cr)return -22;
     usb_slot=slot;usb_smr=smr;usb_s2cr=s2cr;
     __atomic_store_n(&usb_slot_active,(smr!=0u||s2cr!=0x0300006eu)?1u:0u,__ATOMIC_RELEASE);

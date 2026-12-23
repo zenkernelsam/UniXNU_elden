@@ -1,0 +1,24 @@
+diff --git a/src/freedreno/ir3/ir3_ra_predicates.c b/src/freedreno/ir3/ir3_ra_predicates.c
+index 1111111..2222222 100644
+--- a/src/freedreno/ir3/ir3_ra_predicates.c
++++ b/src/freedreno/ir3/ir3_ra_predicates.c
+@@ -415,7 +415,8 @@ handle_block(struct ra_predicates_ctx *ctx, struct ir3_block *block)
+          struct live_def *cur_def = &live->live_defs[reg];
+ 
+          /* Same def in the same register, nothing to be done. */
+-         if (cur_def->def == succ_def->def)
++         if (cur_def->def == succ_def->def &&
++             cur_def->reloaded_def == succ_def->reloaded_def)
+             continue;
+ 
+          /* Different def in the same register, free it first. */
+@@ -469,7 +470,8 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
+              */
+             if (BITSET_TEST(live_in, pred_def->def->name))
+                *cur_def = *pred_def;
+-         } else if (cur_def->def != pred_def->def) {
++         } else if (cur_def->def != pred_def->def ||
++                    cur_def->reloaded_def != pred_def->reloaded_def) {
+             /* Different predecessors have different live-out defs in reg so we
+              * cannot use it as live-in.
+              */

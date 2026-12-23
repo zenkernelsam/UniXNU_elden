@@ -635,9 +635,13 @@ static void run(unsigned mode){
                 IOSleep(10);
                 continue;
             }
-            c->invalid++;c->errors++;release_contacts(c);
+            /* G12-DISP-SMMU: Do not wipe active MOBA/game touches on a single transient SPI glitch,
+             * and back off before killing the touch thread (allow up to 12 consecutive errors). */
+            c->invalid++;c->errors++;
+            if(c->errors>=2u)release_contacts(c);
             log("\nELDEN_TOUCH bad-frame=%d consecutive=%u\n",error,c->errors);
-            if(c->errors>=3){finish(c,error);return;}
+            if(c->errors>=12u){finish(c,error);return;}
+            IOSleep(4);
         }else{
             panel_wake_grace=0;
             c->errors=0;c->frames++;

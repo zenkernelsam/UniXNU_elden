@@ -20,11 +20,14 @@
 extern "C" {
 #endif
 
-#define ELDEN_GPU_DCVS_TUNE_DEFAULT          0U   /* default-OFF (+0 B boot-args) */
+#define ELDEN_GPU_DCVS_TUNE_DEFAULT          1U   /* G12-DCVS single source of truth: default-ON (elden-gpu-dcvs-tune=0 fuse) */
 #define ELDEN_GPU_DCVS_DISPLAY_TOP_DEFAULT   0U   /* db44dde: no unconditional top on display-bound */
-#define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    3U   /* f1fb88d: active render floor OPP 3 */
+#define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    5U   /* G11/G12 unified active render floor OPP 5 */
 #define ELDEN_GPU_DCVS_TOP_BUSY_PCT          85U  /* cef3848: 85% vs legacy 75% */
 #define ELDEN_GPU_DCVS_TARGET_BUSY_PERMILLE  850U
+#define ELDEN_GPU_DCVS_COLD_FLOOR_MS_DEFAULT 45000U
+#define ELDEN_GPU_DCVS_COLD_FLOOR_OPP        8U
+#define ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX  3U   /* >= 2.78 GB/s scanout floor (SM8750 idx 3 = 6.07 GB/s) */
 #define ELDEN_GPU_THERMAL_HYST_MC            2000
 #define ELDEN_GPU_THERMAL_NONE               INT32_MIN
 
@@ -75,9 +78,16 @@ static inline uint32_t elden_gpu_thermal_cap_level(struct elden_gpu_thermal_stat
         else if (gpu_mc >= t1) st->stage = 1U;
         else st->stage = 0U;
 
-        if (st->stage == 1U && cap > 7U) cap = (top_level > 1U) ? (top_level - 1U) : 1U;
-        else if (st->stage == 2U && cap > 6U) cap = (top_level > 2U) ? (top_level - 2U) : 1U;
-        else if (st->stage >= 3U && cap > 4U) cap = (top_level >= 4U) ? 4U : cap;
+        /* G12-DCVS: smooth Stage 1->2->3 thermal curve (for top=14: 12 -> 8 -> 4, no 12->4 cliff). */
+        if (st->stage == 1U) {
+            const uint32_t s1 = (top_level > 2U) ? (top_level - 2U) : 1U;
+            if (cap > s1) cap = s1;
+        } else if (st->stage == 2U) {
+            const uint32_t s2 = (top_level >= 10U) ? 8U : ((top_level > 3U) ? (top_level - 3U) : 1U);
+            if (cap > s2) cap = s2;
+        } else if (st->stage >= 3U && cap > 4U) {
+            cap = (top_level >= 4U) ? 4U : cap;
+        }
     }
     if (pressure_level >= 4U) {
         return 1U; /* SLEEPING: hard clamp to OPP 1 */
@@ -186,7 +196,8 @@ static inline struct elden_gpu_dcvs_decision elden_gpu_dcvs_decide(
 #define ELDEN_GPU_OPP_DISPLAY_FLOOR_KHZ      550000U   /* >= 550 MHz -> level 7 (607 MHz) */
 #define ELDEN_GPU_OPP_DISPLAY_FLOOR_DDR_KBPS 10687500U
 #define ELDEN_GPU_R3B_PERIOD_NS              100000000ULL  /* 100 ms guard period */
-#define ELDEN_GPU_R3B_LEASE_NS               250000000ULL  /* 250 ms lease window */
+#define ELDEN_GPU_R3B_LEASE_NS               250000000ULL  /* 250 ms nominal lease window */
+#define ELDEN_GPU_R3B_LEASE_SOFT_MAX_NS      2000000000ULL /* G12-DCVS: <=2s scheduling jitter soft-rearms if cool */
 #define ELDEN_GPU_R3B_DOWN_WINDOW_NS         500000000ULL  /* 500 ms per step-down */
 #define ELDEN_GPU_R3B_UP_DWELL_NS            2000000000ULL /* 2 s cool dwell per step-up */
 #define ELDEN_GPU_R3B_SOFT_DECI              950           /* 95.0 C Android tj_cfg soft ladder */
@@ -288,8 +299,13 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
         return 1U;
     }
     const uint64_t gap = (st->last_ns && now_ns >= st->last_ns) ? (now_ns - st->last_ns) : 0ULL;
-    const int lease_ok = (!st->last_ns || (now_ns >= st->last_ns && gap <= ELDEN_GPU_R3B_LEASE_NS));
     const int temp_ok = gpu_usable && (gpu_raw_deci >= -400) && (gpu_raw_deci <= 1250);
+    /* G12-DCVS: Soft-rearm single transient scheduling jitter (250ms..2s) when silicon temp is valid & cool,
+     * eliminating the 250ms lease cliff to OPP 1 (160 MHz) during game frame spikes; >2s or hot still hard-clamps. */
+    const int soft_rearm = (st->last_ns && now_ns >= st->last_ns &&
+                            gap > ELDEN_GPU_R3B_LEASE_NS && gap <= ELDEN_GPU_R3B_LEASE_SOFT_MAX_NS &&
+                            temp_ok && gpu_raw_deci < ELDEN_GPU_R3B_SOFT_DECI);
+    const int lease_ok = (!st->last_ns || (now_ns >= st->last_ns && gap <= ELDEN_GPU_R3B_LEASE_NS) || soft_rearm);
     st->raw_deci = temp_ok ? gpu_raw_deci : -400;
     st->halt = (temp_ok && gpu_raw_deci >= ELDEN_GPU_R3B_HALT_DECI) ? 1U : 0U;
     st->healthy = (temp_ok && lease_ok) ? 1U : 0U;
@@ -424,6 +440,77 @@ static inline const char *elden_gpu_bind_why(const struct elden_gpu_bind_in *in)
         return "none";
     }
     return (in->voted && in->voted < in->cap) ? "demand" : elden_gpu_bind_name(in);
+}
+
+/*
+ * G12-DCVS: Pure-scalar GPU duty-cycle estimator replacing the broken `submits/60` proxy.
+ * Uses real accumulated GPU active microseconds within the sampling window, plus an
+ * outstanding-work saturation floor (heavy 3D frames have few submits/500ms at ~100% GPU load).
+ */
+static inline uint32_t elden_gpu_dcvs_estimate_busy_pct(uint64_t active_us,
+                                                        uint64_t window_us,
+                                                        uint32_t submits,
+                                                        uint32_t outstanding)
+{
+    uint32_t duty_pct = 0U;
+    if (window_us > 0ULL) {
+        if (active_us >= window_us) {
+            duty_pct = 100U;
+        } else {
+            duty_pct = (uint32_t)((active_us * 100ULL) / window_us);
+        }
+    }
+    /* Heavy 3D/compute frames in-flight across a tick represent sustained GPU utilization. */
+    if (outstanding && duty_pct < 90U) {
+        duty_pct = 90U;
+    }
+    /* Fallback when only submit timestamps are available without active-span accumulation. */
+    if (duty_pct == 0U && submits > 0U) {
+        const uint32_t sub_pct = (submits >= 20U) ? 100U : (submits * 5U);
+        if (sub_pct > duty_pct) {
+            duty_pct = sub_pct;
+        }
+    }
+    return (duty_pct > 100U) ? 100U : duty_pct;
+}
+
+/*
+ * G12-DCVS: DDR bandwidth selector allowing high-OPP scaling above boot `init_bw`
+ * up to `bw_count - 1`, while enforcing >= 2.78 GB/s scanout floor (idx >= 3 on SM8750)
+ * whenever the display is active.
+ */
+static inline uint32_t elden_gpu_dcvs_select_bw(uint32_t want_opp,
+                                                uint32_t eff_min,
+                                                uint32_t top_opp,
+                                                uint32_t init_bw,
+                                                uint32_t bw_count,
+                                                int display_active)
+{
+    if (bw_count <= 1U) {
+        return 0U;
+    }
+    const uint32_t top_bw = bw_count - 1U;
+    const uint32_t floor_bw = (top_bw >= ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX)
+                            ? ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX : top_bw;
+    const uint32_t safe_init = (init_bw <= top_bw) ? init_bw : top_bw;
+    uint32_t bw = safe_init;
+    if (want_opp >= top_opp || (top_opp >= 10U && want_opp >= 10U)) {
+        bw = top_bw;
+    } else if (want_opp >= 8U) {
+        const uint32_t high_bw = (top_bw > 1U) ? (top_bw - 1U) : top_bw;
+        bw = (high_bw > safe_init) ? high_bw : safe_init;
+    } else if (want_opp >= eff_min) {
+        bw = (safe_init >= floor_bw) ? safe_init : floor_bw;
+    } else {
+        bw = display_active ? floor_bw : (top_bw > 1U ? 1U : top_bw);
+    }
+    if (display_active && bw < floor_bw) {
+        bw = floor_bw;
+    }
+    if (bw > top_bw) {
+        bw = top_bw;
+    }
+    return bw;
 }
 
 #ifdef __cplusplus

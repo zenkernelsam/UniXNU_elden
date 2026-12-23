@@ -361,6 +361,10 @@ static inline bool tlbInvalidateAll(SmmuState &s) {
 }
 
 static inline bool tlbInvalidateRange(SmmuState &s, uint32_t iova, uint32_t pageCount) {
+    /* G12-DISP-SMMU: Eliminate 5,657-write per-frame TLBIVAL storm (>32 pages -> single TLBIALL + sync). */
+    if (pageCount > 32u) {
+        return tlbInvalidateAll(s);
+    }
     const uint64_t tag = static_cast<uint64_t>(s.asid & 0xFFu) << 48;
     const uint64_t basePfn = static_cast<uint64_t>(iova >> 12);
     for (uint32_t i = 0u; i < pageCount; ++i) {
@@ -704,6 +708,35 @@ static __attribute__((noinline)) bool mapSlotFromDescriptor(SmmuState &s,
     }
     cleanCacheRange(l3, static_cast<size_t>(kSlotPages) * 8u);
 
+    /* G12-DISP-SMMU: Promote 2 MiB-aligned contiguous 512-page runs in this slot to L2 2 MiB block
+     * descriptors (cuts SMMU TLB walk pressure 512x for contiguous framebuffers/IOSurfaces), and
+     * restore L2 table descriptors for any non-2MiB chunks so partial/discontiguous slots stay exact. */
+    uint64_t *l2 = tablePage(s, kL2Page);
+    const uint32_t slotL2Base = (kWindowBase >> 21) + slot * kL3PerSlot;
+    for (uint32_t b = 0u; b < kL3PerSlot; ++b) {
+        const uint32_t firstPage = b * 512u;
+        bool promote2M = false;
+        uint64_t basePa = 0ull;
+        if (firstPage + 512u <= written) {
+            basePa = l3[firstPage] & 0x0000FFFFFFFFF000ull;
+            if ((basePa & 0x1FFFFFull) == 0ull && basePa >= kEldenDramBase &&
+                (basePa + 0x200000ull) <= kEldenDramEnd && (basePa + 0x200000ull) <= s.paLimit) {
+                promote2M = true;
+                for (uint32_t p = 1u; p < 512u; ++p) {
+                    const uint64_t pPa = l3[firstPage + p] & 0x0000FFFFFFFFF000ull;
+                    if (pPa != basePa + static_cast<uint64_t>(p) * 4096ull) {
+                        promote2M = false;
+                        break;
+                    }
+                }
+            }
+        }
+        l2[slotL2Base + b] = promote2M
+            ? s1BlockDesc(basePa, false)
+            : s1TableDesc(tablePagePa(s, kL3FirstPage + slot * kL3PerSlot + b));
+    }
+    cleanCacheRange(&l2[slotL2Base], static_cast<size_t>(kL3PerSlot) * 8u);
+
     if (!tlbInvalidateRange(s, slotIova(slot), written + kGuardPages)) {
         if (whyOut) *whyOut = "tlb_inv_timeout";
         return false;
@@ -714,6 +747,12 @@ static __attribute__((noinline)) bool mapSlotFromDescriptor(SmmuState &s,
 
 static __attribute__((noinline)) bool unmapSlotAndInvalidate(SmmuState &s, uint32_t slot, uint32_t prevPages) {
     if (!s.ready || slot >= kSlots || !s.tableCpu) return false;
+    uint64_t *l2 = tablePage(s, kL2Page);
+    const uint32_t slotL2Base = (kWindowBase >> 21) + slot * kL3PerSlot;
+    for (uint32_t b = 0u; b < kL3PerSlot; ++b) {
+        l2[slotL2Base + b] = s1TableDesc(tablePagePa(s, kL3FirstPage + slot * kL3PerSlot + b));
+    }
+    cleanCacheRange(&l2[slotL2Base], static_cast<size_t>(kL3PerSlot) * 8u);
     uint64_t *l3 = slotL3(s, slot);
     for (uint32_t i = 0u; i < kSlotPages; ++i) {
         l3[i] = 0ull;

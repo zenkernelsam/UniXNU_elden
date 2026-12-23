@@ -118,7 +118,7 @@ public:
         }
     }
 
-    void erase(uint64_t pfn) {
+    void erase(uint64_t pfn, uint32_t slot = UINT32_MAX) {
         if (!cells_ || !capacity_) return;
         pfn &= kPfnMask;
         const size_t mask = capacity_ - 1;
@@ -132,9 +132,18 @@ public:
                 if (cnt == 2 && aliased_pages_) --aliased_pages_;
                 if (cnt > 1) {
                     c.pfn_and_count = pfn | (static_cast<uint64_t>(cnt - 1) << kCountShift);
+                    /* G12-DISP-SMMU: Clear stale first_slot when the original owner slot is erased. */
+                    if (slot != UINT32_MAX && c.first_slot == slot) {
+                        c.first_slot = UINT32_MAX;
+                    }
                 } else {
                     eraseAt(idx);
                     --used_;
+                    /* G12-DISP-SMMU: Recover from transient OOM degradation once table empties. */
+                    if (used_ == 0) {
+                        degraded_ = false;
+                        aliased_pages_ = 0;
+                    }
                 }
                 return;
             }

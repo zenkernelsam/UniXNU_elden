@@ -393,7 +393,7 @@ static __attribute__((noinline)) bool flushAndWaitLatchLocked(DirectRuntime &rt,
 
     if (useIrq) {
         wrMdpGuarded(rt, kTopIntrClear, kVsyncIntf1Bit);
-        wrMdpGuarded(rt, kTopIntrEn, kVsyncIntf1Bit);
+        wrMdpGuarded(rt, kTopIntrEn, rdMdp(rt, kTopIntrEn) | kVsyncIntf1Bit);
         elden_dpu_smmu::dsbSy();
     }
 
@@ -429,12 +429,13 @@ static __attribute__((noinline)) bool flushAndWaitLatchLocked(DirectRuntime &rt,
                 }
             }
         } else {
-            IOSleep(1);
+            /* G12-DISP-SMMU: Never IOSleep(1) while holding rt.lock; short 200us poll avoids lock sleep. */
+            IODelay(200);
         }
     }
 
     if (useIrq) {
-        wrMdpGuarded(rt, kTopIntrEn, 0u);
+        wrMdpGuarded(rt, kTopIntrEn, rdMdp(rt, kTopIntrEn) & ~kVsyncIntf1Bit);
         wrMdpGuarded(rt, kTopIntrClear, kVsyncIntf1Bit);
         elden_dpu_smmu::dsbSy();
     }
@@ -702,10 +703,10 @@ static __attribute__((noinline)) void startIfEnabled() {
           rt.mode, kEldenDpuDirectDefault, elden_dpu_smmu::kSlots, rt.eagerRelease ? 1u : 0u);
 }
 
-static __attribute__((noinline)) void revertToSplash(const char *reason) {
+static __attribute__((noinline)) void revertToSplash(const char *reason, bool pause = false) {
     if (__atomic_load_n(&gDirect.started, __ATOMIC_ACQUIRE) == 0u || !gDirect.lock) return;
     IOLockLock(gDirect.lock);
-    if (reason && (reason[0] == 'p' || (reason[0] == 'b' && reason[1] == 'a'))) { // "power_off" or "backlight_off"
+    if (pause || (reason && (reason[0] == 'p' || (reason[0] == 'b' && reason[1] == 'a')))) {
         __atomic_store_n(&gDirect.paused, 1u, __ATOMIC_RELEASE);
     }
     if (gDirect.shownSlot >= 0) {

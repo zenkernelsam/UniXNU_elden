@@ -1,8 +1,8 @@
 diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
-index dacd516d..896bee97 100644
+index dacd516d..9f3e21c4 100644
 --- a/src/freedreno/ir3/ir3_array_to_ssa.c
 +++ b/src/freedreno/ir3/ir3_array_to_ssa.c
-@@ -161,10 +161,14 @@ remove_trivial_phi(struct ir3_instruction *phi)
+@@ -161,10 +161,20 @@ remove_trivial_phi(struct ir3_instruction *phi)
  static struct ir3_register *
  lookup_value(struct ir3_register *reg)
  {
@@ -11,12 +11,20 @@ index dacd516d..896bee97 100644
 -   if (reg->instr->opc == OPC_META_PHI)
 -      return reg->instr->data;
 +   /* A trivial phi's data can be another phi that is removed later, so
-+    * follow the chain to the final definition. */
++    * follow the chain to the final definition. Use Floyd's tortoise-and-hare
++    * cycle detection so multi-node phi cycles terminate instead of hanging. */
++   struct ir3_register *slow = reg;
++   bool advance_slow = false;
 +   while (reg && reg->instr->opc == OPC_META_PHI) {
 +      struct ir3_register *next = reg->instr->data;
 +      if (next == reg)
 +         break;
 +      reg = next;
++      if (advance_slow && slow && slow->instr->opc == OPC_META_PHI)
++         slow = slow->instr->data;
++      advance_slow = !advance_slow;
++      if (reg && reg == slow)
++         break;
 +   }
     return reg;
  }

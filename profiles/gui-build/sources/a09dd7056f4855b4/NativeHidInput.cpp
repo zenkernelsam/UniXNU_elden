@@ -67,6 +67,7 @@ enum {kSlots=220,kDispatch=198,kGetType=18,kGetInteger=23,kSetInteger=24,kGetFix
 enum : uint32_t {kDigitizer=11,kX=0xB0000,kY=0xB0001,kIndex=0xB0005,kMask=0xB0007,kTouch=0xB0009,kMaskTouch=2,kFromEdgeTip=0x800};
 // 48 panel pixels of 3048 x 2032 (the sweet reference uses 48 px), in the driver's normalised IOFixed coordinates.
 static const int32_t kEdgeX=48*65536/1904,kEdgeY=48*65536/3040;
+static int32_t activeEdgeX=kEdgeX,activeEdgeY=kEdgeY;
 static uintptr_t originalDispatch;
 static bool fromEdge[kContacts];
 extern "C" {volatile uint32_t native_touch_edge_stats[4];}   // [0] installed, [1] contacts begun, [2] of them at an edge, [3] skipped events
@@ -85,7 +86,7 @@ static bool mark(void *child) {
     const bool touch=call<int32_t,uint32_t,IOOptionBits>(child,kGetInteger,kTouch,0)!=0;
     if((mask&kMaskTouch) && touch) {   // the contact begins: its position now decides
         const int32_t x=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kX,0),y=call<int32_t,uint32_t,IOOptionBits>(child,kGetFixed,kY,0);
-        fromEdge[index]=x<kEdgeX || x>65536-kEdgeX || y<kEdgeY || y>65536-kEdgeY;
+        fromEdge[index]=x<activeEdgeX || x>65536-activeEdgeX || y<activeEdgeY || y>65536-activeEdgeY;
         native_touch_edge_stats[1]=native_touch_edge_stats[1]+1;
         if(fromEdge[index])native_touch_edge_stats[2]=native_touch_edge_stats[2]+1;
     }
@@ -157,6 +158,16 @@ static void install(IORegistryEntry *driver) {
     uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kSlots*sizeof(uintptr_t)));
     if(!copy)return;
     memcpy(copy,table,kSlots*sizeof(uintptr_t));
+    /* G12-DISP-SMMU: Automatically align kEdgeX/kEdgeY with active framebuffer rotation (sfr=1/3 -> landscape),
+     * while honoring explicit elden-touch-landscape-edge=0 override. */
+    unsigned landscapeEdge=1u;
+    (void)PE_parse_boot_argn("elden-touch-landscape-edge",&landscapeEdge,sizeof(landscapeEdge));
+    if(landscapeEdge!=0u) {
+        unsigned rot=0u;
+        if(!PE_parse_boot_argn("sheng-fb-rotate",&rot,sizeof(rot)))PE_parse_boot_argn("sfr",&rot,sizeof(rot));
+        rot&=3u;
+        if(rot==1u || rot==3u){activeEdgeX=kEdgeY;activeEdgeY=kEdgeX;}
+    }
     originalDispatch=copy[kDispatch];copy[kDispatch]=(uintptr_t)&dispatch;
     __asm__ volatile("dmb ish":::"memory");
     *reinterpret_cast<uintptr_t **>(driver)=copy;
@@ -307,19 +318,45 @@ class NativeHidInput : public IOHIDDevice {
         // Identifiers that were down and are gone: tip up at the last known position. They are matched by identifier, not by slot:
         // the producer packs its fingers, so when one lifts the others move down a slot and a slot match would lift a finger still
         // down and leave the lifted one stuck.
+        // G12-DISP-SMMU: When all TOUCH_FINGERS slots are saturated by active fingers, emit overflow tip-ups
+        // in a separate HID report BEFORE the active-finger report so vanished fingers are NEVER dropped!
+        unsigned char overflowUpReport[1+TOUCH_FINGERS*6+1]={3};
+        unsigned overflowUpSlot=0;
         for(unsigned j=0;j<TOUCH_FINGERS;++j) {
             const int id=self->prevIds[j];
             if(id<0)continue;
             bool kept=false;
             for(unsigned i=0;i<downCount && !kept;++i)kept=(ids[i]&0xff)==(id&0xff);
-            if(kept || slot>=TOUCH_FINGERS)continue;
-            unsigned char *f=report+1+slot*6;
-            f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
-            f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
-            f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
-            ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
+            if(kept)continue;
+            if(slot<TOUCH_FINGERS) {
+                unsigned char *f=report+1+slot*6;
+                f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
+                f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
+                f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
+                ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
+            } else if(overflowUpSlot<TOUCH_FINGERS) {
+                unsigned char *f=overflowUpReport+1+overflowUpSlot*6;
+                f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
+                f[2]=(unsigned char)self->prevX[j];f[3]=(unsigned char)(self->prevX[j]>>8);
+                f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
+                ++overflowUpSlot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
+            }
         }
-        if(!slot){self->lastSeq=before;return kIOReturnSuccess;}
+        if(!slot && !overflowUpSlot){self->lastSeq=before;return kIOReturnSuccess;}
+        if(overflowUpSlot>0) {
+            overflowUpReport[1+TOUCH_FINGERS*6]=(unsigned char)overflowUpSlot;
+            IOBufferMemoryDescriptor *upBuf=IOBufferMemoryDescriptor::withBytes(overflowUpReport,sizeof(overflowUpReport),kIODirectionNone);
+            IOReturn upRc=upBuf?self->handleReport(upBuf,0,0):kIOReturnNoMemory;
+            OSSafeReleaseNULL(upBuf);
+            native_hid_input_observed(6,upRc);
+            native_touch_hid_reports=native_touch_hid_reports+1;
+            if(upRc!=kIOReturnSuccess)return upRc;
+        }
+        if(!slot) {
+            for(unsigned j=0;j<TOUCH_FINGERS;++j)self->prevIds[j]=-1;
+            self->lastSeq=before;
+            return kIOReturnSuccess;
+        }
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
         IOBufferMemoryDescriptor *buffer=self->touchReportBuffer;
         bool owned=false;

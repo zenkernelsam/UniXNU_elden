@@ -1,0 +1,19 @@
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+index 1111111..2222222 100644
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -27,10 +27,13 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
+    }
+ 
+    /* If we haven't figured out the range accessed in the UBO, bail. */
+-   if (size == ~0)
++   if (size == ~0 || offset > UINT32_MAX - size)
+       return false;
+ 
++   const uint32_t align_bytes = alignment * 16;
++   if (offset + size > UINT32_MAX - align_bytes)
++      return false;
+    r->start = ROUND_DOWN_TO(offset, alignment * 16);
+    r->end = align(offset + size, alignment * 16);
+ 
+    return true;

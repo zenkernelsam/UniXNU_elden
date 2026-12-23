@@ -159,12 +159,10 @@ static IOReturn eldenRotatePresentMapRingDstLocked(
 
     NativeAdrenoVm *vm = gRotatePresent.vm->vm();
     if (rs.handle) {
+        /* G12-DISP-SMMU: Never hold g.lock across a 50ms fence wait; return Busy so caller retries cleanly. */
         if (rs.lastFence && g.ring && eldenRingFencePending(rs.lastFence)) {
-            IOReturn wrc = g.submit->wait(rs.lastFence, &g.clock, 50000);
-            if (wrc) {
-                gRotatePresent.ringImportBusy = false;
-                return wrc;
-            }
+            gRotatePresent.ringImportBusy = false;
+            return kIOReturnBusy;
         }
         IOReturn urc = vm->unmap(rs.handle);
         if (urc) {
@@ -304,8 +302,11 @@ static IOReturn eldenRotatePresentMapSrcLocked(
     IOMemoryDescriptor *oldDesc = slot.desc;
     if (oldDesc) {
         *outEvict = true;
-        if (slot.lastFence && fencePending(slot.lastFence))
-            (void)g.submit->wait(slot.lastFence, &g.clock, 500000);
+        /* G12-DISP-SMMU: Never hold g.lock across a 500ms fence wait; return Busy if victim slot still in flight. */
+        if (slot.lastFence && fencePending(slot.lastFence)) {
+            *outDeferredMemIdx = spareIdx;
+            return kIOReturnBusy;
+        }
         if (slot.handle) {
             IOReturn urc = vm->unmap(slot.handle);
             if (urc) {
@@ -413,10 +414,10 @@ static size_t eldenBuildA830RotateBlitIb(uint32_t *w,
     w[n++] = uint32_t(dstIova >> 32);
     w[n++] = uint32_t(dstStride >> 6); /* RB_A2D_DEST_BUFFER_PITCH: bytes >> 6 */
 
-    w[n++] = eldenPm4Type7(0x26u /*CP_WAIT_FOR_IDLE*/, 0);
+    /* G12-DISP-SMMU: Trimmed redundant pre/post-blit CP_WAIT_FOR_IDLE (4x -> 2x) while preserving
+     * CCU clean + final WFI ordering before CP_CACHE_FLUSH_TS. */
     w[n++] = eldenPm4Type7(0x2Cu /*CP_BLIT*/, 1);
     w[n++] = 3u; /* A8XX_CP_BLIT_OP_SCALE */
-    w[n++] = eldenPm4Type7(0x26u /*CP_WAIT_FOR_IDLE*/, 0);
     w[n++] = eldenPm4Type7(0x46u /*CP_EVENT_WRITE7*/, 1);
     w[n++] = 0x21u; /* A8XX_EVENT_CCU_CLEAN_COLOR */
     w[n++] = eldenPm4Type7(0x26u /*CP_WAIT_FOR_IDLE*/, 0);
@@ -490,7 +491,11 @@ extern "C" int elden_gpu_rotate_present(
             (void)g.submit->retireCompleted(g.lock);
             if (!g.submit->outstanding()) break;
             const uint64_t elapsed = g.clock.now_us(g.clock.cookie) - drainBegan;
-            if (elapsed >= 200000ULL) break;
+            if (elapsed >= 200000ULL) {
+                /* G12-DISP-SMMU: table_mode_==1 drain timeout MUST return kIOReturnTimeout, never fall through. */
+                rc = kIOReturnTimeout;
+                break;
+            }
             const uint32_t drainFence = g.ring->lastSubmitted();
             IOLockUnlock(g.lock);
             eldenWaitFenceOutsideLock(drainFence, 200000ULL - elapsed);
@@ -564,12 +569,15 @@ extern "C" int elden_gpu_rotate_present(
             }
             break;
         }
-        if (waited >= timeoutUs || !g.clock.idle || g.clock.idle(g.clock.cookie)) {
+        if (waited >= timeoutUs) {
             IOLockLock(g.lock);
             rc = g.submit->wait(fence, &g.clock, 0);
             IOLockUnlock(g.lock);
             break;
         }
+        /* G12-DISP-SMMU: idle() returning non-zero must not cause 0-us false timeout before timeoutUs. */
+        if (g.clock.idle) (void)g.clock.idle(g.clock.cookie);
+        else IODelay(50);
     }
 
     if (rc) {
@@ -864,6 +872,9 @@ extern "C" int elden_gpu_rotate_present_poll(uint32_t fence, bool forceRetire) {
     } else if (IOLockTryLock(g.lock)) {
         rc = g.submit->wait(fence, &g.clock, 0);
         IOLockUnlock(g.lock);
+    } else {
+        /* G12-DISP-SMMU: Do not silently claim success when g.lock TryLock fails; let caller retry cleanly. */
+        rc = kIOReturnBusy;
     }
     return rc;
 }

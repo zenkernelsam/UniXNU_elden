@@ -49,6 +49,31 @@ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+/* G11-ROT-A / G12-DISP-SMMU: Verified 21H461 IOSurfaceID (+0x10) & SwapID helpers (0 raw pointers). */
+static inline uint32_t eldenSurfaceId21H461(OSObject *s) {
+    if(!s || !s->metaCast("IOSurface"))return 0u;
+    uint32_t sid=0u;
+    memcpy(&sid,reinterpret_cast<const unsigned char *>(s)+0x10u,sizeof(sid));
+    return sid;
+}
+static inline uint32_t eldenSwapId21H461(const OriginalLegacySwapRequest *req) {
+    if(!req)return 0u;
+    uint32_t sid=0u;
+    memcpy(&sid,reinterpret_cast<const unsigned char *>(req)+kRequestSwapId,sizeof(sid));
+    return sid;
+}
+/* G12-DISP-SMMU: Cached boot-arg helpers so hot per-frame validateSwap/gpuWrote/kickOnce never re-parse boot-args. */
+static inline uint32_t eldenCachedBootArgU32(int32_t *cache,const char *name,uint32_t defVal,uint32_t maxVal=0xFFFFFFFFu) {
+    int32_t v=__atomic_load_n(cache,__ATOMIC_ACQUIRE);
+    if(v<0) {
+        uint32_t parsed=defVal;
+        (void)PE_parse_boot_argn(name,&parsed,sizeof(parsed));
+        if(parsed>maxVal)parsed=maxVal;
+        v=static_cast<int32_t>(parsed);
+        __atomic_store_n(cache,v,__ATOMIC_RELEASE);
+    }
+    return static_cast<uint32_t>(v);
+}
 extern "C" void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uint64_t miny,uint64_t maxx,uint64_t maxy);
 extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *counts,uint64_t other);
 extern "C" void native_legacy_swap_validation_observed(bool,unsigned,const void *,const void *);
@@ -202,6 +227,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint8_t wakeBacklightSettleFrames=0;
     IOTimerEventSource *wakeBacklightTimer=nullptr;
     uint64_t wakeBacklightPresentCount=0,wakeBacklightFallbackCount=0;
+    uint32_t wakeEpoch=0,wakeArmedEpoch=0;
+    bool displayBlankedByHost=false;
+    uint32_t lastSwapTraceCount=0,lastSwapTraceAnomCount=0;
+    const OriginalLegacySwapRequest *rotReqPending=nullptr;
+    uint32_t rotReqTurn=0u;
+    const OriginalLegacySwapRequest *effTakeoverReq=nullptr;
+    OSObject *effTakeoverSurf=nullptr;
     void updateScreenPowerState(bool on) {
         uint32_t prev=__atomic_load_n(&elden_screen_off_state,__ATOMIC_RELAXED);
         bool wantOff=!on;
@@ -261,15 +293,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         if(!on) {
-            clearBootSplashBlack();
-            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("backlight_off");
-            presentIsRotRing=false;presentRotRingSlot=0;
+            cancelWakeBacklightTimer();
+            ++wakeEpoch;
+            displayBlankedByHost=true;
+        } else {
+            displayBlankedByHost=false;
         }
         const bool wasBlanked=backlightBlanked;
         backlightBlanked=!on;
+        /* G12-DISP-SMMU: When turning display OFF, blank backlight BEFORE reverting DPU to splash
+         * and clearing splash memory so the panel never flashes a stale splash frame. */
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
         if(!on) {
+            clearBootSplashBlack();
+            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("backlight_off",true);
+            presentIsRotRing=false;presentRotRingSlot=0;rotRingShownSlot=-1;
             if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
             else elden_dpu_dark_vfp::onDisplayOff();
         }
@@ -287,43 +326,47 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(wakeBacklightTimer)wakeBacklightTimer->cancelTimeout();
     }
     void wakeBacklightTimeout() {
+        /* G11-WAKE / G12-DISP-SMMU: NEVER force backlight ON on timeout over a blank/stale screen.
+         * Hold black until a real wakeEpoch-matched, fence-retired, DPU-latched frame arrives. */
         if(!pendingWakeBacklight)return;
-        pendingWakeBacklight=false;
-        wakeBacklightSettleFrames=0;
-        if(backlightBlanked) {
-            ++wakeBacklightFallbackCount;
-            IOLog("\nELDEN_DISPLAY wake_backlight fallback=1 count=%llu\n",wakeBacklightFallbackCount);
-            notifyBacklightDisplay(true);
+        ++wakeBacklightFallbackCount;
+        IOLog("\nELDEN_DISPLAY wake_backlight timeout_hold_black=1 epoch=%u armed=%u blank=%u count=%llu\n",
+            wakeEpoch,wakeArmedEpoch,displayBlankedByHost?1u:0u,wakeBacklightFallbackCount);
+        if(displayBlankedByHost) {
+            pendingWakeBacklight=false;
+            wakeBacklightSettleFrames=0;
         }
     }
-    void completeWakeBacklightIfPending() {
+    void completeWakeBacklightIfPending(bool fenceRetired=true,bool latchedOk=true) {
+        if(!fenceRetired || !latchedOk)return;
         if(backlightBlanked && !pendingWakeBacklight) {
-            /* H18e: blank_swap wake never hits setPowerState(1), so arm wake-settle
-             * on the first non-blank wake frame while keeping backlight OFF, and flip
-             * elden_screen_off_state=0 early so SensorPageNativeHid replays orientation
-             * before the backlight illuminates. */
-            uint32_t sf=3u;
-            (void)PE_parse_boot_argn("elden-wake-settle-frames",&sf,sizeof(sf));
-            if(sf>8u)sf=8u;
+            static int32_t sWakeSettleCache=-1;
+            const uint32_t sf=eldenCachedBootArgU32(&sWakeSettleCache,"elden-wake-settle-frames",1u,8u);
+            displayBlankedByHost=false;
+            wakeArmedEpoch=wakeEpoch;
             if(sf>0u) {
                 updateScreenPowerState(true);
                 pendingWakeBacklight=true;
                 wakeBacklightSettleFrames=static_cast<uint8_t>(sf);
                 if(wakeBacklightTimer)wakeBacklightTimer->setTimeoutMS(250);
-                IOLog("\nELDEN_DISPLAY wake_settle armed=1 frames=%u\n",sf);
+                IOLog("\nELDEN_DISPLAY wake_settle armed=1 epoch=%u frames=%u\n",wakeArmedEpoch,sf);
                 return;
             }
         }
         if(pendingWakeBacklight) {
+            if(displayBlankedByHost || wakeArmedEpoch!=wakeEpoch) {
+                cancelWakeBacklightTimer();
+                return;
+            }
             if(wakeBacklightSettleFrames>0) {
                 --wakeBacklightSettleFrames;
                 return;
             }
             cancelWakeBacklightTimer();
             ++wakeBacklightPresentCount;
-            IOLog("\nELDEN_DISPLAY wake_settle done=1 count=%llu\n",wakeBacklightPresentCount);
+            IOLog("\nELDEN_DISPLAY wake_settle done=1 epoch=%u count=%llu\n",wakeEpoch,wakeBacklightPresentCount);
         }
-        if(backlightBlanked)notifyBacklightDisplay(true);
+        if(backlightBlanked && !displayBlankedByHost)notifyBacklightDisplay(true);
     }
     void releaseTurned() {if(turned){IOFreeAligned(turned,(vm_size_t)turnedBytes);turned=nullptr;turnedBytes=0;}}
     bool primary=false;
@@ -401,12 +444,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool rotRingFailed=false;
     IOBufferMemoryDescriptor *rotRingBufs[kRotRingSlots]={nullptr,nullptr,nullptr};
     uint32_t rotRingNextSlot=0;
+    int32_t rotRingShownSlot=-1;
     bool presentIsRotRing=false;
     uint32_t presentRotRingSlot=0;
     uint64_t rotRingFlips=0,rotRingFallbacks=0;
     void releaseRotRing() {
         presentIsRotRing=false;
         presentRotRingSlot=0;
+        rotRingShownSlot=-1;
         rotRingReady=false;
         for(uint32_t i=0;i<kRotRingSlots;++i) {
             OSSafeReleaseNULL(rotRingBufs[i]);
@@ -447,6 +492,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         rotRingReady=true;
         rotRingNextSlot=0;
+        rotRingShownSlot=-1;
         IOLog("\nELDEN_DPU_ROT_RING init ok lazy=1 slots=%u bytes_each=%llu total_mib=69.5\n",
             kRotRingSlots,(unsigned long long)kRotRingAllocBytes);
         return true;
@@ -457,6 +503,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(buf && !vsyncPausedOff && elden_dpu_direct::isActive() &&
            elden_dpu_direct::tryDirectScanout(buf,buf,kRotRingWidth,kRotRingHeight,
                                               kRotRingStride,kRotRingAllocBytes)) {
+            rotRingShownSlot=static_cast<int32_t>(slot);
             rotRingNextSlot=(slot+1u)%kRotRingSlots;
             ++rotRingFlips;
             if(rotRingFlips==1 || rotRingFlips==16 || rotRingFlips==64 || (rotRingFlips%256)==0) {
@@ -474,13 +521,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             transferred=true;
             hasPresentedFrame=true;
-            completeWakeBacklightIfPending();
+            completeWakeBacklightIfPending(true,true);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             finishTransfer(request);
             return;
         }
         ++rotRingFallbacks;
-        elden_dpu_direct::revertToSplash("rot_ring_scanout_fail");
+        rotRingShownSlot=-1;
+        elden_dpu_direct::revertToSplash("rot_ring_scanout_fail",false);
+        /* G12-DISP-SMMU: Set gpuBypass=true on fallback so kickSwapQueue() finishes via GOP instead of looping. */
+        gpuBypass=true;
         transferred=false;
         kickSwapQueue();
     }
@@ -1045,16 +1095,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(surfDone && !e1SurfReadyUs)e1SurfReadyUs=now;
             if(globalDone && !e1GlobalReadyUs)e1GlobalReadyUs=now;
         }
-        // Wave 52-S9 (P0-2): Close OPT-E1 single-ring (r0) partial-match race where an earlier
-        // Ring-0 job matched firstPa/midPa/lastPa while a later W51S15-ROT flush job on Ring 0
-        // (fenceTarget > e1SurfTarget[0]) is still in-flight. Rollback fuse: elden-fence-strict=0.
-        unsigned strictFence=1u;
-        PE_parse_boot_argn("elden-fence-strict",&strictFence,sizeof(strictFence));
+        // Wave 52-S9 + G12-DISP-SMMU: Cached strict-fence check; never deadlock elden-fence-strict=1
+        // against elden-t104-lockless-fence=1 when lockFreeOnly already proves valid surface-ring completion!
+        static int32_t sStrictFenceCache=-1;
+        const unsigned strictFence=eldenCachedBootArgU32(&sStrictFenceCache,"elden-fence-strict",1u,1u);
         bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;
         if(strictFence && gopSurfaceFence && e1HaveSurf && ready && !globalDone) {
-            if(lockFreeOnly) {
-                // Lock-free ring poll does not carry global_retired; keep surface-fence flags intact
-                // and defer completion until the next uncontended poll (or elden-fence-strict=0).
+            const bool validSurfMatch=!(e1Flags&((1u<<0)|(1u<<4))) && ((e1Flags&6u)!=0u);
+            if(lockFreeOnly && validSurfMatch) {
+                /* Lock-free ring poll proved r0/r1 >= e1SurfTarget[0..1] for a valid surface match. */
+            } else if(lockFreeOnly) {
                 ready=false;
             } else {
                 static volatile uint64_t strictCatches=0ull;
@@ -1083,6 +1133,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(e1HaveSurf && gopSurfaceFence && !globalDone)++fenceEarlyVsGlobal;
             fenceFor=nullptr;
             ++fenceReportCount;
+            if(fenceReportCount<=8 || (fenceReportCount&255u)==0u) {
+                IOLog("\nW51S30-ROT_FLIP swap_id=%u frame=%u pa=%llx flags=0x%x surf=%u/%u glob=%u/%u strict=%u\n",
+                    eldenSwapId21H461(request),fenceReportCount,(unsigned long long)firstPa,(unsigned)e1Flags,
+                    e1SurfTarget[0],sfi.ring_done[0],fenceTarget,retired,strictFence);
+            }
             if(fenceReportCount==1 || fenceReportCount==4 || fenceReportCount==8 ||
                fenceReportCount==16 || fenceReportCount==32 || fenceReportCount==64 ||
                fenceReportCount==256 || fenceReportCount==1024 || fenceReportCount==4096) {
@@ -1207,13 +1262,15 @@ public:
         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
         if(ordinal==0) {
             cancelWakeBacklightTimer();
+            ++wakeEpoch;
+            displayBlankedByHost=true;
             updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
-            clearBootSplashBlack();
-            elden_dpu_direct::revertToSplash("power_off");
-            presentIsRotRing=false;presentRotRingSlot=0;
-            dropSources();
             notifyBacklightDisplay(false);
+            clearBootSplashBlack();
+            elden_dpu_direct::revertToSplash("power_off",true);
+            presentIsRotRing=false;presentRotRingSlot=0;rotRingShownSlot=-1;
+            dropSources();
             elden_dpu_refresh165::onDisplayOff();
             if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
             else elden_dpu_dark_vfp::onDisplayOff();
@@ -1228,18 +1285,14 @@ public:
             elden_dpu_direct::onDisplayWake();
             updateScreenPowerState(true);
             if(dispPacingReady)elden_disp_flip_resume(&dispFlipFsm);
+            displayBlankedByHost=false;
             if(backlightBlanked) {
-                unsigned settle=2u;
-                (void)PE_parse_boot_argn("elden-wake-settle-frames",&settle,sizeof(settle));
-                if(settle>8u)settle=8u;
-                wakeBacklightSettleFrames=(uint8_t)settle;
-                if(wakeBacklightTimer) {
-                    pendingWakeBacklight=true;
-                    wakeBacklightTimer->setTimeoutMS(250);
-                } else {
-                    wakeBacklightSettleFrames=0;
-                    notifyBacklightDisplay(true);
-                }
+                static int32_t sWakeSettlePmCache=-1;
+                const unsigned settle=eldenCachedBootArgU32(&sWakeSettlePmCache,"elden-wake-settle-frames",1u,8u);
+                wakeArmedEpoch=wakeEpoch;
+                wakeBacklightSettleFrames=static_cast<uint8_t>(settle);
+                pendingWakeBacklight=true;
+                if(wakeBacklightTimer)wakeBacklightTimer->setTimeoutMS(250);
             }
         }
         native_legacy_pm_observed(4,status,ordinal);return status;
@@ -1340,7 +1393,8 @@ public:
         }
     }
     void kickOnce() {
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+        static int32_t sTransferEnCache=-1;
+        const unsigned enabled=eldenCachedBootArgU32(&sTransferEnCache,"offline-legacy-transfer",0u,1u);
         if(enabled!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
@@ -1352,10 +1406,17 @@ public:
         // The separate original software-renderer experiment uses completed
         // synchronous CPU surfaces, with no GPU or display fence fabricated.
         OSObject *surface=nullptr;
-        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+2624,sizeof(surface));
+        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+        if(!surface && effTakeoverReq==request && effTakeoverSurf && effTakeoverSurf->metaCast("IOSurface")) {
+            surface=effTakeoverSurf;
+            effTakeoverReq=nullptr;effTakeoverSurf=nullptr;
+        }
         if(!surface) {
-            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("blank_swap");
-            presentIsRotRing=false;presentRotRingSlot=0;
+            cancelWakeBacklightTimer();
+            ++wakeEpoch;
+            displayBlankedByHost=true;
+            if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("blank_swap",false);
+            presentIsRotRing=false;presentRotRingSlot=0;rotRingShownSlot=-1;
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0,pw=0,ph=0;getDisplayDimensions(&bw,&bh);eldenPanelFromSystem(bw,bh,&pw,&ph);
@@ -1385,7 +1446,11 @@ public:
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0,panelWidth=0,panelHeight=0;getDisplayDimensions(&width,&height);eldenPanelFromSystem(width,height,&panelWidth,&panelHeight);
-        const unsigned turn=eldenRotateMode();
+        unsigned turn=eldenRotateMode();
+        if(turn==0u && rotReqPending==request && (rotReqTurn==1u || rotReqTurn==3u)) {
+            turn=rotReqTurn;
+        }
+        if(rotReqPending==request) {rotReqPending=nullptr;rotReqTurn=0u;}
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
@@ -1457,7 +1522,12 @@ public:
                     if(drainTimeout)presentDrainSinceAbs=0;
                 }
                 uint32_t outFence=0,outDrainFence=0;
-                const uint32_t targetSlot=rotRingNextSlot;
+                uint32_t targetSlot=rotRingNextSlot;
+                /* G12-DISP-SMMU: Protect actively scanned-out rotRingShownSlot from being overwritten by A2D. */
+                if(static_cast<int32_t>(targetSlot)==rotRingShownSlot && kRotRingSlots>1u) {
+                    targetSlot=(targetSlot+1u)%kRotRingSlots;
+                    rotRingNextSlot=targetSlot;
+                }
                 bool submittedRotRing=false;
                 int subRc=0;
                 if(useRotRing && targetSlot<kRotRingSlots && rotRingBufs[targetSlot]) {
@@ -1752,7 +1822,8 @@ public:
         auto bytes=reinterpret_cast<const unsigned char *>(request);
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
+        static int32_t sValidateEnCache=-1;
+        const unsigned enabled=eldenCachedBootArgU32(&sValidateEnCache,"offline-legacy-validate",0u,1u);
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
@@ -1767,8 +1838,8 @@ public:
                 bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
                 // [H11] Enforce swapTransforms[0] (offset 0x244 = 580, bits 0..2) == 0 so rotated/flipped
                 // landscape swaps are never scanned out untransformed (boot-arg fuse: elden-reject-swap-xform=0).
-                unsigned rejectXform=1u;
-                PE_parse_boot_argn("elden-reject-swap-xform",&rejectXform,sizeof(rejectXform));
+                static int32_t sRejectXformCache=-1;
+                const unsigned rejectXform=eldenCachedBootArgU32(&sRejectXformCache,"elden-reject-swap-xform",1u,1u);
                 const uint32_t swapTransform=word(580)&7u;
                 if(rejectXform && swapTransform!=0u) {
                     static volatile uint32_t seenTransforms=0u;
@@ -1800,8 +1871,8 @@ public:
                                     (unsigned long long)sw,(unsigned long long)sh,width,height,
                                     (unsigned long long)native_legacy_surface_stride(surface),rawXform0);
                             }
-                            unsigned strictDims=0u;
-                            PE_parse_boot_argn("elden-strict-surf-dims",&strictDims,sizeof(strictDims));
+                            static int32_t sStrictDimsCache=-1;
+                            const unsigned strictDims=eldenCachedBootArgU32(&sStrictDimsCache,"elden-strict-surf-dims",0u,1u);
                             if(strictDims && (sw!=width || sh!=height)) {
                                 reason=4;
                             } else {
@@ -1826,6 +1897,75 @@ public:
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
                word(816)==width && word(820)==height && native_legacy_blank_state(word(792),word(796),word(800))) {
                 reason=5;accepted=true;
+            }
+        }
+        /* G11-ROT-B: Conditional safe single-layer transform=1/3 A2D rotate bypass
+         * (strictly keeps IOMFBSupportsRotation=0 and transform=0 165Hz direct scanout untouched). */
+        if(!accepted && reason==7 && enabled==1 && logicalPM && primary && bootMapping && request && surface) {
+            static int32_t sRotA2dCache=-1;
+            const unsigned rotA2d=eldenCachedBootArgU32(&sRotA2dCache,"elden-rot-a2d",1u,1u);
+            const uint32_t xform0=word(kRequestTransforms)&7u;
+            uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);
+            if(rotA2d && (xform0==1u || xform0==3u) && dw && dh && elden_gpu_rotate_present) {
+                const uint64_t sw=native_legacy_surface_width(surface),sh=native_legacy_surface_height(surface);
+                const uint64_t sbpr=native_legacy_surface_stride(surface),salloc=native_legacy_surface_allocation(surface);
+                IOMemoryDescriptor *smem=native_legacy_surface_descriptor(surface);
+                const bool dimsOk=(sw>=dh && sh>=dw) || (sw>=dw && sh>=dh);
+                if(dimsOk && nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
+                   smem && smem->metaCast("IOMemoryDescriptor") &&
+                   native_legacy_surface_bounds((uint32_t)sw,(uint32_t)sh,sbpr,salloc,smem->getLength())) {
+                    rotReqPending=request;rotReqTurn=xform0;
+                    reason=0;accepted=true;
+                }
+            }
+        }
+        /* G11-ROT-C: Conditional validated swapEffectiveSurfaces takeover for unupdated layer (not blank swap). */
+        OSObject *effSurf0=nullptr;
+        uint32_t effXform0=0u;
+        memcpy(&effSurf0,reinterpret_cast<const unsigned char *>(this)+kLegacyEffectiveSurfaces,sizeof(effSurf0));
+        memcpy(&effXform0,reinterpret_cast<const unsigned char *>(this)+kLegacyEffectiveTransforms,sizeof(effXform0));
+        if(!accepted && !surface && enabled==1 && logicalPM && primary && bootMapping && request &&
+           word(kRequestMasks)==0u && word(kRequestMasks+4u)==0u && effSurf0 && effSurf0->metaCast("IOSurface") && (effXform0&7u)==0u) {
+            uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);
+            IOMemoryDescriptor *emem=native_legacy_surface_descriptor(effSurf0);
+            if(dw && dh && native_legacy_surface_width(effSurf0)>=dw && native_legacy_surface_height(effSurf0)>=dh &&
+               nativeBgra(native_legacy_surface_format(effSurf0),native_legacy_surface_planes(effSurf0)) &&
+               emem && emem->metaCast("IOMemoryDescriptor") &&
+               native_legacy_surface_bounds(dw,dh,native_legacy_surface_stride(effSurf0),native_legacy_surface_allocation(effSurf0),emem->getLength())) {
+                effTakeoverReq=request;effTakeoverSurf=effSurf0;
+                surface=effSurf0;reason=0;accepted=true;
+                static volatile uint32_t effTakeCount=0u;
+                const uint32_t tc=__atomic_add_fetch(&effTakeCount,1u,__ATOMIC_RELAXED);
+                if(tc<=16u || (tc&127u)==0u) {
+                    IOLog("\nELDEN_DISPLAY eff_takeover count=%u swap_id=%u eff_sid=%u\n",
+                        tc,eldenSwapId21H461(request),eldenSurfaceId21H461(effSurf0));
+                }
+            }
+        }
+        /* G11-ROT-A: Statically verified 21H461 read-only SWAP_TRACE (rate-limited, 0 raw pointers). */
+        if(request) {
+            const uint32_t swId=eldenSwapId21H461(request);
+            const uint32_t xform0=word(kRequestTransforms);
+            const uint32_t subSid=eldenSurfaceId21H461(surface);
+            const uint32_t effSid=eldenSurfaceId21H461(effSurf0);
+            const bool interesting=(xform0!=0u) || (effXform0!=0u) || (effSid!=0u && effSid!=subSid) || (!accepted);
+            const uint32_t sc=++lastSwapTraceCount;
+            const bool emit=(sc<=8u) || ((sc&511u)==0u) || (interesting && (++lastSwapTraceAnomCount<=32u));
+            if(emit) {
+                uint32_t r0[4]={},r1[4]={};
+                memcpy(r0,bytes+kRequestRect0,sizeof(r0));memcpy(r1,bytes+kRequestRect1,sizeof(r1));
+                const uint64_t sw=surface?native_legacy_surface_width(surface):0ull;
+                const uint64_t sh=surface?native_legacy_surface_height(surface):0ull;
+                const uint64_t sbpr=surface?native_legacy_surface_stride(surface):0ull;
+                const uint64_t ew=(effSurf0&&effSurf0->metaCast("IOSurface"))?native_legacy_surface_width(effSurf0):0ull;
+                const uint64_t eh=(effSurf0&&effSurf0->metaCast("IOSurface"))?native_legacy_surface_height(effSurf0):0ull;
+                const uint64_t ebpr=(effSurf0&&effSurf0->metaCast("IOSurface"))?native_legacy_surface_stride(effSurf0):0ull;
+                IOLog("\nELDEN_DISPLAY SWAP_TRACE swap_id=%u acc=%u r=%u xform0=%u eff_xform0=%u sub_sid=%u eff_sid=%u sub=%llux%llu/%llu eff=%llux%llu/%llu src=%u,%u,%u,%u dst=%u,%u,%u,%u m=%x/%x/%x\n",
+                    swId,accepted?1u:0u,reason,xform0,effXform0,subSid,effSid,
+                    (unsigned long long)sw,(unsigned long long)sh,(unsigned long long)sbpr,
+                    (unsigned long long)ew,(unsigned long long)eh,(unsigned long long)ebpr,
+                    r0[0],r0[1],r0[2],r0[3],r1[0],r1[1],r1[2],r1[3],
+                    word(kRequestMasks),word(kRequestMasks+4u),word(kRequestMasks+8u));
             }
         }
         if(accepted)addValidated(request);else removeValidated(request);

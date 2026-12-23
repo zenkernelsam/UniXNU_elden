@@ -128,6 +128,11 @@ class NativeAdrenoGlobalImportIndex final {
                     if (c.sig_hash == 0 && partial_alias_pages_ > 0) --partial_alias_pages_;
                     eraseAt(idx);
                     --used_;
+                    /* G12-DISP-SMMU: Recover from transient OOM degradation once global import table empties. */
+                    if (used_ == 0) {
+                        degraded_ = false;
+                        partial_alias_pages_ = 0;
+                    }
                 }
                 return;
             }
