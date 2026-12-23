@@ -328,27 +328,9 @@ rep_once(
         }""",
     "batch_builder.rs G12-ROT-MAP narrow BlitCopyTexture hoist to rotated blits only",
 )
-rep_once(
-    bb_rs,
-    """                            if samples == 1
-                                && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                && (rdesc.visibility.capability_flags
-                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
-                                    != 0
-                                && att_eff.load_action == LoadAction::DontCare
-                            {""",
-    """                            // G12-A830-3D: Also promote MSAA (samples > 1) aliased MTLHeap
-                            // UBWC_4 / Tiled6_3 RTs from DontCare -> Clear(0) to prevent stale
-                            // heap flag/pixel bleed.
-                            if (rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
-                                || rdesc.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16)
-                                && (rdesc.visibility.capability_flags
-                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
-                                    != 0
-                                && att_eff.load_action == LoadAction::DontCare
-                            {""",
-    "batch_builder.rs G12-A830-3D MSAA aliased MTLHeap DontCare->Clear promotion",
-)
+# W51-S36d: Keep upstream samples == 1 && Ubwc4-only ALIASED_IN_HEAP DontCare->Clear gate
+# (promoting MSAA / Tiled6_3 aliased RTs to Clear(0) caused black corner masks on landscape
+# lockscreen 4-corner arcs and Home bottom-left/bottom-right triangles).
 
 sync_rs = ROOT / "rust/metal-plan/src/sync.rs"
 rep_once(
@@ -605,48 +587,8 @@ rep_once(
         (s_small_tpg_single && override_tpg_total > 0ULL && override_tpg_total <= 64ULL)) {""",
     "ir3_pipeline.cpp G12-IR3-MESA force IR3_SINGLE_ONLY for Compute subgroup shaders",
 )
-rep_once(
-    ir3p_cpp,
-    """        uint32_t fs_alias_comps = 0u;
-        for (unsigned i = 0; i < 8u; ++i) {
-            int oidx = ir3_find_output(v, static_cast<gl_varying_slot>(FRAG_RESULT_DATA0 + i));
-            if (oidx >= 0) {
-                const struct ir3_shader_output &fo = v->outputs[oidx];
-                refl.fs_mrt_regid[i] = ir3_get_output_regid(&fo);
-                if (VALIDREG(fo.regid) || fo.aliased_components) {
-                    refl.fs_mrt_written_mask |= (1u << i);
-                    if (fo.half) refl.fs_mrt_half_mask |= (1u << i);
-                    fs_alias_comps += static_cast<uint32_t>(__builtin_popcount(fo.aliased_components & 0xFu));
-                }
-            }
-        }""",
-    """        // G12-IR3-MESA: Reflect dual-source blend index(1) outputs cleanly (ir3_find_output
-        // stops at the first matching FRAG_RESULT_DATA0 slot and drops dual-source slot 1).
-        uint32_t fs_alias_comps = 0u;
-        bool seen_data0 = false;
-        for (unsigned oi = 0u; oi < v->outputs_count; ++oi) {
-            const struct ir3_shader_output &fo = v->outputs[oi];
-            if (fo.slot < FRAG_RESULT_DATA0 || fo.slot >= FRAG_RESULT_DATA0 + 8) continue;
-            unsigned rt = static_cast<unsigned>(fo.slot - FRAG_RESULT_DATA0);
-            if (rt == 0u) {
-                if (!seen_data0) {
-                    seen_data0 = true;
-                } else if (v->dual_src_blend && !(refl.fs_mrt_written_mask & (1u << 1))) {
-                    rt = 1u;
-                    refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
-                } else {
-                    continue;
-                }
-            }
-            refl.fs_mrt_regid[rt] = ir3_get_output_regid(&fo);
-            if (VALIDREG(fo.regid) || fo.aliased_components) {
-                refl.fs_mrt_written_mask |= (1u << rt);
-                if (fo.half) refl.fs_mrt_half_mask |= (1u << rt);
-                fs_alias_comps += static_cast<uint32_t>(__builtin_popcount(fo.aliased_components & 0xFu));
-            }
-        }""",
-    "ir3_pipeline.cpp G12-IR3-MESA dual-source blend index(1) reflection",
-)
+# W51-S36d: Do not emit unconsumed dual_src_blend index(1) MRT mask bit (NM_AIR_REFL_DUAL_SRC_BLEND
+# has no downstream consumer in pm4-a740/NativeAdrenoMetalV2 and can corrupt corner alpha blends).
 
 cabi_h = ROOT / "cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 rep_once(
@@ -994,17 +936,9 @@ rep_once(
     "MM G12-ROT-MAP add _recycledFromPool to NMV2Texture",
 )
 
-rep_once(
-    mm,
-    """        const BOOL promoteDontCare = (att.loadAction == MTLLoadActionDontCare) && (!sKeepDontCare || tex->_iosRotation != 0u);""",
-    """        const BOOL promoteDontCare = (att.loadAction == MTLLoadActionDontCare) &&
-            (!sKeepDontCare || tex->_iosRotation != 0u || tex->_recycledFromPool);
-        if (tex->_recycledFromPool &&
-            (promoteDontCare || att.loadAction == MTLLoadActionClear || att.loadAction == MTLLoadActionLoad)) {
-            tex->_recycledFromPool = NO;
-        }""",
-    "MM G12-ROT-MAP / P0-5 promote first MTLLoadActionDontCare -> Clear(0) and clear on Load/Clear",
-)
+# W51-S36d: Do not force _recycledFromPool MTLLoadActionDontCare -> Clear(0) on CoreAnimation
+# intermediate targets (caused 4-corner black arcs on landscape lockscreen wake and bottom-left/
+# bottom-right black triangles on Home screen). Keep W51-S34's exact promoteDontCare rule.
 
 # P0-5: Also mark UBWC_4 pooled BO reuse (distinct from fresh alloc) and clear _recycledFromPool on
 # Blit (copyFromBuffer/copyFromTexture), Compute shader-write texture binding, and CPU replaceRegion:.

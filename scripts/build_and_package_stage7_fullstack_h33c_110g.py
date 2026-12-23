@@ -72,9 +72,9 @@ INPUTS = pathlib.Path('/root/elden-r86-inputs')
 REPO_WSL = pathlib.Path('/root/elden-r86-work/UniXNU_elden')
 RESEARCH_PIANO = pathlib.Path('/mnt/d/Desktop/Git/Patch/Y700-Elden/research/UniXNU-xiaomipad8pro-lenzhang')
 
-W51S35_BIN = OUT / 'w51s36c/NativeAdrenoMetalV2'
-W51S35_CR = OUT / 'w51s36c/_CodeSignature/CodeResources'
-W51S35_SUMMARY = OUT / 'w51s36c/summary.json'
+W51S35_BIN = OUT / 'w51s36d/NativeAdrenoMetalV2'
+W51S35_CR = OUT / 'w51s36d/_CodeSignature/CodeResources'
+W51S35_SUMMARY = OUT / 'w51s36d/summary.json'
 H32_MANIFEST = json.loads((H32_OUT / 'manifest-h32-110g.json').read_text('utf-8'))
 APPREGD_BIN = H32_OUT / 'appregd/elden-appregd'
 
@@ -90,8 +90,8 @@ OLD_APPREGD_CDHASH = bytes.fromhex(H28B_MANIFEST['appregd_cdhash'])
 NEW_APPREGD_CDHASH = bytes.fromhex(H32_MANIFEST['appregd_cdhash'])
 APPREGD_EXPECTED_SHA256 = H32_MANIFEST['appregd_sha256']
 assert len(OLD_METAL_CDHASH) == 20 and len(NEW_METAL_CDHASH) == 20 and OLD_METAL_CDHASH != NEW_METAL_CDHASH
-assert S35_META['sha256'] == '1a7e93ee68623dfea44ccf420e3e072d94e18b440a2622c8ac0d4462d549bd79', 'W51-S36c SHA256 mismatch!'
-assert S35_META['cdhash'] == '58cd52cd0a25d4e8d122677a724ddadc861deeca', 'W51-S36c CDHash mismatch!'
+assert S35_META['sha256'] == '34dd45759c34358c1c31dd1ff12b6efc914f9d865c9521b3128e93216cc8abfb', 'W51-S36d SHA256 mismatch!'
+assert S35_META['cdhash'] == '8d361c01ce99542453a705097c25f0af9444492a', 'W51-S36d CDHash mismatch!'
 assert hashlib.sha256(W51S35_BIN.read_bytes()).hexdigest() == S35_META['sha256']
 assert len(OLD_APPREGD_CDHASH) == 20 and len(NEW_APPREGD_CDHASH) == 20 and OLD_APPREGD_CDHASH != NEW_APPREGD_CDHASH
 assert EXPECTED_LAUNCHD_CDHASH.hex() == '4bc4e2a3909f7297f38e94c93ed305daeb302973'
@@ -3132,7 +3132,11 @@ def make_img(name: str, new_args: str, tc_blob: bytes, gpu_blob: bytes, is_daily
 
 
 # G8-01 + G10-07: Clean dead m2v-lazy-staging=0, add elden-bt-poll-ms=2 (halves BT ACL poll jitter), strip sh=600 from Daily Mode!
-ci_base = strip_token(old_args, 'm2v-lazy-staging=0') + ' elden-bt-poll-ms=2'
+# + Enable 9V PD bootstrap & 1.5A USB_ICL handoff (requires elden-pmic-notify=1, elden-usb-icl=2, elden-ucsi-query=1, elden-ucsi-init=2, elden-thermal=3, ep2=1)
+ci_base = (
+    strip_token(old_args, 'm2v-lazy-staging=0')
+    + ' elden-bt-poll-ms=2 elden-pmic-notify=1 elden-usb-icl=2 elden-ucsi-query=1 elden-ucsi-init=2 elden-thermal=3 ep2=1'
+)
 daily_base = strip_token(ci_base, 'sh=600')
 assert 'sh=600' in ci_base and 'sh=' not in daily_base
 assert 'elden-autoreturn' not in daily_base and 'elden-deadline' not in daily_base and 'elden-dpu-hz=120' in daily_base
