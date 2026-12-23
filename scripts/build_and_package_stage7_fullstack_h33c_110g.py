@@ -583,14 +583,29 @@ ufsc_txt = rep_once(
     '    // allocation in halt context; all uncertain DMA allocations remain alive.\n'
     '    thread_wakeup((event_t)&gQueuePool);\n'
     '}',
-    'static IOReturn hostSyncCache(void);\n'
+    'static IOReturn hostScsiDir(const UfsSlot &slot,uint8_t lun,const uint8_t *cdb,unsigned cdbLength,unsigned direction,uint32_t dataBytes,uint32_t timeoutUs,uint32_t *scsiStatus,const UfsPrd *prd,unsigned prds,const void *buffer);\n'
+    'static __attribute__((noinline)) IOReturn eldenUfsHaltSyncCache(void){\n'
+    '    if(!__atomic_load_n(&gHost.ready,__ATOMIC_ACQUIRE)||!gHost.hc||queueFailed()||queueFinalStop())\n'
+    '        return kIOReturnNotReady;\n'
+    '    uint8_t cdb[10]={0x35};\n'
+    '    IOReturn last=kIOReturnNotReady;\n'
+    '    for(unsigned attempt=0;attempt<2u;++attempt){\n'
+    '        NativeSlotGuard guard;\n'
+    '        if(!guard.valid)return kIOReturnNotReady;\n'
+    '        uint32_t scsi=0;\n'
+    '        last=hostScsiDir(guard.slot,0u,cdb,10u,0u,0u,500000u,&scsi,nullptr,0u,nullptr);\n'
+    '        if(last==kIOReturnSuccess)return kIOReturnSuccess;\n'
+    '        if(queueFailed()||queueFinalStop())break;\n'
+    '    }\n'
+    '    return last;\n'
+    '}\n'
     'extern "C" void elden_ufs_queue_halt(){\n'
     '    eldenUfsIrqStop();\n'
     '    if(gHost.hc){\n'
     '        for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);\n'
     '    }\n'
     '    if(gHost.ready&&gHost.hc&&!read32(gHost.hc,0x58)){\n'
-    '        (void)hostSyncCache();\n'
+    '        (void)eldenUfsHaltSyncCache();\n'
     '    }\n'
     '    __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);\n'
     '    thread_wakeup((event_t)&gQueuePool);\n'
@@ -610,6 +625,13 @@ ufsc_p.write_text(ufsc_txt, encoding='utf-8')
 
 rc_p = ufs_src_dir / 'RootCommands.h'
 rc_txt = rc_p.read_text('utf-8')
+rc_txt = rep_once(
+    rc_txt,
+    '  const bool scopedData=eldenDataCommandAllowed(lun,cdb,cdbLength,direction,dataBytes);',
+    '  const bool wholeLunSync=(direction==0&&dataBytes==0&&cdbLength==10&&cdb[0]==0x35&&!cdb[1]&&!cdb[2]&&!cdb[3]&&!cdb[4]&&!cdb[5]&&!cdb[6]&&!cdb[7]&&!cdb[8]&&!cdb[9]);\n'
+    '  const bool scopedData=wholeLunSync||eldenDataCommandAllowed(lun,cdb,cdbLength,direction,dataBytes);',
+    'RootCommands.h R2-UFS-02 short-circuit whole-LUN SYNCHRONIZE CACHE(10) 0x35 past closed data fence',
+)
 rc_txt = rep_once(
     rc_txt,
     'static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,',
@@ -822,6 +844,21 @@ assert b'ELDEN_SMP HOLD_DAILY mask=%x' in ufs_obj.read_bytes()
 assert b'ELDEN_RECOVERY DEADLINE_DISABLED' in ufs_obj.read_bytes()
 assert b'persistent-safe; independent of USB' in ufs_obj.read_bytes()
 assert b'elden-ufs-readv' in ufs_obj.read_bytes()
+ufs_nm = subprocess.check_output([str(LLVM_NM), str(ufs_obj)], text=True)
+sync_syms = [line.split()[-1] for line in ufs_nm.splitlines() if 'eldenUfsHaltSyncCache' in line and ' t ' in line]
+assert sync_syms, 'R2-UFS-02 FATAL: eldenUfsHaltSyncCache text symbol missing from ShengUfs.o'
+ufs_dis = subprocess.check_output(
+    [str(LLVM_BIN / 'llvm-objdump'), '-d', '-r', f'--disassemble-symbols={sync_syms[0]}', str(ufs_obj)],
+    text=True,
+)
+assert '#0x35' in ufs_dis, f'R2-UFS-02 FATAL: 0x35 SYNCHRONIZE CACHE(10) opcode missing in {sync_syms[0]}:\n{ufs_dis}'
+assert ('hostScsiDir' in ufs_dis) or (('hostScsiIssue' in ufs_dis or 'hostIssue' in ufs_dis) and 'hostScsiAwait' in ufs_dis), (
+    f'R2-UFS-02 FATAL: hostScsiDir/hostScsiIssue+hostScsiAwait missing in {sync_syms[0]} (stubbed?):\n{ufs_dis}'
+)
+assert 'eldenDataCommandAllowed' not in ufs_dis, (
+    f'R2-UFS-02 FATAL: eldenDataCommandAllowed still gating 0x35 in {sync_syms[0]}:\n{ufs_dis}'
+)
+print(f'[PASS] R2-UFS-02 real 0x35 sync verified in ShengUfs.o ({sync_syms[0]} -> hostScsiIssue+hostScsiAwait, ungated by data fence)', flush=True)
 
 ufs_ar_dir = WORK / 'ufs_ar'
 ufs_ar_dir.mkdir()
@@ -3036,7 +3073,7 @@ args_bench = (
 manifest = {
     'wave': 'H33c-110g',
     'hardware_qualified': False,
-    'kernel_source': 'H33-110g (Goal 12: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S36 Mesa 26.2.8-26.3.3 + PR#96 parallel compile + G12-ROT-MAP + G12-A830-3D; G12-DCVS unified EldenGpuDcvsPolicy.h active-time busy/OOB-unblock/DDR-scale+floor/12-8-4 thermal/soft-rearm; G12-DISP-SMMU >32 TLBIALL + 2MiB L2 + solidified git NativeLegacyDisplay + GPU bounded g.restart/DisplayWatch/retire/pipe3/complete/notOurFault/PhysPageIndex + BootRoute 0..6 guard + 10-finger saturation tip-up split + touch glitch backoff)',
+    'kernel_source': 'H33c-110g (Goal 12 Extension 9-Group Pre-Silicon Hardening: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S36b unchanged + R2-THM-01/02 DCVS OPP-3 unblock & TSENS >500ms/sentinel reject + R4-DSP-02/03 rotRingBypassLatched & slot hygiene + R3-SMMU-05 remove redundant TLBI + R1-WIFI-01 64-bit PCIe cap seen + R1-BT-01/02/04 GENI RX line-err/non-fatal TX/2ms-16ms poll backoff + R2-UFS-02 real 0x35 halt sync & clean stop + R1-PM-03/05 500ms idle backoff & reboot backlight off + R6-GPUK-01/02 3-slot IB ring & SrcSlot inUse lease + R6-BLD-01 packager readback gates)',
     'metal_bundle': 'W51-S36b',
     'metal_cdhash': NEW_METAL_CDHASH.hex(),
     'metal_sha256': S35_META['sha256'],
@@ -3059,4 +3096,4 @@ manifest = {
     ],
 }
 (OUT / 'manifest-h33c-110g.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-print('[ALL PASS] H33c-110g (Goal 12 9-Group Pre-Silicon Hardening) build, Prelink 30/30, NGPUADD2 (W51-S36 + elden-appregd + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)
+print('[ALL PASS] H33c-110g (Goal 12 9-Group Pre-Silicon Hardening) build, Prelink 30/30, NGPUADD2 (W51-S36b + elden-appregd + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)

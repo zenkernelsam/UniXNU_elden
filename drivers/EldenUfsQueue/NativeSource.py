@@ -113,17 +113,32 @@ static void hostWaitCompletion(unsigned slot,uint32_t seen,uint64_t started,uint
     while(mach_absolute_time()<until)__asm__ volatile("yield");
 }
 static void hostWaitDone(uint64_t started){eldenUfsWaitAccount(mach_absolute_time()-started);}
-static IOReturn hostSyncCache(void);
+static IOReturn hostScsiDir(const UfsSlot &slot,uint8_t lun,const uint8_t *cdb,unsigned cdbLength,unsigned direction,uint32_t dataBytes,uint32_t timeoutUs,uint32_t *scsiStatus,const UfsPrd *prd,unsigned prds,const void *buffer);
+static __attribute__((noinline)) IOReturn eldenUfsHaltSyncCache(void){
+    if(!__atomic_load_n(&gHost.ready,__ATOMIC_ACQUIRE)||!gHost.hc||queueFailed()||queueFinalStop())
+        return kIOReturnNotReady;
+    uint8_t cdb[10]={0x35};
+    IOReturn last=kIOReturnNotReady;
+    for(unsigned attempt=0;attempt<2u;++attempt){
+        NativeSlotGuard guard;
+        if(!guard.valid)return kIOReturnNotReady;
+        uint32_t scsi=0;
+        last=hostScsiDir(guard.slot,0u,cdb,10u,0u,0u,500000u,&scsi,nullptr,0u,nullptr);
+        if(last==kIOReturnSuccess)return kIOReturnSuccess;
+        if(queueFailed()||queueFinalStop())break;
+    }
+    return last;
+}
 extern "C" void elden_ufs_queue_halt(){
     /* R2-UFS-02: Clean UFS shutdown — stop IRQ (pure poll), drain doorbell (0x58),
-     * issue SYNCHRONIZE CACHE(10) (0x35), freeze queue, drain again, then cleanly
-     * disable Auto-H8 & stop controller (saved_ahit -> IE=0 -> AHIT=0 -> RUN=0). */
+     * issue bounded SYNCHRONIZE CACHE(10) (0x35) to LUN 0, freeze queue, drain again,
+     * then cleanly disable Auto-H8 & stop controller (saved_ahit -> IE=0 -> AHIT=0 -> RUN=0). */
     eldenUfsIrqStop();
     if(gHost.hc){
         for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
     }
     if(gHost.ready&&gHost.hc&&!read32(gHost.hc,0x58)){
-        (void)hostSyncCache();
+        (void)eldenUfsHaltSyncCache();
     }
     __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);
     thread_wakeup((event_t)&gQueuePool);
