@@ -1123,6 +1123,17 @@ rep_once(
     "MM G12-ROT-MAP mark recycled LINEAR texture BOs with _recycledFromPool",
 )
 
+# 5g2. W51-S36e: Narrow W51-S34 G10-06 useTiled63MsaaColor strictly to MTLPixelFormatR8Unorm
+#      (MobileNotes Highlighter 1024x1024 R8Unorm 4x MSAA) so backboardd/SpringBoard BGRA8/RGBA16F
+#      4x MSAA rounded-corner masks stay on the clean W51-S30b layout (eliminating lockscreen
+#      4-corner arc shadows & unlocked landscape bottom-left/bottom-right black triangles).
+rep_once(
+    mm,
+    """    const BOOL useTiled63MsaaColor = (!isDepthStencil && sampleCount > 1 && is2dOrMsaa && mips == 1 && !is3D);""",
+    """    const BOOL useTiled63MsaaColor = (!isDepthStencil && sampleCount > 1 && is2dOrMsaa && mips == 1 && !is3D && desc.pixelFormat == MTLPixelFormatR8Unorm);""",
+    "MM W51-S36e narrow useTiled63MsaaColor to R8Unorm only (keep backboardd/SpringBoard 4x MSAA on S30b layout)",
+)
+
 # 5h. subTex rotation metadata propagation
 rep_once(
     mm,
