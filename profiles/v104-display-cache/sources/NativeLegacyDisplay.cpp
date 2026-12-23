@@ -225,6 +225,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool backlightBlanked=false;
     bool pendingWakeBacklight=false;
     uint8_t wakeBacklightSettleFrames=0;
+    uint8_t wakeBacklightTimeoutRetries=0;
     IOTimerEventSource *wakeBacklightTimer=nullptr;
     uint64_t wakeBacklightPresentCount=0,wakeBacklightFallbackCount=0;
     uint32_t wakeEpoch=0,wakeArmedEpoch=0;
@@ -323,19 +324,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     void cancelWakeBacklightTimer() {
         pendingWakeBacklight=false;
         wakeBacklightSettleFrames=0;
+        wakeBacklightTimeoutRetries=0;
         if(wakeBacklightTimer)wakeBacklightTimer->cancelTimeout();
     }
     void wakeBacklightTimeout() {
-        /* G11-WAKE / G12-DISP-SMMU: NEVER force backlight ON on timeout over a blank/stale screen.
-         * Hold black until a real wakeEpoch-matched, fence-retired, DPU-latched frame arrives. */
+        /* G11-WAKE / P1-1: Hold black across bounded 250ms retries (up to 4x = 1s) while kicking
+         * the swap queue so a real frame can latch; if host has not blanked the display and the
+         * retry budget exhausts, illuminate safely so the screen never locks permanently black. */
         if(!pendingWakeBacklight)return;
         ++wakeBacklightFallbackCount;
-        IOLog("\nELDEN_DISPLAY wake_backlight timeout_hold_black=1 epoch=%u armed=%u blank=%u count=%llu\n",
-            wakeEpoch,wakeArmedEpoch,displayBlankedByHost?1u:0u,wakeBacklightFallbackCount);
-        if(displayBlankedByHost) {
-            pendingWakeBacklight=false;
-            wakeBacklightSettleFrames=0;
+        if(displayBlankedByHost || wakeArmedEpoch!=wakeEpoch) {
+            cancelWakeBacklightTimer();
+            return;
         }
+        if(wakeBacklightTimeoutRetries<4u) {
+            ++wakeBacklightTimeoutRetries;
+            IOLog("\nELDEN_DISPLAY wake_backlight timeout_retry=%u/4 epoch=%u armed=%u count=%llu\n",
+                (unsigned)wakeBacklightTimeoutRetries,wakeEpoch,wakeArmedEpoch,wakeBacklightFallbackCount);
+            if(wakeBacklightTimer)wakeBacklightTimer->setTimeoutMS(250);
+            kickSwapQueue();
+            return;
+        }
+        IOLog("\nELDEN_DISPLAY wake_backlight fallback_illuminate=1 epoch=%u armed=%u retries=%u count=%llu\n",
+            wakeEpoch,wakeArmedEpoch,(unsigned)wakeBacklightTimeoutRetries,wakeBacklightFallbackCount);
+        cancelWakeBacklightTimer();
+        notifyBacklightDisplay(true);
     }
     void completeWakeBacklightIfPending(bool fenceRetired=true,bool latchedOk=true) {
         if(!fenceRetired || !latchedOk)return;
@@ -448,6 +461,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool presentIsRotRing=false;
     uint32_t presentRotRingSlot=0;
     uint64_t rotRingFlips=0,rotRingFallbacks=0;
+    uint32_t rotRingConsecFails=0;
     void releaseRotRing() {
         presentIsRotRing=false;
         presentRotRingSlot=0;
@@ -505,6 +519,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                                               kRotRingStride,kRotRingAllocBytes)) {
             rotRingShownSlot=static_cast<int32_t>(slot);
             rotRingNextSlot=(slot+1u)%kRotRingSlots;
+            rotRingConsecFails=0u;
             ++rotRingFlips;
             if(rotRingFlips==1 || rotRingFlips==16 || rotRingFlips==64 || (rotRingFlips%256)==0) {
                 uint64_t rotEnd=0;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(rotEnd));
@@ -527,10 +542,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         ++rotRingFallbacks;
+        ++rotRingConsecFails;
         rotRingShownSlot=-1;
         elden_dpu_direct::revertToSplash("rot_ring_scanout_fail",false);
-        /* G12-DISP-SMMU: Set gpuBypass=true on fallback so kickSwapQueue() finishes via GOP instead of looping. */
-        gpuBypass=true;
+        /* P1-2: Require >=3 consecutive scanout failures before latching gpuBypass=true so a
+         * single transient jitter never degrades the rest of the session to GOP. */
+        if(rotRingConsecFails>=3u) {
+            gpuBypass=true;
+            IOLog("\nELDEN_DPU_ROT_RING bypass_latched consec_fails=%u total_fallbacks=%llu\n",
+                rotRingConsecFails,rotRingFallbacks);
+        }
         transferred=false;
         kickSwapQueue();
     }
@@ -1447,10 +1468,15 @@ public:
         PE_Video video={};
         uint32_t width=0,height=0,panelWidth=0,panelHeight=0;getDisplayDimensions(&width,&height);eldenPanelFromSystem(width,height,&panelWidth,&panelHeight);
         unsigned turn=eldenRotateMode();
-        if(turn==0u && rotReqPending==request && (rotReqTurn==1u || rotReqTurn==3u)) {
-            turn=rotReqTurn;
+        if(rotReqPending==request) {
+            const uint32_t reqTurn=rotReqTurn;
+            rotReqPending=nullptr;rotReqTurn=0u;
+            if(turn==0u && (reqTurn==1u || reqTurn==3u)) {
+                turn=reqTurn;
+                /* P0-3: Dynamic rotation validated exact transposed geometry (panelHeight x panelWidth). */
+                width=panelHeight;height=panelWidth;
+            }
         }
-        if(rotReqPending==request) {rotReqPending=nullptr;rotReqTurn=0u;}
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
@@ -1899,18 +1925,20 @@ public:
                 reason=5;accepted=true;
             }
         }
-        /* G11-ROT-B: Conditional safe single-layer transform=1/3 A2D rotate bypass
+        /* G11-ROT-B / P0-3: Conditional safe single-layer transform=1/3 A2D rotate bypass
          * (strictly keeps IOMFBSupportsRotation=0 and transform=0 165Hz direct scanout untouched). */
         if(!accepted && reason==7 && enabled==1 && logicalPM && primary && bootMapping && request && surface) {
             static int32_t sRotA2dCache=-1;
             const unsigned rotA2d=eldenCachedBootArgU32(&sRotA2dCache,"elden-rot-a2d",1u,1u);
             const uint32_t xform0=word(kRequestTransforms)&7u;
-            uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);
-            if(rotA2d && (xform0==1u || xform0==3u) && dw && dh && elden_gpu_rotate_present) {
+            uint32_t dw=0,dh=0,pw=0,ph=0;getDisplayDimensions(&dw,&dh);eldenPanelFromSystem(dw,dh,&pw,&ph);
+            if(rotA2d && (xform0==1u || xform0==3u) && pw && ph && elden_gpu_rotate_present) {
                 const uint64_t sw=native_legacy_surface_width(surface),sh=native_legacy_surface_height(surface);
                 const uint64_t sbpr=native_legacy_surface_stride(surface),salloc=native_legacy_surface_allocation(surface);
                 IOMemoryDescriptor *smem=native_legacy_surface_descriptor(surface);
-                const bool dimsOk=(sw>=dh && sh>=dw) || (sw>=dw && sh>=dh);
+                /* P0-3: Match NativeAdrenoRotatePresent.inc:445-449 exact transposed contract
+                 * (sw == panelHeight && sh == panelWidth); reject non-transposed dims up front. */
+                const bool dimsOk=(sw==(uint64_t)ph && sh==(uint64_t)pw);
                 if(dimsOk && nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
                    smem && smem->metaCast("IOMemoryDescriptor") &&
                    native_legacy_surface_bounds((uint32_t)sw,(uint32_t)sh,sbpr,salloc,smem->getLength())) {

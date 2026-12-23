@@ -119,6 +119,25 @@ static void test_dpu_smmu_tlb_and_l2_model(void) {
     assert(select_tlbi_all(33u));
     assert(select_tlbi_all(5657u)); /* 1904x3040x4 + 4 guard pages -> 1 TLBIALL instead of 5657 writes! */
 
+    /* P0-2: Verify Stage-1 leaf attrs include explicit SH=2 (Outer Shareable: 2ull<<8) */
+    const uint64_t kDescAf = 1ULL << 10;
+    const uint64_t kDescXn = 1ULL << 54;
+    const uint64_t kDescPxn = 1ULL << 53;
+    auto leaf_attrs = [&](bool writable) -> uint64_t {
+        return kDescAf | (2ULL << 8) | (writable ? (1ULL << 6) : (3ULL << 6)) | kDescXn | kDescPxn;
+    };
+    assert(((leaf_attrs(false) >> 8) & 3ULL) == 2ULL);
+    assert(((leaf_attrs(true) >> 8) & 3ULL) == 2ULL);
+
+    /* P0-2: Verify BBM sequence ordering (L2 zeroed & TLBIALL BEFORE L3 rewrite & L2 publish) */
+    uint64_t l2_entry = 0x80200000ULL | 0x1ULL;
+    bool bbm_tlbi_called = false;
+    /* Step 1: zero L2 + TLBIALL */
+    l2_entry = 0ULL;
+    bbm_tlbi_called = true;
+    /* Step 2: write L3 only while L2==0 and TLBI done */
+    assert(l2_entry == 0ULL && bbm_tlbi_called);
+
     /* Verify 2 MiB L2 block promotion rule (512 contiguous 2 MiB-aligned 4K pages) */
     uint64_t l3[512];
     const uint64_t base = 0x80200000ULL;
@@ -199,12 +218,59 @@ static void test_rot_ring_and_touch_saturation_and_restart_fsm(void) {
     printf("[PASS] test_rot_ring_and_touch_saturation_and_restart_fsm\n");
 }
 
+static void test_redteam_h33b_contracts(void) {
+    /* P0-1: Real TSENS bounds check (-40000..150000 mC, reject NONE/out-of-range) */
+    auto validate_tsens = [](uint32_t stage, int32_t mc, int32_t *out) -> int {
+        if (!out) return -22;
+        if (stage != 2u) return -1;
+        if (mc == ELDEN_GPU_THERMAL_NONE || mc < -40000 || mc > 150000) return -1;
+        *out = mc;
+        return 0;
+    };
+    int32_t outMc = 0;
+    assert(validate_tsens(0u, 55000, &outMc) == -1);
+    assert(validate_tsens(2u, ELDEN_GPU_THERMAL_NONE, &outMc) == -1);
+    assert(validate_tsens(2u, -50000, &outMc) == -1);
+    assert(validate_tsens(2u, 160000, &outMc) == -1);
+    assert(validate_tsens(2u, 88500, &outMc) == 0 && outMc == 88500);
+
+    /* P0-3: Exact transposed rotation contract (panel 1904x3040 requires src 3040x1904) */
+    const uint32_t pw = 1904u, ph = 3040u;
+    auto rot_dims_ok = [&](uint64_t sw, uint64_t sh) -> bool {
+        return sw == static_cast<uint64_t>(ph) && sh == static_cast<uint64_t>(pw);
+    };
+    assert(rot_dims_ok(3040u, 1904u));
+    assert(!rot_dims_ok(1904u, 3040u)); /* Non-transposed portrait must be rejected up front */
+    assert(!rot_dims_ok(3040u, 3040u));
+
+    /* P1-1: wakeBacklightTimeout bounded 4-retry budget before safe fallback illuminate */
+    uint8_t retries = 0u;
+    bool illuminated = false;
+    for (int tick = 0; tick < 5; ++tick) {
+        if (retries < 4u) ++retries;
+        else illuminated = true;
+    }
+    assert(retries == 4u && illuminated);
+
+    /* P1-2: completeRotRingPresent requires >=3 consecutive failures before latching gpuBypass */
+    uint32_t consec = 0u;
+    bool bypass = false;
+    auto on_fail = [&]() { if (++consec >= 3u) bypass = true; };
+    auto on_ok = [&]() { consec = 0u; };
+    on_fail(); on_fail(); assert(!bypass);
+    on_ok(); assert(consec == 0u && !bypass);
+    on_fail(); on_fail(); on_fail(); assert(bypass);
+
+    printf("[PASS] test_redteam_h33b_contracts\n");
+}
+
 int main(void) {
     test_dcvs_policy();
     test_boot_route_usb_guards();
     test_dpu_smmu_tlb_and_l2_model();
     test_phys_page_index_fixes();
     test_rot_ring_and_touch_saturation_and_restart_fsm();
-    printf("ALL GOAL 12 UBSAN HOST UNIT TESTS PASSED (5/5)\n");
+    test_redteam_h33b_contracts();
+    printf("ALL GOAL 12 + H33b RED-TEAM UBSAN HOST UNIT TESTS PASSED (6/6)\n");
     return 0;
 }

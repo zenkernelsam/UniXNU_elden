@@ -32,7 +32,24 @@ extern "C" void native_adreno_gpu_fence_irq(uint32_t hwDone) __attribute__((weak
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 extern "C" uint32_t elden_dpu_dark_vfp_active_hz(void) __attribute__((weak_import));
 extern "C" volatile uint32_t elden_dpu_panel_scanout_stopped __attribute__((weak_import));
-extern "C" __attribute__((weak)) int elden_gpu_tsens_mc(int32_t *out_mc) {(void)out_mc;return -1;}
+extern "C" volatile uint32_t elden_thermal_info[11] __attribute__((weak_import));
+extern "C" volatile int32_t elden_thermal_now[7] __attribute__((weak_import));
+extern "C" void elden_tsens_sample(void) __attribute__((weak_import));
+static int elden_gpu_tsens_mc(int32_t *out_mc) {
+    if(!out_mc)return -22;
+    const volatile uint32_t *tinfo=elden_thermal_info;
+    const volatile int32_t *tnow=elden_thermal_now;
+    if(!tinfo || !tnow)return -1;
+    if(tinfo[0]!=2u) {
+        void (*tsample)(void)=elden_tsens_sample;
+        if(tsample)tsample();
+        if(tinfo[0]!=2u)return -1;
+    }
+    const int32_t mc=tnow[3]; /* ELDEN_THERMAL_GROUP_GPU (mC) */
+    if(mc==ELDEN_GPU_THERMAL_NONE || mc<-40000 || mc>150000)return -1;
+    *out_mc=mc;
+    return 0;
+}
 extern "C" void native_adreno_register_restart(IOReturn (*restart)(void *,NativeAdrenoRing *,uint32_t),void *cookie) __attribute__((weak_import));
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
@@ -330,10 +347,12 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
               '    const int oob=acquireOobGpu();\n'
               '    if(oob<0)return kIOReturnIOError;\n'
               '    uint32_t rbbmSt=0;\n'
+              '    IOLockLock(st->oob_lock);\n'
               '    (void)st->core[Sm8750GmuGpu].read(size_t(kEldenGpuRbbmStatusReg)*4u,&rbbmSt);\n'
               '    if(rbbmSt)(void)st->core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmClearReg)*4u,rbbmSt);\n'
-              '    st->faulted=false;\n'
+              '    __atomic_store_n(&st->faulted,false,__ATOMIC_RELEASE);\n'
               '    __atomic_store_n(&eldenGpuIrqStuckRun,0u,__ATOMIC_RELEASE);\n'
+              '    IOLockUnlock(st->oob_lock);\n'
               '    if(oob>0)releaseOobGpu();\n'
               '    IOLog("ELDEN_GPU_RESTART attempt=%u/%u rbbm=0x%x rc=0\\n",attempt,kEldenGpuMaxRestarts,rbbmSt);\n'
               '    return kIOReturnSuccess;\n'

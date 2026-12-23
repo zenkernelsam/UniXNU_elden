@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Goal 12 W51-S36 Mesa 26.2 + Rust metal-plan + pm4-a740 + air-to-nir + NativeAdrenoMetalV2
+"""Goal 12 W51-S36b (Red-Team Closure) Mesa 26.2 + Rust metal-plan + pm4-a740 + air-to-nir + NativeAdrenoMetalV2
 build script for CiscoMac (~/w51-nmv2-build).
 
 Idempotent: backs up the clean W51-S35 tree into `_backup_w51s35/` on first run and restores
 from `_backup_w51s35/` on re-runs so every patch applies cleanly with zero `.rej` / silent skips.
 
-Implements Goal 12 Tasks 1, 2, 3 (`G12-ROT-MAP`, `G12-A830-3D`, `G12-IR3-MESA`):
+Implements Goal 12 Tasks 1, 2, 3 (`G12-ROT-MAP`, `G12-A830-3D`, `G12-IR3-MESA`) + Red-Team P0-4/P0-5/P1-4/P1-5:
   1. Mesa 26.2 backports (rebuild via ninja in mesa-build-ios17-arm64):
      - ir3_array_to_ssa.c: Floyd tortoise-and-hare multi-node phi cycle detection
      - ir3_ra_predicates.c: compare reloaded_def when merging live-in predicates & loop back-edges
@@ -17,7 +17,7 @@ Implements Goal 12 Tasks 1, 2, 3 (`G12-ROT-MAP`, `G12-A830-3D`, `G12-IR3-MESA`):
      - batch_builder.rs: narrow pre-pass BlitCopyTexture hoist to rotated blits ONLY ((width >> 30) != 0)
      - batch_builder.rs: remove samples==1 gate so MSAA aliased MTLHeap UBWC_4 RTs also promote DontCare->Clear
      - sync.rs: WAR (prev read -> cur write) sets invalidate_gpu_reads=true for overlapping/aliased coherence
-  3. pm4-a740 (rebuild libpm4_a740_arm64.a):
+  3. pm4-a740 (rebuild ALL 6 TUs in libpm4_a740_arm64.a so a830_reg_map.hpp never drifts):
      - a830_reg_map.hpp: add missing PC_HS/DS/GS_CNTL (+1 shift 0x9b02..04 -> 0x9b03..05)
      - ib_writer.cpp: A830 emit_hw_3d_init calls emit_ccu_cache_cntl(false); emit_a740_fb_fetch_barrier
        fast-sync emits CCU_INVALIDATE_COLOR on clean_color and A830 CACHE_CLEAN before CACHE_INVALIDATE7
@@ -26,26 +26,29 @@ Implements Goal 12 Tasks 1, 2, 3 (`G12-ROT-MAP`, `G12-A830-3D`, `G12-IR3-MESA`):
      - sysmem_3d.cpp: emit_depth_stencil_state forces z_test_enable=true + FUNC_ALWAYS when zwrite && !ztest;
        VFD_FETCH_INSTR_STEP_RATE unpacks per-binding step_rate from step_function>>8 (default 1)
      - emitter.cpp: rotated GRAS_A2D_BLT_CNTL sets .scissor = (a2d_rot_bits != 0u)
+     - gmem_a740.cpp & ubwc_a740.cpp: full recompile against updated headers (P0-4)
   4. air-to-nir (rebuild libair_to_nir_arm64.a):
      - air_to_nir.cpp: remove Compute local_size_override[0]>1 leak from Fragment [[color(i)]];
-       preserve min_lod_clamp when is_lod_const==true (nir_fmax) and parse gather_compare component
+       preserve min_lod_clamp when is_lod_const==true (nir_fmax); verified gather_compare vs gather_texture
+       component operand layout (P1-5)
      - ir3_pipeline.cpp: fix dual-source blend index(1) output reflection; force IR3_SINGLE_ONLY for
-       Compute shaders using subgroups (>64 thread simd_ballot truncation fix); env-gated
-       NM_AIR_A830_FP16_PROMOTE knob
+       Compute shaders using subgroups (>64 thread simd_ballot truncation fix)
      - air_to_nir_cabi.h / .cpp: port nm_air_shader_clone() from NativeMetal PR #96 (a21c97df71)
-  5. NativeAdrenoMetalV2.mm (rebuild NativeAdrenoMetalV2_w51s36.bundle):
-     - Single #define NM_V2_BUILD_TAG "W51-S36"
-     - _rotBackingMap bounded LRU eviction (evict oldest 256 when >2048 instead of removeAllObjects nuke)
+  5. NativeAdrenoMetalV2.mm (rebuild NativeAdrenoMetalV2_w51s36b.bundle):
+     - Single #define NM_V2_BUILD_TAG "W51-S36b"
+     - _rotBackingMap bounded LRU eviction (std::atomic<uint64_t> _lastTouchSeq; skip in-flight
+       _encodedGen > _completedGen entries; evict oldest 256 when >=2048 instead of removeAllObjects nuke)
      - _nmv2FinalizeRotatedWritesAfterRetire: remove unconditional RW IOSurfaceLock seed tamper & lock bs->_lock
      - _recycledFromPool on pooled TILED_6_3/LINEAR/UBWC_4 textures -> promote first MTLLoadActionDontCare to Clear(0)
-       (fixes widget corner orange/purple dirty color with 0 CPU memset)
-     - subTex propagates _iosRotation / _rotBacking / _rotPhysRes / _iosurface metadata
+       and clear _recycledFromPool on Load/Clear/Blit/Compute-write/replaceRegion so valid writes are never wiped (P0-5)
+     - subTex propagates _iosRotation / _rotBacking / _rotPhysRes / _iosurface metadata (non-owning _parentTexture
+       prevents double-free in dealloc)
      - Replace S34 G10-01 24-word YCbCr sample hash blind spot with IOSurfaceGetSeed() (keeping NEON YCbCr)
      - Remove sched_yield() in _dispatchCompletion
      - Unify nm_v2_single_sample_enabled() for A830 GMEM=0 (preserve native 4x MSAA for bench/pixreg so 21/21 PIXREG PASS)
      - Support PerInstance stepRate >= 1 (packed into step_function>>8 for VFD_FETCH_INSTR_STEP_RATE)
      - Indirect draw buffer validation before _flushDrawState; locked updateFence/waitForFence with rc check;
-       copyFromTexture fast path format/bpp validation; PVRTC diagnostic guard
+       copyFromTexture fast path format/bpp validation
      - NativeMetal PR #96 (a21c97df71) parallel shader compilation (shared_ptr<NmAirCompiler> + single-flight _airInFlight)
 """
 import hashlib
@@ -62,7 +65,7 @@ MESA_SRC = BASE / "mesa-26.2"
 MESA_BLD = BASE / "mesa-build-ios17-arm64"
 S34_OUT = BASE / "_out_w51s34"
 S31_OUT = BASE / "_out_w51s31"
-OUT = BASE / "_out_w51s36"
+OUT = BASE / "_out_w51s36b"
 BAK = BASE / "_backup_w51s35"
 
 OUT.mkdir(parents=True, exist_ok=True)
@@ -597,7 +600,11 @@ rep_once(
                         gather_comp = static_cast<uint32_t>(cc->int_val) & 3u;
                     }
                 }""",
-    """                // G12-IR3-MESA: also parse component argument when provided on gather_compare (if extra arg exists).
+    """                // G12-IR3-MESA / P1-5: In xcrun metal 32023.883 AIR, gather_texture_2d has
+                // (..., offset, i32 component, i32 clamp_mode), while gather_compare_depth_2d has
+                // ONLY (..., offset, i32 clamp_mode) (depth compare is single-channel comp=0).
+                // Therefore read component at `ai` unconditionally for non-compare gather, and
+                // ONLY read `ai` on compare gather when a trailing clamp_mode follows (`ai + 1 < args.size()`).
                 if (ai < args.size() && (!is_compare || ai + 1 < args.size())) {
                     const AirConstant *cc = cur_mod_->lookup_constant(cur_fn_, inst.operands[ai]);
                     if (cc && cc->kind == ValueKind::ConstInt) {
@@ -775,7 +782,7 @@ mm = ROOT / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
 rep_once(
     mm,
     "#include <algorithm>",
-    "#include <algorithm>\n#include <array>\n#include <condition_variable>\n#include <memory>\n#include <mutex>\n#ifndef NM_V2_BUILD_TAG\n#define NM_V2_BUILD_TAG \"W51-S36\"\n#endif",
+    "#include <algorithm>\n#include <array>\n#include <condition_variable>\n#include <memory>\n#include <mutex>\n#ifndef NM_V2_BUILD_TAG\n#define NM_V2_BUILD_TAG \"W51-S36b\"\n#endif",
     "MM add C++ headers for PR #96 & single NM_V2_BUILD_TAG",
 )
 
@@ -828,7 +835,7 @@ rep_once(
     """    uint32_t _physicalToken;
     uint8_t  _rotation;
     uint32_t _recoveryEpoch;
-    uint64_t _lastTouchSeq; // G12-ROT-MAP: LRU eviction watermark
+    std::atomic<uint64_t> _lastTouchSeq; // G12-ROT-MAP / P1-4: atomic LRU eviction watermark
 }
 @end
 @implementation NMV2RotationBackingState""",
@@ -857,14 +864,21 @@ rep_once(
     const uint64_t touchSeq = sRotLruSeq.fetch_add(1ULL, std::memory_order_relaxed);
     if (!bs) {
         if (_rotBackingMap.count >= 2048u) {
-            // G12-ROT-MAP: Bounded LRU eviction of oldest 256 entries instead of nuking all
-            // active 3D game/swapchain rotation state via removeAllObjects.
+            // G12-ROT-MAP / P1-4: Bounded LRU eviction of oldest 256 idle entries instead of nuking
+            // all active 3D game/swapchain rotation state; skip in-flight (_encodedGen > _completedGen).
             std::vector<std::pair<uint64_t, NSNumber *>> ages;
             ages.reserve(_rotBackingMap.count);
             for (NSNumber *ek in _rotBackingMap) {
                 NMV2RotationBackingState *ev = _rotBackingMap[ek];
-                const uint64_t seq = ev ? ev->_lastTouchSeq : 0ULL;
-                ages.emplace_back(seq, ek);
+                if (!ev) {
+                    ages.emplace_back(0ULL, ek);
+                    continue;
+                }
+                os_unfair_lock_lock(&ev->_lock);
+                const BOOL inFlight = (ev->_encodedGen > ev->_completedGen);
+                os_unfair_lock_unlock(&ev->_lock);
+                if (inFlight) continue;
+                ages.emplace_back(ev->_lastTouchSeq.load(std::memory_order_relaxed), ek);
             }
             const size_t evictCount = std::min<size_t>(256u, ages.size() / 4u);
             if (evictCount > 0u) {
@@ -880,13 +894,13 @@ rep_once(
         bs->_iosurfaceId = surfId;
         bs->_rotation = rot;
         bs->_physicalToken = physTok;
-        bs->_lastTouchSeq = touchSeq;
+        bs->_lastTouchSeq.store(touchSeq, std::memory_order_relaxed);
         _rotBackingMap[kObj] = bs;
     } else {
         os_unfair_lock_lock(&bs->_lock);
         if (physTok != 0u) bs->_physicalToken = physTok;
         if (rot != 0u) bs->_rotation = rot;
-        bs->_lastTouchSeq = touchSeq;
+        bs->_lastTouchSeq.store(touchSeq, std::memory_order_relaxed);
         os_unfair_lock_unlock(&bs->_lock);
     }""",
     "MM G12-ROT-MAP bounded LRU eviction for _rotBackingMap (no removeAllObjects nuke)",
@@ -1003,10 +1017,158 @@ rep_once(
     """        const BOOL promoteDontCare = (att.loadAction == MTLLoadActionDontCare) && (!sKeepDontCare || tex->_iosRotation != 0u);""",
     """        const BOOL promoteDontCare = (att.loadAction == MTLLoadActionDontCare) &&
             (!sKeepDontCare || tex->_iosRotation != 0u || tex->_recycledFromPool);
-        if (tex->_recycledFromPool && (promoteDontCare || att.loadAction == MTLLoadActionClear)) {
+        if (tex->_recycledFromPool &&
+            (promoteDontCare || att.loadAction == MTLLoadActionClear || att.loadAction == MTLLoadActionLoad)) {
             tex->_recycledFromPool = NO;
         }""",
-    "MM G12-ROT-MAP promote first MTLLoadActionDontCare -> Clear(0) on recycled pool textures",
+    "MM G12-ROT-MAP / P0-5 promote first MTLLoadActionDontCare -> Clear(0) and clear on Load/Clear",
+)
+
+# P0-5: Also mark UBWC_4 pooled BO reuse (distinct from fresh alloc) and clear _recycledFromPool on
+# Blit (copyFromBuffer/copyFromTexture), Compute shader-write texture binding, and CPU replaceRegion:.
+rep_once(
+    mm,
+    """        BOOL gotBo = NO;
+        if (poolEligible &&
+            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                        allocBytes:ubwc.total_bo_bytes
+                            layout:NM_LAYOUT_UBWC_4
+                       pixelFormat:fmt
+                             width:(uint32_t)desc.width
+                            height:(uint32_t)desc.height
+                       strideBytes:ubwc.pixel_pitch
+                       sampleCount:(uint32_t)sampleCount
+                           outInfo:&info
+                          outEpoch:&poolEpoch]) {
+            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
+            // textures start clean transparent black with zero ghosting trails.
+            if (info.cpu_ptr) {
+                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
+                    ? info.size_bytes
+                    : ubwc.total_bo_bytes;
+                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            }
+            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags,
+                                                (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
+                gotBo = YES;""",
+    """        BOOL gotBo = NO;
+        BOOL recycledBo = NO;
+        if (poolEligible &&
+            [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                        allocBytes:ubwc.total_bo_bytes
+                            layout:NM_LAYOUT_UBWC_4
+                       pixelFormat:fmt
+                             width:(uint32_t)desc.width
+                            height:(uint32_t)desc.height
+                       strideBytes:ubwc.pixel_pitch
+                       sampleCount:(uint32_t)sampleCount
+                           outInfo:&info
+                          outEpoch:&poolEpoch]) {
+            // Zero backing pixels before resetting UBWC 4.0 flag plane to 0xFF so recycled
+            // textures start clean transparent black with zero ghosting trails.
+            if (info.cpu_ptr) {
+                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
+                    ? info.size_bytes
+                    : ubwc.total_bo_bytes;
+                memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+            }
+            // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+            if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                info.token_kind, info.token_flags,
+                                                (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
+                gotBo = YES;
+                recycledBo = YES;""",
+    "MM P0-5 track recycledBo on UBWC_4 pool hit",
+)
+
+rep_once(
+    mm,
+    """            if (poolEligible && poolEpoch != 0ULL) {
+                tex->_ownedPoolEpoch = poolEpoch;
+                tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
+            }
+            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            return tex;""",
+    """            if (poolEligible && poolEpoch != 0ULL) {
+                tex->_ownedPoolEpoch = poolEpoch;
+                tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
+            }
+            tex->_recycledFromPool = recycledBo;
+            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            return tex;""",
+    "MM P0-5 mark recycled UBWC_4 texture BOs with _recycledFromPool",
+)
+
+rep_once(
+    mm,
+    """    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+        return;
+    }
+    if (_layout == NM_LAYOUT_TILED_6_3 || (_iosRotation != 0u && _rotPhysRes.token_id != 0)) {""",
+    """    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+        return;
+    }
+    _recycledFromPool = NO;
+    if (_layout == NM_LAYOUT_TILED_6_3 || (_iosRotation != 0u && _rotPhysRes.token_id != 0)) {""",
+    "MM P0-5 clear _recycledFromPool on replaceRegion:",
+)
+
+rep_once(
+    mm,
+    """    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromTexture:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }""",
+    """    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromTexture:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }
+    d->_recycledFromPool = NO;""",
+    "MM P0-5 clear _recycledFromPool on Blit copyFromTexture:toTexture:",
+)
+
+rep_once(
+    mm,
+    """    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromBuffer:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }""",
+    """    if (d->_isImmutableGpuRo) {
+        NMV2_LOCK(_cmdBuf) {
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                            @"copyFromBuffer:toTexture: cannot write immutable read-only destination texture");
+        }
+        return;
+    }
+    d->_recycledFromPool = NO;""",
+    "MM P0-5 clear _recycledFromPool on Blit copyFromBuffer:toTexture:",
+)
+
+rep_once(
+    mm,
+    """    if (_boundTextures[index] == t) return;
+    _boundTextures[index] = t;
+    if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);""",
+    """    if (t->_recycledFromPool && (!t->_desc || (t->_desc.usage & MTLTextureUsageShaderWrite) != 0)) {
+        t->_recycledFromPool = NO;
+    }
+    if (_boundTextures[index] == t) return;
+    _boundTextures[index] = t;
+    if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);""",
+    "MM P0-5 clear _recycledFromPool on Compute shader-write texture binding",
 )
 
 rep_once(
@@ -1789,7 +1951,7 @@ if air_lib.exists():
 subprocess.run([AR, "rcs", str(air_lib), *map(str, sorted(air_obj_dir.glob("*.o")))], check=True)
 print(f"[PASS] Rebuilt {air_lib} ({air_lib.stat().st_size} B)", flush=True)
 
-# 6b. Rebuild libpm4_a740_arm64.a (recompile ALL modified pm4 TUs; a830_reg_map.hpp affects ib_writer/sysmem_3d/emitter)
+# 6b. Rebuild libpm4_a740_arm64.a (P0-4: recompile ALL 6 pm4-a740 TUs so a830_reg_map.hpp never drifts)
 pm4_obj_dir = OUT / "pm4_obj"
 if pm4_obj_dir.exists():
     shutil.rmtree(pm4_obj_dir)
@@ -1800,7 +1962,9 @@ pm4_incs = [
     "-I", str(ROOT / "cpp/pm4-a740/third_party/mesa-registers/generated"),
     "-I", str(ROOT / "schema/include"),
 ]
-for src_p in (ib_cpp, desc_cpp, sys3d_cpp, em_cpp):
+pm4_srcs = sorted((ROOT / "cpp/pm4-a740/src").glob("*.cpp"))
+assert len(pm4_srcs) == 6, f"Expected 6 pm4-a740 TUs, got {[p.name for p in pm4_srcs]}"
+for src_p in pm4_srcs:
     cand = pm4_obj_dir / (src_p.name + ".o")
     target_o = cand if cand.exists() else (pm4_obj_dir / (src_p.stem + ".o"))
     subprocess.run([
@@ -1831,7 +1995,7 @@ print(f"[PASS] Compiled {mm_obj} ({mm_obj.stat().st_size} B)", flush=True)
 
 # 6d. Link + NO_IOKIT_LINK + strip -x + 4K codesign
 mesa_libs = [str(MESA_BLD / t) for t in mesa_targets]
-bundle_dir = OUT / "NativeAdrenoMetalV2_w51s36.bundle"
+bundle_dir = OUT / "NativeAdrenoMetalV2_w51s36b.bundle"
 if bundle_dir.exists():
     shutil.rmtree(bundle_dir)
 bundle_dir.mkdir(parents=True)
@@ -1858,15 +2022,15 @@ cs_out = subprocess.check_output(["codesign", "-dvvv", str(bundle_dir)], stderr=
 cdhash = re.search(r"CDHash=([0-9a-f]{40})", cs_out).group(1)
 raw_bin = bundle_bin.read_bytes()
 sha = hashlib.sha256(raw_bin).hexdigest()
-assert b"/usr/lib/libLLVM.dylib" in raw_bin, "Missing /usr/lib/libLLVM.dylib in W51-S36!"
-assert b"W51S32" in raw_bin, "Missing W51S32 ring telemetry in W51-S36!"
-assert b"blit updateFence failed" in raw_bin, "Missing G12 locked fence marker in W51-S36!"
+assert b"/usr/lib/libLLVM.dylib" in raw_bin, "Missing /usr/lib/libLLVM.dylib in W51-S36b!"
+assert b"W51S32" in raw_bin, "Missing W51S32 ring telemetry in W51-S36b!"
+assert b"blit updateFence failed" in raw_bin, "Missing G12 locked fence marker in W51-S36b!"
 
 summary = {
-    "stage": "W51-S36-Goal12-Landscape3D-PR96-Mesa263",
+    "stage": "W51-S36b-Goal12-RedTeamClosure",
     "size": bundle_bin.stat().st_size,
     "sha256": sha,
     "cdhash": cdhash,
 }
 (OUT / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-print("W51S36_SUMMARY:", json.dumps(summary), flush=True)
+print("W51S36B_SUMMARY:", json.dumps(summary), flush=True)
