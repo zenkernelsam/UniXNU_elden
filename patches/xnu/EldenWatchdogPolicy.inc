@@ -930,7 +930,15 @@ elden_ls_reseed_v1(proc_t p, user_addr_t scratch)
         if (open(p, &chk, &mfd) == 0) {
             struct close_args cl = {.fd = mfd};
             (void)sys_close(p, &cl, &res);
-            printf("ELDEN_LS_RESEED unlinked=0 migrate=0 marker=1\n");
+            // G13-01: One-time reseed already completed on an earlier boot (marker=1).
+            // Unlink any orphan root-owned /private/var/datamigrator/migrate left behind
+            // so datamigrator/lsd and elden-appregd steady-state are never wedged.
+            unsigned stale_unlinked = 0;
+            if (copyout(dm_sentinel, scratch, sizeof(dm_sentinel)) == 0) {
+                struct unlink_args ul = {.path = scratch};
+                if (unlink(p, &ul, &res) == 0) stale_unlinked = 1;
+            }
+            printf("ELDEN_LS_RESEED unlinked=0 migrate=0 marker=1 stale_migrate_unlinked=%u\n", stale_unlinked);
             return;
         }
     }

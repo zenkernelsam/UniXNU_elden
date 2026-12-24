@@ -119,10 +119,13 @@ static NSDictionary *elden_package_record(NSDictionary *bundle, NSString *owner,
     const BOOL containerized = !([noContainer isKindOfClass:NSNumber.class] && [noContainer boolValue]) &&
                                !([required isKindOfClass:NSNumber.class] && ![required boolValue]);
     NSString *containerID = [required isKindOfClass:NSString.class] && [required length] ? required : identifier;
-    NSString *container = elden_package_container(owner ? @"MCMPluginKitPluginDataContainer" : @"MCMAppDataContainer",
-                                                  containerID, error);
-    if (!container.length)
-        return nil;
+    NSString *container = nil;
+    if (containerized) {
+        container = elden_package_container(owner ? @"MCMPluginKitPluginDataContainer" : @"MCMAppDataContainer",
+                                            containerID, error);
+        if (!container.length)
+            return nil;
+    }
     NSString *home = containerized ? container : @"/var/mobile";
     NSString *temporary = containerized ? [container stringByAppendingPathComponent:@"tmp"] : @"/var/tmp";
     NSString *appType = bundle[@"ApplicationType"];
@@ -133,12 +136,13 @@ static NSDictionary *elden_package_record(NSDictionary *bundle, NSString *owner,
         @"CFBundleIdentifier" : identifier,
         @"CodeInfoIdentifier" : signature[(__bridge NSString *)kSecCodeInfoIdentifier] ?: identifier,
         @"CompatibilityState" : @0,
-        @"Container" : container,
         @"Entitlements" : entitlements,
         @"EnvironmentVariables" : @{@"CFFIXED_USER_HOME" : home, @"HOME" : home, @"TMPDIR" : temporary},
         @"IsContainerized" : @(containerized),
         @"Path" : path,
     } mutableCopy];
+    if (container.length)
+        record[@"Container"] = container;
     id team = signature[(__bridge NSString *)kSecCodeInfoTeamIdentifier]
                   ?: entitlements[@"com.apple.developer.team-identifier"];
     if ([team isKindOfClass:NSString.class])

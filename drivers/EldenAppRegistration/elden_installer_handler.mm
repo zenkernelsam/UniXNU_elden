@@ -85,7 +85,7 @@ static BOOL elden_set_ipa_handler(id<EldenContainerRecord> record, NSError **err
            forContentType:identifier
         completionHandler:completion];
 #endif
-    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC)))
+    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)))
         return elden_container_failure(error, @"LaunchServices did not finish setting the IPA handler");
     if (!succeeded) {
         if (failure && error)

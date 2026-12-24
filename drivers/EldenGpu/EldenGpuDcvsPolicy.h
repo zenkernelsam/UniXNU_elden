@@ -28,8 +28,40 @@ extern "C" {
 #define ELDEN_GPU_DCVS_COLD_FLOOR_MS_DEFAULT 45000U
 #define ELDEN_GPU_DCVS_COLD_FLOOR_OPP        8U
 #define ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX  3U   /* >= 2.78 GB/s scanout floor (SM8750 idx 3 = 6.07 GB/s) */
+#define ELDEN_GPU_RENDER_LEASE_MS_DEFAULT    1000U /* G13-02: 1000ms lease cures 250ms cliff */
+#define ELDEN_GPU_DCVS_DISPLAY_WAIT_HOLD_US  1000000ULL /* G13-02: zus12873 display-wait hold window */
+#define ELDEN_GPU_DCVS_IDLE_STEP_QUIET_US    800000ULL  /* G13-02: stepped ramp-down starts at 800ms */
+#define ELDEN_GPU_DCVS_DEEP_IDLE_QUIET_US    2000000ULL /* G13-02: OPP 1 only after 2.0s true quiet */
 #define ELDEN_GPU_THERMAL_HYST_MC            2000
 #define ELDEN_GPU_THERMAL_NONE               INT32_MIN
+
+/*
+ * G13-02: Stepped idle ramp-down policy replacing the 800ms single-step cliff to OPP 1.
+ * - If display is actively waiting (recent_display_wait) or within cold-boot floor: hold >= eff_min.
+ * - Between 800ms and 2000ms quiet: step down smoothly by at most 2 OPPs per 500ms tick (floor 3).
+ * - Only after >= 2000ms true quiet (no submits, no display wait): descend cleanly to OPP 1.
+ */
+static inline uint32_t elden_gpu_dcvs_idle_target(uint32_t cur,
+                                                  uint32_t eff_min,
+                                                  uint64_t quiet_us,
+                                                  int in_cold_floor,
+                                                  int recent_display_wait)
+{
+    const uint32_t floor_active = eff_min >= 1U ? eff_min : 1U;
+    if (in_cold_floor || recent_display_wait) {
+        return (cur > floor_active) ? (cur - 1U) : floor_active;
+    }
+    if (quiet_us < ELDEN_GPU_DCVS_IDLE_STEP_QUIET_US) {
+        return cur >= 1U ? cur : floor_active;
+    }
+    if (quiet_us < ELDEN_GPU_DCVS_DEEP_IDLE_QUIET_US) {
+        const uint32_t soft_floor = (floor_active >= 3U) ? 3U : floor_active;
+        if (cur > soft_floor + 2U) return cur - 2U;
+        if (cur > soft_floor) return soft_floor;
+        return cur >= 1U ? cur : soft_floor;
+    }
+    return 1U;
+}
 
 struct elden_gpu_thermal_state {
     uint8_t stage; /* 0: nominal, 1: >=88C, 2: >=92C, 3: >=96C */
@@ -196,7 +228,7 @@ static inline struct elden_gpu_dcvs_decision elden_gpu_dcvs_decide(
 #define ELDEN_GPU_OPP_DISPLAY_FLOOR_KHZ      550000U   /* >= 550 MHz -> level 7 (607 MHz) */
 #define ELDEN_GPU_OPP_DISPLAY_FLOOR_DDR_KBPS 10687500U
 #define ELDEN_GPU_R3B_PERIOD_NS              100000000ULL  /* 100 ms guard period */
-#define ELDEN_GPU_R3B_LEASE_NS               250000000ULL  /* 250 ms nominal lease window */
+#define ELDEN_GPU_R3B_LEASE_NS               1000000000ULL /* G13-02: 1000 ms nominal lease window (cures 250ms cliff) */
 #define ELDEN_GPU_R3B_LEASE_SOFT_MAX_NS      2000000000ULL /* G12-DCVS: <=2s scheduling jitter soft-rearms if cool */
 #define ELDEN_GPU_R3B_DOWN_WINDOW_NS         500000000ULL  /* 500 ms per step-down */
 #define ELDEN_GPU_R3B_UP_DWELL_NS            2000000000ULL /* 2 s cool dwell per step-up */

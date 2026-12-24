@@ -12,8 +12,8 @@ def board():
     s=raw.decode().replace('\r\n','\n')
     # Keep the real platform operations; discard phone-only status integration.
     s=s[:s.index('extern "C" int pagani_gpu_start()')]
-    s=once(s,'#include <IOKit/IOLib.h>','#include <IOKit/IOLib.h>\n#include <IOKit/IOLocks.h>')
-    s=once(s,'#include "PaganiGpuVotes.h"','#include "EldenGpuVotes.h"\n#include "EldenGpuDcvsPolicy.h"\n#include "Runtime.h"\n#include "Sm8750Rpmh.h"')
+    s=once(s,'#include <IOKit/IOLib.h>','#include <IOKit/IOLib.h>\n#include <IOKit/IOLocks.h>\n#include <kern/sched_prim.h>\n#include <kern/thread.h>')
+    s=once(s,'#include "PaganiGpuVotes.h"','#include "EldenGpuVotes.h"\n#include "EldenGpuDcvsPolicy.h"\n#include "EldenSm8750Llcc.h"\n#include "Runtime.h"\n#include "Sm8750Rpmh.h"')
     s=once(s,'#include "PeripheralStatus.h"','')
     s=once(s,'int startup_result=kIOReturnNotReady;','')
     for line in ['extern "C" void boot_progress_display_status(const char *,uint64_t);',
@@ -61,6 +61,7 @@ static int elden_gpu_tsens_mc(int32_t *out_mc,uint64_t now_us=0ULL) {
     return 0;
 }
 extern "C" void native_adreno_register_restart(IOReturn (*restart)(void *,NativeAdrenoRing *,uint32_t),void *cookie) __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak_import));
 namespace {
 static volatile uint32_t runtimeState=EldenGpuIdle,runtimeStage,runtimeResult,stopRequested;
 static constexpr uint32_t kEldenGpuIdleVotesDefault=1u; /* Wave 47-S4 promoted default-on (+0 B boot-args); elden-gpu-idle-votes=0 fuse */
@@ -82,7 +83,7 @@ static constexpr uint32_t kEldenGpuDcvsColdFloorMsDefault=ELDEN_GPU_DCVS_COLD_FL
 static constexpr uint32_t kEldenGpuDcvsColdFloorOpp=ELDEN_GPU_DCVS_COLD_FLOOR_OPP;
 static constexpr uint32_t kEldenGpuDcvsTopBusyPctDefault=ELDEN_GPU_DCVS_TOP_BUSY_PCT;
 static constexpr uint32_t kEldenGpuRenderLeaseSlots=64u;        /* SM8750 6x Oryon-M + 2x Oryon-L 64-slot lock-free seqlock */
-static constexpr uint32_t kEldenGpuRenderLeaseMsDefault=250u;   /* 250 ms GPU render lease window */
+static constexpr uint32_t kEldenGpuRenderLeaseMsDefault=ELDEN_GPU_RENDER_LEASE_MS_DEFAULT; /* G13-02: 1000 ms GPU render lease window */
 static constexpr uint64_t kEldenGpuOobGraceUs=5000ULL;          /* H22/G12: 5 ms IFPC OOB release grace */
 static constexpr uint32_t kEldenGpuMaxRestarts=3u;              /* G12-DISP-SMMU: bounded GPU fault restart budget */
 struct EldenGpuRenderLeaseSlot {uint64_t tid,tg_id,expire_us;uint32_t seq;};
@@ -90,9 +91,10 @@ static EldenGpuRenderLeaseSlot dcvsRenderLeaseSlots[kEldenGpuRenderLeaseSlots];
 static volatile uint32_t dcvsTuneEnabled=0,dcvsTuneBlocked=0;
 static volatile uint32_t dcvsDisplayTop=0,dcvsActiveMin=kEldenGpuDcvsActiveMinDefault,dcvsTopBusyPct=kEldenGpuDcvsTopBusyPctDefault;
 static volatile uint32_t dcvsLeaseMs=kEldenGpuRenderLeaseMsDefault,dcvsCurrentOpp=0,dcvsVotes=0,dcvsDownStreak=0;
-static volatile uint32_t dcvsWindowSubmits=0,dcvsLeaseNotes=0;
+static volatile uint32_t dcvsWindowSubmits=0,dcvsLeaseNotes=0,dcvsLastThermalCap=0,dcvsWaitEvent=0;
 static volatile uint64_t dcvsLastSubmitUs=0,dcvsColdFloorUntilUs=0;
 static volatile uint64_t dcvsWindowStartUs=0,dcvsWindowActiveUs=0;
+static volatile uint64_t dcvsDisplayWaitUs=0,dcvsDisplayWaitWakes=0;
 static volatile uint32_t dcvsColdFloorMs=kEldenGpuDcvsColdFloorMsDefault;
 static struct elden_gpu_thermal_state dcvsThermalState={0};
 static struct elden_gpu_r3b_thermal_state dcvsR3bState={};
@@ -130,6 +132,9 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
     s=once(s,'return cpu && !(at&3)','return ioAllowed() && cpu && !(at&3)')
     s=once(s,'struct State {','''struct State {
     IOLock *oob_lock=nullptr;
+    Window llcc[EldenLlccBlocks];
+    EldenLlccState llcc_state{};
+    uint32_t llcc_gpu_scid=0u;
     static void *operator new(size_t bytes) noexcept {return IOMallocZero(bytes);}
     static void operator delete(void *p,size_t bytes) noexcept {if(p)IOFree(p,bytes);}''')
     s=once(s,'} g;','};\nstatic State *context;\n#define g (*context)')
@@ -362,6 +367,10 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
               '    if(rbbmSt)(void)st->core[Sm8750GmuGpu].write(size_t(kEldenGpuRbbmClearReg)*4u,rbbmSt);\n'
               '    __atomic_store_n(&st->faulted,false,__ATOMIC_RELEASE);\n'
               '    __atomic_store_n(&eldenGpuIrqStuckRun,0u,__ATOMIC_RELEASE);\n'
+              '    if(st->llcc_gpu_scid==EldenLlccSliceGpu) {\n'
+              '        (void)st->core[Sm8750GmuGpu].write(size_t(EldenA830GbifScacheCntl0Reg)*4u,EldenA830GbifScacheCntl0Scid9);\n'
+              '        (void)st->core[Sm8750GmuGpu].write(size_t(EldenA830GbifScacheCntl1Reg)*4u,EldenA830GbifScacheCntl1Scid9);\n'
+              '    }\n'
               '    IOLockUnlock(st->oob_lock);\n'
               '    if(oob>0)releaseOobGpu();\n'
               '    IOLog("ELDEN_GPU_RESTART attempt=%u/%u rbbm=0x%x rc=0\\n",attempt,kEldenGpuMaxRestarts,rbbmSt);\n'
@@ -688,7 +697,7 @@ static void eldenGpuDcvsTuneInit() {
     if(topPct<50u || topPct>99u)topPct=kEldenGpuDcvsTopBusyPctDefault;
     uint32_t leaseMs=kEldenGpuRenderLeaseMsDefault;
     PE_parse_boot_argn("elden-gpu-render-lease-ms",&leaseMs,sizeof(leaseMs));
-    if(leaseMs<50u || leaseMs>1000u)leaseMs=kEldenGpuRenderLeaseMsDefault;
+    if(leaseMs<50u || leaseMs>2000u)leaseMs=kEldenGpuRenderLeaseMsDefault;
     uint32_t coldMs=kEldenGpuDcvsColdFloorMsDefault;
     PE_parse_boot_argn("elden-gpu-cold-floor-ms",&coldMs,sizeof(coldMs));
     if(coldMs>180000u)coldMs=180000u;
@@ -702,6 +711,7 @@ static void eldenGpuDcvsTuneInit() {
     __atomic_store_n(&dcvsTopBusyPct,topPct,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsLeaseMs,leaseMs,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsCurrentOpp,st?st->initial:1u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dcvsLastThermalCap,topOpp,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsWindowStartUs,clockUs(),__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsWindowActiveUs,0ULL,__ATOMIC_RELEASE);
     dcvsThermalState.stage=0u;
@@ -710,6 +720,78 @@ static void eldenGpuDcvsTuneInit() {
     __atomic_store_n(&dcvsTuneEnabled,1u,__ATOMIC_RELEASE);
     IOLog("ELDEN_GPU_DCVS_TUNE enabled=1 display_top=%u active_min=%u top_pct=%u lease_ms=%u init_opp=%u top_opp=%u\n",
         dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp);
+}
+static int llcc_read(void *cookie,unsigned block,uint32_t offset,uint32_t *value) {
+    State *st=static_cast<State *>(cookie);
+    return (st && block<EldenLlccBlocks)?st->llcc[block].read(offset,value):-1;
+}
+static int llcc_write(void *cookie,unsigned block,uint32_t offset,uint32_t value) {
+    State *st=static_cast<State *>(cookie);
+    return (st && block<EldenLlccBlocks)?st->llcc[block].write(offset,value):-1;
+}
+static int llcc_delay(void *,unsigned us) {IODelay(us);return 0;}
+static bool eldenGpuApplyGbifScache(State *st) {
+    if(!st || st->llcc_gpu_scid!=EldenLlccSliceGpu)return false;
+    const int oob=acquireOobGpu();
+    if(oob<0)return false;
+    uint32_t r0=0u,r1=0u;
+    int rc=st->core[Sm8750GmuGpu].write(size_t(EldenA830GbifScacheCntl0Reg)*4u,EldenA830GbifScacheCntl0Scid9);
+    if(!rc)rc=st->core[Sm8750GmuGpu].write(size_t(EldenA830GbifScacheCntl1Reg)*4u,EldenA830GbifScacheCntl1Scid9);
+    if(!rc)rc=st->core[Sm8750GmuGpu].read(size_t(EldenA830GbifScacheCntl0Reg)*4u,&r0);
+    if(!rc)rc=st->core[Sm8750GmuGpu].read(size_t(EldenA830GbifScacheCntl1Reg)*4u,&r1);
+    if(oob>0)releaseOobGpu();
+    const bool ok=(rc==0 && r0==EldenA830GbifScacheCntl0Scid9 && r1==EldenA830GbifScacheCntl1Scid9);
+    if(!ok) {
+        IOLog("ELDEN_GPU_LLCC gbif_fail rc=%d r0=0x%x r1=0x%x\n",rc,r0,r1);
+        st->llcc_gpu_scid=0u;
+    }
+    return ok;
+}
+static void eldenGpuLlccInit() {
+    uint32_t want=0u; /* G13-02 Pitfall #43: opt-in only (elden-gpu-llcc=1), 0-B default-OFF */
+    PE_parse_boot_argn("elden-gpu-llcc",&want,sizeof(want));
+    if(want!=1u)return;
+    State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
+    if(!st)return;
+    const uint32_t coh=(&native_adreno_io_coherent!=nullptr)?__atomic_load_n(&native_adreno_io_coherent,__ATOMIC_ACQUIRE):0u;
+    if(coh==0u) {
+        IOLog("ELDEN_GPU_LLCC skipped=1 reason=no_iocoher\n");
+        return;
+    }
+    if(!st->llcc[EldenLlccChannel0].open(EldenLlccChannel0Phys,EldenLlccWindowBytes) ||
+       !st->llcc[EldenLlccBroadcastOr].open(EldenLlccBroadcastOrPhys,EldenLlccWindowBytes) ||
+       !st->llcc[EldenLlccBroadcastAnd].open(EldenLlccBroadcastAndPhys,EldenLlccWindowBytes)) {
+        IOLog("ELDEN_GPU_LLCC map_fail=1\n");
+        return;
+    }
+    const EldenLlccIo lio={st,llcc_read,llcc_write,llcc_delay};
+    const EldenLlccStatus lrc=elden_llcc_enable_gpu(&lio,&st->llcc_state);
+    const uint32_t scid=elden_llcc_active_gpu_scid(&st->llcc_state);
+    st->llcc_gpu_scid=scid;
+    bool gbifOk=false;
+    if(scid==EldenLlccSliceGpu)gbifOk=eldenGpuApplyGbifScache(st);
+    IOLog("ELDEN_GPU_LLCC rc=%u ver=0x%x banks=%u active=0x%llx island_ok=%u scid=%u gbif=%u fail=%d@0x%x\n",
+        unsigned(lrc),st->llcc_state.version,st->llcc_state.banks,
+        (unsigned long long)st->llcc_state.active,st->llcc_state.island_preserved,
+        st->llcc_gpu_scid,gbifOk?1u:0u,st->llcc_state.fail_status,st->llcc_state.fail_offset);
+}
+extern "C" void elden_gpu_note_display_wait(void) {
+    if(!__atomic_load_n(&dcvsTuneEnabled,__ATOMIC_RELAXED))return;
+    const uint64_t nowUs=clockUs();
+    const uint64_t prevUs=__atomic_exchange_n(&dcvsDisplayWaitUs,nowUs,__ATOMIC_ACQ_REL);
+    const uint32_t cur=__atomic_load_n(&dcvsCurrentOpp,__ATOMIC_ACQUIRE);
+    const uint32_t actMin=__atomic_load_n(&dcvsActiveMin,__ATOMIC_ACQUIRE);
+    if(cur<actMin || cur<=2u || (prevUs && nowUs>prevUs && (nowUs-prevUs)>=16000ULL)) {
+        __atomic_fetch_add(&dcvsDisplayWaitWakes,1ULL,__ATOMIC_RELAXED);
+        (void)thread_wakeup_prim((event_t)&dcvsWaitEvent,FALSE,THREAD_AWAKENED);
+    }
+}
+extern "C" void sheng_gpu_note_display_wait(void) {elden_gpu_note_display_wait();}
+extern "C" bool elden_gpu_dcvs_wait_ms(uint32_t ms) {
+    if(!ms)ms=1u;
+    (void)assert_wait_timeout((event_t)&dcvsWaitEvent,THREAD_UNINT,ms,1000000u);
+    const wait_result_t wr=thread_block(THREAD_CONTINUE_NULL);
+    return wr==THREAD_AWAKENED;
 }
 extern "C" uint32_t elden_gpu_dcvs_tune_enabled(void) {return __atomic_load_n(&dcvsTuneEnabled,__ATOMIC_ACQUIRE);}
 extern "C" void elden_gpu_note_render_lease(uint64_t tid,uint64_t tg_id) {
@@ -751,13 +833,11 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     if(screenOff)return;
     State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
     if(!st || !st->oob_lock || st->gmu.poisoned || st->startup.gpu_count<2u || st->startup.bandwidth_count<2u)return;
-    const uint32_t submits=__atomic_exchange_n(&dcvsWindowSubmits,0u,__ATOMIC_ACQ_REL);
-    const uint64_t activeUs=__atomic_exchange_n(&dcvsWindowActiveUs,0ULL,__ATOMIC_ACQ_REL);
     const uint64_t nowUs=clockUs();
-    const uint64_t winStart=__atomic_exchange_n(&dcvsWindowStartUs,nowUs,__ATOMIC_ACQ_REL);
-    const uint64_t winUs=(winStart && nowUs>winStart)?(nowUs-winStart):500000ULL;
-    const uint64_t lastSub=__atomic_load_n(&dcvsLastSubmitUs,__ATOMIC_ACQUIRE);
-    const uint64_t quietUs=(nowUs>lastSub)?(nowUs-lastSub):0ULL;
+    const uint64_t peekWinStart=__atomic_load_n(&dcvsWindowStartUs,__ATOMIC_ACQUIRE);
+    const bool earlyWake=(peekWinStart && nowUs>peekWinStart && (nowUs-peekWinStart)<400000ULL);
+    const uint64_t dispWaitUs=__atomic_load_n(&dcvsDisplayWaitUs,__ATOMIC_ACQUIRE);
+    const bool recentDispWait=(dispWaitUs && nowUs>=dispWaitUs && (nowUs-dispWaitUs)<ELDEN_GPU_DCVS_DISPLAY_WAIT_HOLD_US);
     const uint32_t topOpp=st->startup.gpu_count-1u;
     const uint32_t actMin=__atomic_load_n(&dcvsActiveMin,__ATOMIC_ACQUIRE);
     const uint32_t dispTop=__atomic_load_n(&dcvsDisplayTop,__ATOMIC_ACQUIRE);
@@ -771,38 +851,61 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     }
     const bool inColdFloor=(coldUntil>1ULL && nowUs<coldUntil);
     const uint32_t effMin=(inColdFloor && kEldenGpuDcvsColdFloorOpp>actMin)?kEldenGpuDcvsColdFloorOpp:actMin;
-    /* G12-DCVS Fix 1: Real active-time duty cycle (replaces fake submits/60 proxy). */
-    const uint32_t busyPct=elden_gpu_dcvs_estimate_busy_pct(activeUs,winUs,submits,outstanding);
-    /* G12-DCVS Fix 4 + R2-THM-02: Fresh <=500ms TSENS sample + thermal cap + R3b guard. */
-    int32_t gpuMc=ELDEN_GPU_THERMAL_NONE;
-    if(elden_gpu_tsens_mc(&gpuMc,nowUs)!=0)gpuMc=ELDEN_GPU_THERMAL_NONE;
-    uint32_t thermalCap=elden_gpu_thermal_cap_level(&dcvsThermalState,gpuMc,0u,topOpp,1);
-    if(gpuMc!=ELDEN_GPU_THERMAL_NONE) {
-        const uint32_t r3bCap=elden_gpu_r3b_thermal_tick(
-            &dcvsR3bState,nowUs*1000ULL,gpuMc/100,1,(outstanding||submits>0u)?1:0,0,0,0,0);
-        if(r3bCap>=1u && r3bCap<thermalCap)thermalCap=r3bCap;
-    }
+    uint32_t submits=0u,busyPct=0u,thermalCap=topOpp;
+    uint64_t quietUs=0ULL;
     uint32_t want=cur?cur:st->initial;
     uint32_t reason=0u;
-    if((busyPct>topPct) || (dispTop && submits>0u)) {
-        want=topOpp;reason=1u;
+    if(earlyWake) {
+        if(!recentDispWait && !outstanding)return;
+        const uint32_t lastCap=__atomic_load_n(&dcvsLastThermalCap,__ATOMIC_ACQUIRE);
+        thermalCap=(lastCap>=1u && lastCap<=topOpp)?lastCap:topOpp;
+        const uint32_t wakeTarget=(cur<=2u && topOpp>=8u)?8u:effMin;
+        if(wakeTarget<=cur)return;
+        want=wakeTarget;reason=6u;
         __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
-    } else if(outstanding || submits>0u || (inColdFloor && quietUs<1500000ULL)) {
-        const uint32_t coldWakeOpp=(topOpp>=8u)?8u:topOpp;
-        if(cur<=2u && submits>=1u && want<coldWakeOpp) {
-            want=coldWakeOpp;reason=5u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
-        } else if(want<effMin) {want=effMin;reason=2u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
-        else if(want>effMin && busyPct<=(topPct>15u?(topPct-15u):50u)) {
-            const uint32_t streak=__atomic_add_fetch(&dcvsDownStreak,1u,__ATOMIC_ACQ_REL);
-            if(streak>=4u) {want=want-1u;reason=3u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
-        } else {__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
-    } else if(quietUs>=800000ULL) {
-        want=inColdFloor?effMin:1u;reason=4u;
-        __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+    } else {
+        submits=__atomic_exchange_n(&dcvsWindowSubmits,0u,__ATOMIC_ACQ_REL);
+        const uint64_t activeUs=__atomic_exchange_n(&dcvsWindowActiveUs,0ULL,__ATOMIC_ACQ_REL);
+        const uint64_t winStart=__atomic_exchange_n(&dcvsWindowStartUs,nowUs,__ATOMIC_ACQ_REL);
+        const uint64_t winUs=(winStart && nowUs>winStart)?(nowUs-winStart):500000ULL;
+        const uint64_t lastSub=__atomic_load_n(&dcvsLastSubmitUs,__ATOMIC_ACQUIRE);
+        quietUs=(nowUs>lastSub)?(nowUs-lastSub):0ULL;
+        /* G12-DCVS Fix 1: Real active-time duty cycle (replaces fake submits/60 proxy). */
+        busyPct=elden_gpu_dcvs_estimate_busy_pct(activeUs,winUs,submits,outstanding);
+        /* G12-DCVS Fix 4 + R2-THM-02: Fresh <=500ms TSENS sample + thermal cap + R3b guard. */
+        int32_t gpuMc=ELDEN_GPU_THERMAL_NONE;
+        if(elden_gpu_tsens_mc(&gpuMc,nowUs)!=0)gpuMc=ELDEN_GPU_THERMAL_NONE;
+        thermalCap=elden_gpu_thermal_cap_level(&dcvsThermalState,gpuMc,0u,topOpp,1);
+        if(gpuMc!=ELDEN_GPU_THERMAL_NONE) {
+            const uint32_t r3bCap=elden_gpu_r3b_thermal_tick(
+                &dcvsR3bState,nowUs*1000ULL,gpuMc/100,1,(outstanding||submits>0u)?1:0,0,0,0,0);
+            if(r3bCap>=1u && r3bCap<thermalCap)thermalCap=r3bCap;
+        }
+        __atomic_store_n(&dcvsLastThermalCap,thermalCap,__ATOMIC_RELEASE);
+        if((busyPct>topPct) || (dispTop && submits>0u)) {
+            want=topOpp;reason=1u;
+            __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+        } else if(outstanding || submits>0u || (inColdFloor && quietUs<1500000ULL)) {
+            const uint32_t coldWakeOpp=(topOpp>=8u)?8u:topOpp;
+            if(cur<=2u && submits>=1u && want<coldWakeOpp) {
+                want=coldWakeOpp;reason=5u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+            } else if(want<effMin) {want=effMin;reason=2u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
+            else if(want>effMin && busyPct<=(topPct>15u?(topPct-15u):50u)) {
+                const uint32_t streak=__atomic_add_fetch(&dcvsDownStreak,1u,__ATOMIC_ACQ_REL);
+                if(streak>=4u) {want=want-1u;reason=3u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
+            } else {__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
+        } else {
+            const uint32_t idleWant=elden_gpu_dcvs_idle_target(cur,effMin,quietUs,inColdFloor?1:0,recentDispWait?1:0);
+            if(idleWant!=cur) {
+                want=idleWant;reason=recentDispWait?6u:4u;
+                __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+            }
+        }
     }
     if(want<1u)want=1u;
     if(want>topOpp)want=topOpp;
     if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}
+    if(earlyWake && want<=cur)return;
     if(want==cur) {
         if(!outstanding && submits==0u && quietUs>=kEldenGpuOobGraceUs && st->gmu.gpu_oob_held) {
             IOLockLock(st->oob_lock);
@@ -847,7 +950,7 @@ extern "C" int elden_gpu_start(uint64_t hz) {
     if(rc)native_adreno_close_gate();
     __atomic_store_n(&runtimeResult,uint32_t(rc),__ATOMIC_RELAXED);
     __atomic_store_n(&runtimeState,rc?EldenGpuHeld:EldenGpuReady,__ATOMIC_RELEASE);
-    if(!rc) {eldenGpuIdleVotesInit();eldenGpuDcvsTuneInit();}
+    if(!rc) {eldenGpuIdleVotesInit();eldenGpuDcvsTuneInit();eldenGpuLlccInit();}
     IOLog("Elden GPU startup rc=%x requested=%llu retained=1\n",unsigned(rc),hz);
     return rc;
 }
@@ -898,6 +1001,62 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         'extern "C" void elden_gpu_idle_votes_tick(uint32_t outstanding) __attribute__((weak_import));\n'
         'extern "C" void elden_gpu_note_render_lease(uint64_t tid,uint64_t tg_id) __attribute__((weak_import));\n'
         'extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) __attribute__((weak_import));\n'
+        'extern "C" bool elden_gpu_dcvs_wait_ms(uint32_t ms) __attribute__((weak_import));\n'
+        'struct EldenVmIsolationSlot {\n'
+        '    NativeAdrenoVm *vm;\n'
+        '    uint64_t windowStartUs;\n'
+        '    uint32_t hangs;\n'
+        '    bool exempt,isolated;\n'
+        '    char name[32];\n'
+        '};\n'
+        'static constexpr uint32_t kEldenVmIsoSlots=64u;\n'
+        'static constexpr uint32_t kEldenVmIsoMaxHangs=3u;\n'
+        'static constexpr uint64_t kEldenVmIsoWindowUs=60000000ULL;\n'
+        'static EldenVmIsolationSlot gEldenVmIso[kEldenVmIsoSlots];\n'
+        'static bool eldenVmIsoExemptName(const char *nm,bool server) {\n'
+        '    if(server || !nm || !nm[0])return true;\n'
+        '    return !strcmp(nm,"backboardd") || !strcmp(nm,"SpringBoard") || !strcmp(nm,"WindowServer") || !strcmp(nm,"render_server");\n'
+        '}\n'
+        'static void eldenVmIsoRegisterLocked(NativeAdrenoVm *vm,const char *nm,bool server) {\n'
+        '    if(!vm)return;\n'
+        '    int freeIdx=-1;\n'
+        '    for(uint32_t i=0;i<kEldenVmIsoSlots;++i) {\n'
+        '        if(gEldenVmIso[i].vm==vm) {freeIdx=int(i);break;}\n'
+        '        if(!gEldenVmIso[i].vm && freeIdx<0)freeIdx=int(i);\n'
+        '    }\n'
+        '    if(freeIdx<0)return;\n'
+        '    EldenVmIsolationSlot &sl=gEldenVmIso[freeIdx];\n'
+        '    sl.vm=vm;sl.windowStartUs=0;sl.hangs=0;sl.isolated=false;\n'
+        '    sl.exempt=eldenVmIsoExemptName(nm,server);\n'
+        '    size_t n=0;while(nm && nm[n] && n+1<sizeof(sl.name)){sl.name[n]=nm[n];++n;}\n'
+        '    sl.name[n]=0;\n'
+        '}\n'
+        'static void eldenVmIsoUnregisterLocked(NativeAdrenoVm *vm) {\n'
+        '    if(!vm)return;\n'
+        '    for(uint32_t i=0;i<kEldenVmIsoSlots;++i) {\n'
+        '        if(gEldenVmIso[i].vm==vm){gEldenVmIso[i].vm=nullptr;gEldenVmIso[i].hangs=0;gEldenVmIso[i].isolated=false;break;}\n'
+        '    }\n'
+        '}\n'
+        'extern "C" bool elden_gpu_vm_record_hang_check_isolate(NativeAdrenoVm *vm,uint64_t nowUs) {\n'
+        '    if(!vm)return false;\n'
+        '    for(uint32_t i=0;i<kEldenVmIsoSlots;++i) {\n'
+        '        EldenVmIsolationSlot &sl=gEldenVmIso[i];\n'
+        '        if(sl.vm!=vm)continue;\n'
+        '        if(sl.exempt)return false;\n'
+        '        if(!sl.windowStartUs || nowUs<sl.windowStartUs || (nowUs-sl.windowStartUs)>kEldenVmIsoWindowUs) {\n'
+        '            sl.windowStartUs=nowUs;sl.hangs=1u;\n'
+        '        } else {\n'
+        '            sl.hangs++;\n'
+        '        }\n'
+        '        if(sl.hangs>=kEldenVmIsoMaxHangs) {\n'
+        '            sl.isolated=true;\n'
+        '            IOLog("ELDEN_GPU_VM_ISOLATE proc=%s hangs=%u/60s isolated=1\\n",sl.name,sl.hangs);\n'
+        '            return true;\n'
+        '        }\n'
+        '        return false;\n'
+        '    }\n'
+        '    return false;\n'
+        '}\n'
         'struct EldenGpuOobScope {\n'
         '    int state;\n'
         '    explicit EldenGpuOobScope(bool need) : state((need && &elden_gpu_oob_acquire)?elden_gpu_oob_acquire():0) {}\n'
@@ -948,7 +1107,9 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         '    }\n'
         '    gEldenLockActiveTag=0;gEldenLockActiveStartUs=0;\n'
         '}')
-    s=once(s,'        IOSleep(500);\n        IOLockLock(g.lock);\n        bool hung=false;\n        if(g.submit && !g.submit->hangCheck(&hung) && hung) {','''        IOSleep(500);
+    s=once(s,'        IOSleep(500);\n        IOLockLock(g.lock);\n        bool hung=false;\n        if(g.submit && !g.submit->hangCheck(&hung) && hung) {','''        static uint64_t lastHangUs=0;
+        if(&elden_gpu_dcvs_wait_ms)(void)elden_gpu_dcvs_wait_ms(500u);
+        else IOSleep(500);
         if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}
         IOLockLock(g.lock);
         if(eldenGpuClosed(&eldenGate)){IOLockUnlock(g.lock);thread_terminate(current_thread());return;}
@@ -956,12 +1117,17 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         if(g.submit && g.submit->outstanding() && g.ring && !eldenRingFencePending(g.ring->lastSubmitted())) {
             (void)g.submit->retireCompleted(g.lock);
         }
+        const uint64_t nowHangUs=g.clock.now_us?g.clock.now_us(g.clock.cookie):0ULL;
+        const bool dueHang=(!lastHangUs || !nowHangUs || nowHangUs<lastHangUs || (nowHangUs-lastHangUs)>=450000ULL);
         const bool ifpcIdle=(&elden_gpu_ifpc_is_active && elden_gpu_ifpc_is_active()!=0u) && (!g.submit || !g.submit->outstanding());
-        if(!ifpcIdle && g.submit) {
-            EldenGpuOobScope oobScope(true);
-            if(!oobScope.ok() || g.submit->hangCheck(&hung))hung=false;
+        if(dueHang) {
+            if(nowHangUs)lastHangUs=nowHangUs;
+            if(!ifpcIdle && g.submit) {
+                EldenGpuOobScope oobScope(true);
+                if(!oobScope.ok() || g.submit->hangCheck(&hung))hung=false;
+            }
+            if(&elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick((g.submit && g.submit->outstanding())?1u:0u);
         }
-        if(&elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick((g.submit && g.submit->outstanding())?1u:0u);
         if(&elden_gpu_dcvs_tune_tick)elden_gpu_dcvs_tune_tick((g.submit && g.submit->outstanding())?1u:0u);
         if(hung) {
             static uint32_t elden_hang_logs=0;
@@ -987,6 +1153,7 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
             prefix='\n    if(memory)*memory=nullptr;'
         s=s[:at]+prefix+'\n    EldenGpuCallLease lease(&eldenGate);if(!lease)return '+refusal+';'+s[at:]
     s=once(s,'    IOLockUnlock(g.lock);\n    if(core)delete core;\n    return ok;\n}',
+        '    if(ok && !kernel && space_ && space_->vm())eldenVmIsoRegisterLocked(space_->vm(),name_,server);\n'
         '    IOLockUnlock(g.lock);\n    if(core)delete core;\n    if(!ok){IOLog("ELDEN_GPU_UC mount proc=%s ok=0 kernel=%d step=%u rc=0x%x pois=%u/%u\\n",name_,kernel?1:0,(unsigned)native_adreno_mount_fail[0],(unsigned)native_adreno_mount_fail[1],(g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);}else{IOLog("ELDEN_GPU_UC mount proc=%s ok=1 kernel=%d\\n",name_,kernel?1:0);}\n    return ok;\n}')
     s=once(s,'        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n    }',
         '        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n'
@@ -1022,6 +1189,10 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         '    if(g.lock)IOLockLock(g.lock);\n'
         '    g.restart=restart;g.restart_cookie=cookie;\n'
         '    if(g.lock)IOLockUnlock(g.lock);\n'
+        '}\n'
+        'extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch)\n{\n'
+        '    if(!g.published || !g.submit || !ring_done)return false;\n'
+        '    return g.submit->hwRingDoneLockFree(ring_done,recovery_epoch);\n'
         '}')
     s=once(s,'        NativeAdrenoSystemPages freed{};\n'
         '        const bool freeing=method==NativeAdrenoMethodBoFree;\n'
@@ -1122,6 +1293,7 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
     s=once(s,'    IOLockUnlock(g.lock);\n    if(mailbox)mailbox->release();',
         '    eldenNoteLockEnd();\n    IOLockUnlock(g.lock);\n    if(mailbox)mailbox->release();')
     s=once(s,'        if(!status && space_)status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);',
+        '        if(space_ && space_->vm())eldenVmIsoUnregisterLocked(space_->vm());\n'
         '        if(!status && space_) {status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);gEldenLastSubmitVm=nullptr;}')
     s=once(s,'                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);',
         '                const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);\n'

@@ -581,7 +581,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     const OriginalLegacySwapRequest *latchRequest=nullptr;
     uint64_t latchStart=0,latchTarget=0;
     bool latchCoarseWake=false;
-    uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0,latchDirectRetires=0;
+    uint64_t latchCoarseSleeps=0,latchFinePolls=0,latchCoarseOvershoots=0,latchDirectRetires=0,latchupEscapes=0;
     // VSync PLL telemetry.
     uint64_t vsyncLastTickAbs=0;
     uint64_t vsyncTickCount=0,vsyncLateCount=0,vsyncPllSlewCount=0;
@@ -1253,7 +1253,8 @@ public:
         gopSurfaceFence=(sfMode!=0);
         unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));
         gopFenceIrq=(irqMode!=0);
-        unsigned t104Mode=0;PE_parse_boot_argn("elden-t104-lockless-fence",&t104Mode,sizeof(t104Mode));
+        /* G13-02: Lockless ring fence + zus12873 display-wait DCVS wakeup default-ON (0-B fuse: elden-t104-lockless-fence=0). */
+        unsigned t104Mode=1;PE_parse_boot_argn("elden-t104-lockless-fence",&t104Mode,sizeof(t104Mode));
         gopT104LocklessFence=(t104Mode!=0);
         unsigned asyncPresent=1;PE_parse_boot_argn("gop-async-present",&asyncPresent,sizeof(asyncPresent));
         gopAsyncPresent=(asyncPresent!=0);
@@ -1420,10 +1421,20 @@ public:
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
-            latchRequest=request;
-            latchStart=doneAbs;
-            latchTarget=vsyncNext;
-            armLatchTimer(true);
+            uint64_t effectiveTarget=vsyncNext;
+            if(vsyncPllAnchor && native_latch::evaluateLatchupEscape(effectiveTarget,doneAbs,vsyncPllAnchor,vsyncInterval)==native_latch::LatchupVerdict::EscapeLatchup) {
+                ++latchupEscapes;
+                effectiveTarget=(effectiveTarget>vsyncInterval && (effectiveTarget-vsyncInterval)>doneAbs)?(effectiveTarget-vsyncInterval):doneAbs;
+            }
+            if(effectiveTarget>doneAbs) {
+                latchRequest=request;
+                latchStart=doneAbs;
+                latchTarget=effectiveTarget;
+                armLatchTimer(true);
+            } else {
+                ++latchDirectRetires;
+                finishTransfer(request);
+            }
         } else {
             if(gopVsyncPll && !vsyncPllAnchor)vsyncPllAnchor=doneAbs;
             ++latchDirectRetires;
@@ -1778,10 +1789,20 @@ public:
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         if(gopVsyncPll && latchTimer && vsyncInterval && vsyncArmed &&
            vsyncNext>doneAbs && (vsyncNext-doneAbs)<=vsyncInterval) {
-            latchRequest=request;
-            latchStart=doneAbs;
-            latchTarget=vsyncNext;
-            armLatchTimer(true);
+            uint64_t effectiveTarget=vsyncNext;
+            if(vsyncPllAnchor && native_latch::evaluateLatchupEscape(effectiveTarget,doneAbs,vsyncPllAnchor,vsyncInterval)==native_latch::LatchupVerdict::EscapeLatchup) {
+                ++latchupEscapes;
+                effectiveTarget=(effectiveTarget>vsyncInterval && (effectiveTarget-vsyncInterval)>doneAbs)?(effectiveTarget-vsyncInterval):doneAbs;
+            }
+            if(effectiveTarget>doneAbs) {
+                latchRequest=request;
+                latchStart=doneAbs;
+                latchTarget=effectiveTarget;
+                armLatchTimer(true);
+            } else {
+                ++latchDirectRetires;
+                finishTransfer(request);
+            }
         } else {
             if(gopVsyncPll && !vsyncPllAnchor)vsyncPllAnchor=doneAbs;
             ++latchDirectRetires;

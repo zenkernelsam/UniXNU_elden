@@ -197,6 +197,10 @@ static IOReturn eldenRotatePresentMapRingDstLocked(
 
     auto &rs = gRotatePresent.ringDsts[dstSlot];
     if (rs.desc == dstMemory && rs.bytes == dstMapBytes && rs.handle) {
+        /* R4-DSP-04: Even on cached dstSlot hit, never overwrite an in-flight rotation blit! */
+        if (rs.lastFence && g.ring && eldenRingFencePending(rs.lastFence)) {
+            return kIOReturnBusy;
+        }
         *outDstIova = rs.iova;
         return kIOReturnSuccess;
     }

@@ -40,7 +40,7 @@ static NSString *const kUnregister = @"Unregister";
 static NSString *const kIdentifier = @"BundleIdentifier";
 static NSString *const kToken = @"Token";
 static NSString *const kPath = @"Path";
-static const int64_t kSaveTimeout = 180 * NSEC_PER_SEC;
+static const int64_t kSaveTimeout = 30 * NSEC_PER_SEC;
 
 static os_log_t logger;
 
@@ -166,8 +166,13 @@ static BOOL elden_is_internal_non_launchable_app(NSString *name, NSDictionary *i
     return [kSkipNames containsObject:name];
 }
 
-static unsigned repairRegistrations(NSString *sourceApplications, NSString *applications)
+static unsigned repairRegistrations(NSString *sourceApplications, NSString *applications,
+                                    unsigned *requestedOut, unsigned *savedOut)
 {
+    if (requestedOut)
+        *requestedOut = 0;
+    if (savedOut)
+        *savedOut = 0;
     NSError *error = nil;
     NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:sourceApplications
                                                                                      error:&error];
@@ -220,6 +225,10 @@ static unsigned repairRegistrations(NSString *sourceApplications, NSString *appl
     }
     NSSet<NSString *> *saved = [observer savedBy:dispatch_time(DISPATCH_TIME_NOW, kSaveTimeout)];
     failed += requested - (unsigned)saved.count;
+    if (requestedOut)
+        *requestedOut = requested;
+    if (savedOut)
+        *savedOut = (unsigned)saved.count;
     os_log(logger, "EldenAppRegistration: repair %{public}@ requested=%u saved=%lu failed=%u",
            sourceApplications, requested, (unsigned long)saved.count, failed);
     for (NSString *path in saved) {
@@ -284,7 +293,8 @@ static int applyJournalOnce(BOOL *canRetry)
     *canRetry = NO;
     const EldenSteadyStatePaths statePaths = defaultSteadyStatePaths();
     NSArray<NSString *> *prunedApplied = nil;
-    if (elden_steady_state_matches(&statePaths, &prunedApplied)) {
+    NSString *missReason = nil;
+    if (elden_steady_state_matches_with_reason(&statePaths, &prunedApplied, &missReason)) {
         NSError *pruneError = nil;
         if (!prunedApplied || writeAppliedTokens(prunedApplied, &pruneError)) {
             elden_appregd_console_log("\nELDEN_APPREGD steady-state=1 pruned=%u status=0\n",
@@ -299,6 +309,8 @@ static int applyJournalOnce(BOOL *canRetry)
     NSError *error = nil;
     if (!elden_app_registration_load(&error)) {
         os_log_error(logger, "EldenAppRegistration: %{public}@", error);
+        elden_appregd_console_log("\nELDEN_APPREGD steady-state=0 load_err=%s\n",
+                                  error ? error.localizedDescription.UTF8String : "unknown");
         return EXIT_FAILURE;
     }
     NSArray *listed = [NSArray arrayWithContentsOfFile:kAppliedPath];
@@ -339,8 +351,11 @@ static int applyJournalOnce(BOOL *canRetry)
             return EXIT_FAILURE;
         }
     }
-    failed += repairRegistrations(kStagedApplications, @"/Applications");
-    failed += repairRegistrations(kOverlayApplications, @"/Applications");
+    unsigned repReq1 = 0, repSaved1 = 0, repReq2 = 0, repSaved2 = 0;
+    failed += repairRegistrations(kStagedApplications, @"/Applications", &repReq1, &repSaved1);
+    failed += repairRegistrations(kOverlayApplications, @"/Applications", &repReq2, &repSaved2);
+    unsigned repReqTotal = repReq1 + repReq2;
+    unsigned repSavedTotal = repSaved1 + repSaved2;
     // G10-05: Only scan /Applications directly if kStagedApplications has no visible .app entries
     // (bindfs-hidden case), and treat any unregistrable system bundle in /Applications as non-fatal
     // so steady-state saves cleanly on first boot instead of triggering 3x retry storms every boot!
@@ -353,7 +368,10 @@ static int applyJournalOnce(BOOL *canRetry)
         }
     }
     if (!hasStagedApps) {
-        const unsigned directFailed = repairRegistrations(@"/Applications", @"/Applications");
+        unsigned dirReq = 0, dirSaved = 0;
+        const unsigned directFailed = repairRegistrations(@"/Applications", @"/Applications", &dirReq, &dirSaved);
+        repReqTotal += dirReq;
+        repSavedTotal += dirSaved;
         if (directFailed) {
             os_log(logger, "EldenAppRegistration: /Applications best-effort scan skipped %u unregistrable bundles", directFailed);
         }
@@ -364,15 +382,37 @@ static int applyJournalOnce(BOOL *canRetry)
     }
     if (!failed) {
         NSError *stateError = nil;
-        const BOOL savedState = elden_steady_state_save(&statePaths, &stateError);
-        if (!savedState && stateError)
+        BOOL savedState = NO;
+        // G13-01: On early cold boot, lsd may still be flushing com.apple.LaunchServices-*.csstore
+        // to disk. Retry boundedly (up to 6x, 1s apart) when ls_stores:empty before giving up.
+        for (unsigned saveTry = 0; saveTry < 6; ++saveTry) {
+            stateError = nil;
+            savedState = elden_steady_state_save(&statePaths, &stateError);
+            if (savedState)
+                break;
+            if (!stateError || ![stateError.localizedDescription isEqualToString:@"ls_stores:empty"])
+                break;
+            sleep(1);
+        }
+        if (!savedState) {
             os_log_error(logger, "EldenAppRegistration: %{public}@ not written: %{public}@", kStatePath, stateError);
-        elden_appregd_console_log("\nELDEN_APPREGD steady-state=0 requested=%u saved=%lu failed=0 state_saved=%u\n",
-                                  requested, (unsigned long)saved.count, savedState ? 1u : 0u);
+            elden_appregd_console_log(
+                "\nELDEN_APPREGD steady-state=0 requested=%u saved=%lu rep_req=%u rep_saved=%u failed=0 state_saved=0 miss=%s state_fail=%s\n",
+                requested, (unsigned long)saved.count, repReqTotal, repSavedTotal,
+                missReason ? missReason.UTF8String : "none",
+                stateError ? stateError.localizedDescription.UTF8String : "unknown");
+        } else {
+            elden_appregd_console_log(
+                "\nELDEN_APPREGD steady-state=0 requested=%u saved=%lu rep_req=%u rep_saved=%u failed=0 state_saved=1 miss=%s\n",
+                requested, (unsigned long)saved.count, repReqTotal, repSavedTotal,
+                missReason ? missReason.UTF8String : "none");
+        }
         return EXIT_SUCCESS;
     }
-    elden_appregd_console_log("\nELDEN_APPREGD steady-state=0 requested=%u saved=%lu failed=%u retry=1\n",
-                              requested, (unsigned long)saved.count, failed);
+    elden_appregd_console_log(
+        "\nELDEN_APPREGD steady-state=0 requested=%u saved=%lu rep_req=%u rep_saved=%u failed=%u retry=1 miss=%s\n",
+        requested, (unsigned long)saved.count, repReqTotal, repSavedTotal, failed,
+        missReason ? missReason.UTF8String : "none");
     *canRetry = YES;
     return EXIT_FAILURE;
 }
@@ -502,8 +542,8 @@ int main(int argc, char **argv)
             @autoreleasepool {
                 NSError *error = nil;
                 if (elden_app_registration_load(&error)) {
-                    unsigned failed = repairRegistrations(kStagedApplications, @"/Applications");
-                    failed += repairRegistrations(kOverlayApplications, @"/Applications");
+                    unsigned failed = repairRegistrations(kStagedApplications, @"/Applications", NULL, NULL);
+                    failed += repairRegistrations(kOverlayApplications, @"/Applications", NULL, NULL);
                     status = failed ? EXIT_FAILURE : EXIT_SUCCESS;
                 } else {
                     os_log_error(logger, "EldenAppRegistration: %{public}@", error);

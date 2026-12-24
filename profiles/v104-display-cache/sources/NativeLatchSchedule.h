@@ -94,4 +94,34 @@ inline LatchOutcome finishLatch(bool pllEnabled, bool pending, bool late, uint64
     return outcome;
 }
 
+// G13-02 (GopRefresh.h parity): 120Hz/165Hz 2-frame latch-up escape verdict.
+// When CoreAnimation/WindowServer stamps a target timestamp ~0.75..0.9375 periods past the next
+// VBlank edge (classic 2-frame latch-up at 120Hz+), release early to nextEdge instead of stalling
+// an extra full period. Explicit future targets (>= nextEdge + period) are still respected.
+enum class LatchupVerdict : uint8_t {
+    Normal        = 0,
+    EscapeLatchup = 1,
+};
+
+inline LatchupVerdict evaluateLatchupEscape(uint64_t targetAbs, uint64_t nowAbs,
+                                            uint64_t vsyncPllAnchor, uint64_t periodAbs)
+{
+    if (!targetAbs || !periodAbs || !vsyncPllAnchor || nowAbs < vsyncPllAnchor)
+        return LatchupVerdict::Normal;
+    const uint64_t elapsed = nowAbs - vsyncPllAnchor;
+    const uint64_t age = elapsed / periodAbs;
+    if (age > 2ull)
+        return LatchupVerdict::Normal;
+    uint64_t nextEdge = vsyncPllAnchor + periodAbs;
+    if (age > 0ull) {
+        const uint64_t grid = vsyncPllAnchor + ((elapsed + periodAbs / 2ull) / periodAbs) * periodAbs;
+        nextEdge = (grid > nowAbs) ? grid : (grid + periodAbs);
+    }
+    if (targetAbs > nextEdge + (periodAbs * 3ull) / 4ull &&
+        targetAbs < nextEdge + periodAbs - (periodAbs / 16ull)) {
+        return LatchupVerdict::EscapeLatchup;
+    }
+    return LatchupVerdict::Normal;
+}
+
 }  // namespace native_latch
