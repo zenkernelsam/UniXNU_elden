@@ -256,6 +256,7 @@ static EldenSteadyStatePaths defaultSteadyStatePaths(void)
         .migrationMarker = @"/private/var/elden/system-app-migration",
         .migrationPrefs = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
         .osBuild = nil,
+        .allowLsStoreEpermFallback = YES,
     };
 }
 
@@ -295,15 +296,22 @@ static int applyJournalOnce(BOOL *canRetry)
     NSArray<NSString *> *prunedApplied = nil;
     NSString *missReason = nil;
     if (elden_steady_state_matches_with_reason(&statePaths, &prunedApplied, &missReason)) {
-        NSError *pruneError = nil;
-        if (!prunedApplied || writeAppliedTokens(prunedApplied, &pruneError)) {
-            elden_appregd_console_log("\nELDEN_APPREGD steady-state=1 pruned=%u status=0\n",
-                                      prunedApplied ? 1u : 0u);
-            return EXIT_SUCCESS;
+        NSError *lsCheckErr = nil;
+        const BOOL coreAppsReady = elden_app_registration_load(&lsCheckErr) &&
+                                   elden_app_installed(@"com.apple.mobilesafari") &&
+                                   elden_app_installed(@"com.apple.mobilenotes");
+        if (coreAppsReady) {
+            NSError *pruneError = nil;
+            if (!prunedApplied || writeAppliedTokens(prunedApplied, &pruneError)) {
+                elden_appregd_console_log("\nELDEN_APPREGD steady-state=1 pruned=%u status=0\n",
+                                          prunedApplied ? 1u : 0u);
+                return EXIT_SUCCESS;
+            }
+            os_log_error(logger, "EldenAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, pruneError);
+            elden_appregd_console_log("\nELDEN_APPREGD steady-state=1 pruned=err status=1\n");
+            return EXIT_FAILURE;
         }
-        os_log_error(logger, "EldenAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, pruneError);
-        elden_appregd_console_log("\nELDEN_APPREGD steady-state=1 pruned=err status=1\n");
-        return EXIT_FAILURE;
+        missReason = @"core_apps_missing";
     }
     NSDictionary *journal = [NSDictionary dictionaryWithContentsOfFile:kJournalPath] ?: @{};
     NSError *error = nil;

@@ -154,7 +154,7 @@ static void governorFull8Worker(void) {
             bool lastLowered = false, reportedLoweredCap = false;
             uint32_t lastTransient = 0;
             while (!elden_cpufreq::terminal(&governorControl)) {
-                IOSleep(8); uint64_t at = counter(nullptr);
+                IOSleep(20); uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;

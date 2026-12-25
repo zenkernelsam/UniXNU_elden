@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -65,6 +66,22 @@ typedef CFPropertyListRef (*fn_SCDynamicStoreCopyValue)(EldenSCDynamicStoreRef, 
 #define DIAG_UDP_PORT 17778
 #define DATA_CONTAINERS_ROOT "/private/var/mobile/Containers/Data/Application"
 #define APPS_ROOT "/private/var/containers/Bundle/Application"
+#define DCIM_ROOT "/private/var/mobile/Media/DCIM/100APPLE"
+
+static const char *dcim_content_type(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return "application/octet-stream";
+    if (strcasecmp(dot, ".png") == 0) return "image/png";
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (strcasecmp(dot, ".heic") == 0 || strcasecmp(dot, ".heif") == 0) return "image/heic";
+    return "application/octet-stream";
+}
+
+static int valid_dcim_name(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return 0;
+    if (strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) return 0;
+    return 1;
+}
 
 static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_diag_buf[65536];
@@ -732,6 +749,90 @@ static void handle_client(int cfd) {
         return;
     }
 
+    if ((strcmp(target, "/dcim") == 0 || strncmp(target, "/dcim/", 6) == 0) && strcmp(method, "GET") == 0) {
+        char fname[256] = {0};
+        if (strncmp(target, "/dcim/", 6) == 0) {
+            url_decode(target + 6, fname, sizeof(fname));
+        } else {
+            get_query_param(query, "file", fname, sizeof(fname));
+        }
+        if (!fname[0]) {
+            DIR *d = opendir(DCIM_ROOT);
+            if (!d) {
+                char errbuf[192];
+                snprintf(errbuf, sizeof(errbuf), "{\"ok\":false,\"dir\":\"100APPLE\",\"errno\":%d}\n", errno);
+                send_http_json(cfd, 500, "Internal Server Error", errbuf);
+                close(cfd);
+                return;
+            }
+            char *buf = (char *)malloc(32768);
+            if (!buf) {
+                closedir(d);
+                send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+                close(cfd);
+                return;
+            }
+            size_t pos = 0;
+            append_fmt(buf, 32768, &pos, "{\"ok\":true,\"dir\":\"100APPLE\",\"files\":[");
+            int first = 1;
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && pos < 31000) {
+                if (e->d_name[0] == '.') continue;
+                char full[1024];
+                if (snprintf(full, sizeof(full), "%s/%s", DCIM_ROOT, e->d_name) >= (int)sizeof(full)) continue;
+                struct stat st;
+                if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                char esc[512];
+                json_escape(e->d_name, esc, sizeof(esc));
+                append_fmt(buf, 32768, &pos,
+                    "%s{\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+                    first ? "" : ",", esc, (long long)st.st_size, (long long)st.st_mtime);
+                first = 0;
+            }
+            closedir(d);
+            append_fmt(buf, 32768, &pos, "]}\n");
+            send_http_json(cfd, 200, "OK", buf);
+            free(buf);
+            close(cfd);
+            return;
+        }
+        if (!valid_dcim_name(fname)) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid filename\"}\n");
+            close(cfd);
+            return;
+        }
+        char full[1024];
+        if (snprintf(full, sizeof(full), "%s/%s", DCIM_ROOT, fname) >= (int)sizeof(full)) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"path too long\"}\n");
+            close(cfd);
+            return;
+        }
+        int fd = open(full, O_RDONLY | O_NOFOLLOW);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (fd >= 0) close(fd);
+            char errbuf[192];
+            snprintf(errbuf, sizeof(errbuf), "{\"ok\":false,\"error\":\"not found\",\"errno\":%d}\n", errno);
+            send_http_json(cfd, 404, "Not Found", errbuf);
+            close(cfd);
+            return;
+        }
+        char hdr_out[384];
+        int hlen = snprintf(hdr_out, sizeof(hdr_out),
+            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\nConnection: close\r\n\r\n",
+            dcim_content_type(fname), (long long)st.st_size);
+        if (hlen > 0) (void)write_all(cfd, hdr_out, (size_t)hlen);
+        char chunk[65536];
+        for (;;) {
+            ssize_t nr = read(fd, chunk, sizeof(chunk));
+            if (nr <= 0) break;
+            if (write_all(cfd, chunk, (size_t)nr) != 0) break;
+        }
+        close(fd);
+        close(cfd);
+        return;
+    }
+
     send_http_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}\n");
     close(cfd);
 }
@@ -754,11 +855,11 @@ int main(void) {
     sin.sin_addr.s_addr = htonl(INADDR_ANY);
     sin.sin_port = htons(LISTEN_PORT);
     if (bind(sfd, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(sfd, 16) != 0) {
-        console_log("ELDEN_LANDIAGD bind/listen failed errno=%d\n", errno);
+        console_log("ELDEN_LANINSTALLD bind/listen failed errno=%d\n", errno);
         close(sfd);
         return 1;
     }
-    console_log("ELDEN_LANDIAGD ready port=%d mode=mainline-diag\n", LISTEN_PORT);
+    console_log("ELDEN_LANINSTALLD ready port=%d mode=mainline-diag\n", LISTEN_PORT);
     for (;;) {
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {

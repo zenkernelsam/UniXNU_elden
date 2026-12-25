@@ -311,6 +311,27 @@ void test_g14_m6_tsens_seqlock() {
     printf("PASS G14-M6 TSENS canonical array ABI + seqlock tear-reject + 500ms staleness refresh\n");
 }
 
+// --- 7. H35c G14-GB2 regression: governorWindows() span >= tick (10 ms) ---
+static bool model_governor_window_ok(uint64_t hz, uint64_t tick, uint64_t span, uint64_t totalTicks) {
+    if (!tick || tick > hz / 50u || span == 0u) return false;
+    const uint64_t expected = span / tick;
+    if (span > hz || span < tick || totalTicks + 3u < expected || totalTicks > expected + 3u) return false;
+    return true;
+}
+
+void test_g14_gb2_governor_window_min() {
+    const uint64_t hz = 19200000ULL;
+    const uint64_t tick = hz / 100ULL; // 10 ms XNU hz_tick_interval (192000 cycles)
+    // 8 ms (H35b regression: IOSleep(8)) MUST fail InvalidWindow
+    assert(!model_governor_window_ok(hz, tick, (hz * 8ULL) / 1000ULL, 0ULL));
+    // 16 ms and 20 ms (H35c fix: IOSleep(20)) MUST pass
+    assert(model_governor_window_ok(hz, tick, (hz * 16ULL) / 1000ULL, 1ULL));
+    assert(model_governor_window_ok(hz, tick, (hz * 20ULL) / 1000ULL, 2ULL));
+    // > 1 s span must fail
+    assert(!model_governor_window_ok(hz, tick, hz + 1ULL, 100ULL));
+    printf("PASS H35c G14-GB2 governorWindows() rejects 8ms span < 10ms tick, accepts 16ms/20ms\n");
+}
+
 } // namespace
 
 int main() {
@@ -320,6 +341,7 @@ int main() {
     test_g14_e11_wifi_tx_reclaim();
     test_g14_e3_boyer_moore();
     test_g14_m6_tsens_seqlock();
+    test_g14_gb2_governor_window_min();
     printf("ALL GOAL 14 OFFLINE HOST UNIT TESTS PASSED\n");
     return 0;
 }

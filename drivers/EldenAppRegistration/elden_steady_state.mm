@@ -92,7 +92,9 @@ static NSString *elden_file_birth_mod_token(NSString *path, BOOL allowMissing, N
 }
 
 // Dynamic InternalDaemon traversal (0 hardcoded UUIDs).
-static NSArray<NSString *> *elden_ls_store_anchors(NSString *internalDaemonRoot, NSError **error)
+static NSArray<NSString *> *elden_ls_store_anchors(NSString *internalDaemonRoot,
+                                                   BOOL allowEpermFallback,
+                                                   NSError **error)
 {
     if (!internalDaemonRoot.length) {
         elden_set_steady_error(error, 4, @"ls_stores:empty_root");
@@ -102,6 +104,9 @@ static NSArray<NSString *> *elden_ls_store_anchors(NSString *internalDaemonRoot,
     DIR *root = opendir(internalDaemonRoot.fileSystemRepresentation);
     if (!root) {
         const int err = errno;
+        if (allowEpermFallback && (err == EPERM || err == EACCES)) {
+            return @[ [NSString stringWithFormat:@"ls_stores:eperm-fallback:%d", err] ];
+        }
         elden_set_steady_error(error, 4, [NSString stringWithFormat:@"ls_stores:opendir_errno=%d", err]);
         return nil;
     }
@@ -251,7 +256,8 @@ NSDictionary *elden_steady_state_compute_with_error(const EldenSteadyStatePaths 
     NSString *osBuild = elden_os_build(paths->osBuild, error);
     if (!osBuild)
         return nil;
-    NSArray<NSString *> *lsStores = elden_ls_store_anchors(paths->internalDaemonRoot, error);
+    NSArray<NSString *> *lsStores =
+        elden_ls_store_anchors(paths->internalDaemonRoot, paths->allowLsStoreEpermFallback, error);
     if (!lsStores.count)
         return nil;
     NSArray<NSString *> *stagedApps =

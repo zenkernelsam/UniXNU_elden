@@ -16,5 +16,19 @@
 	<true/>
 	<key>com.apple.usermanagerd.persona.fetch</key>
 	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
+	<key>com.apple.private.security.storage.DataContainers</key>
+	<true/>
+	<key>com.apple.private.security.storage.InternalDaemonContainers</key>
+	<true/>
+	<key>com.apple.private.security.storage.SystemContainer</key>
+	<true/>
+	<key>com.apple.private.security.storage.SystemDataContainers</key>
+	<true/>
+	<key>com.apple.rootless.datavault.controller</key>
+	<true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key>
+	<true/>
 </dict>
 </plist>

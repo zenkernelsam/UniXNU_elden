@@ -5,17 +5,17 @@
  *   2. patches/xnu/EldenAppregdAmfiGrant.inc (IOUserClient.o exact-CDHash AMFI MACF grant)
  *   3. scripts/build_and_package_stage7_fullstack_h34_110g.py (TrustCache + binary verify)
  *
- * Binary: edl_work/stage7-fullstack-h35-110g/appregd/elden-appregd
- * Size:   175664 B (pageSize=4096, DER entitlements=true, com.apple.private.security.no-sandbox=true)
- * SHA256: b7967082beb38678bcddc9825b5ef432089bd7619c579bfe567b2021e7a7598e
- * CDHash: e0da2457a1ff67cad8b2467f1f95d37f0036577f
+ * Binary: edl_work/stage7-fullstack-h35c-110g/appregd/elden-appregd
+ * Size:   176592 B (pageSize=4096, DER entitlements=true, com.apple.private.security.no-sandbox=true + DataVault storage entitlements)
+ * SHA256: 3a372ad2c79199053192ef10d2e36f5a5a15117de386f944fa0446a6f27f19fc
+ * CDHash: cb82e489369176932f6a1c67b5a1cb9da7e9f4e1
  */
 #ifndef ELDEN_APPREGD_CDHASH_H
 #define ELDEN_APPREGD_CDHASH_H
 
-#define ELDEN_APPREGD_CDHASH_HEX "e0da2457a1ff67cad8b2467f1f95d37f0036577f"
+#define ELDEN_APPREGD_CDHASH_HEX "cb82e489369176932f6a1c67b5a1cb9da7e9f4e1"
 #define ELDEN_APPREGD_CDHASH_BYTES \
-    0xe0, 0xda, 0x24, 0x57, 0xa1, 0xff, 0x67, 0xca, 0xd8, 0xb2, \
-    0x46, 0x7f, 0x1f, 0x95, 0xd3, 0x7f, 0x00, 0x36, 0x57, 0x7f
+    0xcb, 0x82, 0xe4, 0x89, 0x36, 0x91, 0x76, 0x93, 0x2f, 0x6a, \
+    0x1c, 0x67, 0xb5, 0xa1, 0xcb, 0x9d, 0xa7, 0xe9, 0xf4, 0xe1
 
 #endif /* ELDEN_APPREGD_CDHASH_H */

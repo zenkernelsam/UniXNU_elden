@@ -17,6 +17,7 @@ struct EldenSteadyStatePaths {
     NSString *migrationMarker;
     NSString *migrationPrefs;
     NSString *osBuild;
+    BOOL allowLsStoreEpermFallback;
 };
 
 NSDictionary *elden_steady_state_compute(const EldenSteadyStatePaths *paths);
