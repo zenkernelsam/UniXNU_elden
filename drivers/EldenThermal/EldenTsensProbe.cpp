@@ -7,6 +7,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include "EldenTsensProbe.h"
+#include "EldenTsensSymbols.h"
 
 extern "C" {
 void elden_usb_log_putc(char);

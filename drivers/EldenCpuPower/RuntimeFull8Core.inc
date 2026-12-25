@@ -6,24 +6,28 @@
  * and <= 45.0 C battery thermal cutoff. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
-extern "C" int elden_thermal_now(int32_t out[7], uint64_t *ageMs) __attribute__((weak_import));
+#define ELDEN_TSENS_SYM_ATTR __attribute__((weak_import))
+#include "EldenTsensSymbols.h"
+#undef ELDEN_TSENS_SYM_ATTR
 struct ScmiCl5Guard {
     ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(1); }
     ~ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(-1); }
 };
 static uint32_t govPeakKhz[2], govMinKhz[2];
 static uint8_t govThermalStage;
-static inline void governorThermalCap(uint32_t outCapKhz[2]) {
+static volatile uint64_t govLastTsensSampleUs;
+static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     outCapKhz[0] = 0u; outCapKhz[1] = 0u;
-    if (&elden_thermal_now == nullptr) return;
-    int32_t groups[7] = {};
-    uint64_t ageMs = 0ULL;
-    if (elden_thermal_now(groups, &ageMs) != 0 || ageMs > 2000ULL) return;
-    int32_t maxCpuMc = INT32_MIN;
+    int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
+    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs)) return;
+    int32_t maxCpuMc = ELDEN_TSENS_THERMAL_NONE;
     for (unsigned g = 0; g < 3u; ++g) { /* CPU_D0, CPU_D1, CPUSS */
-        if (groups[g] != INT32_MIN && groups[g] > maxCpuMc) maxCpuMc = groups[g];
+        const int32_t mc = groups[g];
+        if (mc != ELDEN_TSENS_THERMAL_NONE && mc >= -40000 && mc <= 150000 && mc > maxCpuMc) {
+            maxCpuMc = mc;
+        }
     }
-    if (maxCpuMc == INT32_MIN) return;
+    if (maxCpuMc == ELDEN_TSENS_THERMAL_NONE) return;
     /* 4-stage passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling). */
     const int32_t t1 = (govThermalStage >= 1u) ? 82000 : 85000;
     const int32_t t2 = (govThermalStage >= 2u) ? 87000 : 90000;
@@ -124,6 +128,7 @@ static void governorFull8Worker(void) {
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
         govThermalStage = 0u;
+        govLastTsensSampleUs = 0ULL;
         const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true};
         bool initialized = false;
         {
@@ -158,7 +163,8 @@ static void governorFull8Worker(void) {
                 input.touches = touch;
                 input.screenState = (&elden_screen_off_state != nullptr)
                     ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
-                governorThermalCap(input.thermalCapKhz);
+                const uint64_t nowMs = (at - started) / (hz / 1000ULL);
+                governorThermalCap(input.thermalCapKhz, nowMs);
                 if (!sampleLoads(current) || !governorWindows(previous, current, hz, tick, input.cpu)) {
                     elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
                     input.stop = true;

@@ -1,6 +1,19 @@
-# Elden 当前状态 · 2026-12-25
+# Elden 当前状态 · 2026-12-26
 
-> **最新纯离线构建与 Goal 14 Extreme 候选（2026-12-25 `[H35]-110g` + `W51-S37b`，`hardware_qualified: false` — 100% 纯离线构建与 4/4 独立 AVB 读回验证，0 刷机 / 0 ADB / 0 Fastboot / 0 COM13 / 0 EDL / 未改 `_relay\LOCK.json`，5 份受保护文件与 `drivers/SwitchFairPlay/` `0 diff`，超集取代 `[H34]-110g` 待用户验收完 FairPlay 支线后统一实机联测）**：
+> **最新纯离线热修构建（2026-12-26 `[H35b]-110g` + `W51-S37b` 原样复用，`hardware_qualified: false` — 紧急修复 `[H35]-110g` 苹果 Logo 死机根因：`cd27fc0` 在 `RuntimeFull8Core.inc` 中将全局数据数组 `elden_thermal_now[7]` 错声明为 `extern "C"` 函数导致 `BL _elden_thermal_now` 跳入 XN/PXN `.bss/.data`；0 刷机 / 0 ADB / 0 Fastboot / 0 COM13 / 0 EDL / 未改 `_relay\LOCK.json`，5 份受保护文件与 `drivers/SwitchFairPlay/` `0 diff`，直接取代 `[H35]-110g`）**：
+> - **根因与修复**：
+>   - 新增规范共享头文件 `drivers/EldenThermal/EldenTsensSymbols.h`（强定义 `EldenTsensProbe.cpp` 与弱消费 `RuntimeFull8Core.inc` 共用唯一 `extern "C"` 签名 + `elden_tsens_read_groups_seqlock()` 无撕裂读取与 500ms 过期重采样）。
+>   - `drivers/EldenCpuPower/RuntimeFull8Core.inc` 改按 `elden_thermal_now[0..2]`（`CPU_D0`/`CPU_D1`/`CPUSS`）+ `elden_thermal_seq` seqlock 读取，保留 `85°C` 被动温控墙与 `3.0°C` 迟滞及 `[-40000, 150000]` mC 范围校验。
+>   - `cd27fc0` 全量 `weak_import` 审计（`llvm-nm -m` 核验 `H35 native.macho` 真实 Mach-O 段）：43 个 `weak_import` 符号其余 **0 处错绑**。
+>   - `tests/test_goal14_offline.cpp` 新增编译期 `static_assert` 类型校验与 `test_g14_m6_tsens_seqlock()`，WSL `Ubuntu-22.04` ASan/UBSan（`setarch x86_64 -R`）**6/6 PASS**。
+>   - `scripts/build_and_package_stage7_fullstack_h35b_110g.py` 新增 `CpuPerfSurvey.o` `llvm-objdump -d -r` 硬门禁（实证 `adrp/ldr` GOT 数据加载 `_elden_thermal_{info,now,seq}`，仅 `bl _elden_tsens_sample`，**0** 分支跳入数据段），并核验 `_elden_thermal_seq` 为 `native.macho` 强符号（`S`）。
+> - **4 枚 `[H35b]-110g` AVB 签名镜像**（复用 `W51-S37b` `SHA256=320f3fcea686b752f33f7a4f18e601a9189b0b09cda4f1a6862ab7d6420998a8` `CDHash=c9f29b159862ed3d6020f2b5d1921ddc68f8172b`、`elden-appregd` `e0da2457...`、`elden-laninstalld` `9eb4517d...`、`elden-gpu-bench-s29` `c5e7da16...`；`native.macho 34,406,104 B`、`Prelink 30/30` `67,248,128 B`、`0 FP/SIMD`、`mod_init=824 B`、`AVB 1738713600/0/3`、4/4 `avbtool.py verify_image` 与独立读回全绿，清单 `Y700-Elden\edl_work\stage7-fullstack-h35b-110g\manifest-h35b-110g.json`）：
+>   - `boot-signed-h35b-110g-120hz-pixreg-bench.img`（CI：`ec057b7326a9c18c` / `46d1674013b4f92c93df96dabde43df75374e25fa98a89dc02100be708ebda50`，`826 B`，`fat_free=1.41 MiB`）
+>   - `boot-signed-h35b-110g-165hz-full.img`（日用：`928826173192387a` / `35b465c26f5a3dc1eb9b2c37ca192fc579add63c94123244ecb3996b18967a33`，`722 B`，`fat_free=1.44 MiB`）
+>   - `boot-signed-h35b-110g-120hz-pen.img`（日用：`0fcc3c202257d2c8` / `651fd627e1bb025bd42b458075eeab971fbea7f0c05e6cee367c783d36367580`，`722 B`，`fat_free=1.44 MiB`）
+>   - `boot-signed-h35b-110g-144hz-pen.img`（日用：`8c9f1d157880ae5e` / `14d2817a730ad108f34cf99ad9c908743d7debfe2b7a0041e06c5663d291428c`，`722 B`，`fat_free=1.44 MiB`）
+>
+> **前序纯离线构建与 Goal 14 Extreme 候选（2026-12-25 `[H35]-110g` + `W51-S37b`，`hardware_qualified: false` — 因 `cd27fc0` `elden_thermal_now` 错绑已由上方 `[H35b]-110g` 热修取代；保留 `edl_work\stage7-fullstack-h35-110g\` 现场不覆盖）**：
 > - **Wave 14.0（Goal 13 回归止血 + 诊断工具链，`G14-R1..G14-R6`）**：
 >   - `G14-R1`：`drivers/EldenAppRegistration/elden-appregd.entitlements` 补 `<key>com.apple.private.security.no-sandbox</key><true/>`，CiscoMac 4K 重签（`SHA256=b7967082...`, `CDHash=e0da2457a1ff67cad8b2467f1f95d37f0036577f`）并同步 `EldenAppregdCdhash.h` / `EldenIconCpuCommon.inc` / `IOUserClient.o` / TrustCache，根治 `ls_stores:opendir_errno=1` 与桌面小组件全白。
 >   - `G14-R2`：`W51-S37b` `nm_v2_single_sample_enabled()` 排除 `adrenoprobed` 并按进程放行 `useTiled63MsaaColor`（保留 `backboardd`/`SpringBoard` 黑三角修复）；`scripts/build_bench_s29_mac.py` 移除历史废弃 `G1-03b_MUT_UBWC` 并于 CiscoMac 重编 `elden-gpu-bench-s29`（`CDHash=c5e7da1670995cd3091fc627fb695562adb90d74`）。

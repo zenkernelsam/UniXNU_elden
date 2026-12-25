@@ -14,13 +14,38 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 
 #define ELDEN_DPU_SMMU_HOST_TEST 1
 #define ELDEN_DPU_DIRECT_HOST_TEST 1
 #include "drivers/EldenCpuPower/GovernorControl.h"
 #include "drivers/EldenGpu/EldenGpuDcvsPolicy.h"
+#include "drivers/EldenThermal/EldenTsensSymbols.h"
 #include "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h"
 #include "drivers/EldenWifi/portable/station/upstream/WifiDp.h"
+
+static_assert(std::is_array<decltype(elden_thermal_now)>::value,
+              "elden_thermal_now must be a data array, never a function");
+static_assert(sizeof(elden_thermal_now) == 7u * sizeof(int32_t),
+              "elden_thermal_now must hold exactly 7 int32_t groups");
+static_assert(std::is_array<decltype(elden_thermal_info)>::value,
+              "elden_thermal_info must be a data array");
+static_assert(sizeof(elden_thermal_info) == 11u * sizeof(uint32_t),
+              "elden_thermal_info must hold exactly 11 uint32_t words");
+static_assert(std::is_function<decltype(elden_tsens_sample)>::value,
+              "elden_tsens_sample must be a function");
+
+static uint32_t gMockTsensSamples = 0u;
+extern "C" {
+volatile uint32_t elden_thermal_info[ELDEN_TSENS_THERMAL_INFO_WORDS] = {};
+volatile int32_t elden_thermal_now[ELDEN_TSENS_THERMAL_GROUPS] = {};
+volatile uint32_t elden_thermal_seq = 0u;
+void elden_tsens_sample(void) {
+    ++gMockTsensSamples;
+    elden_thermal_info[0] = 2u;
+    elden_thermal_info[1] = gMockTsensSamples;
+}
+}
 
 namespace {
 
@@ -244,6 +269,48 @@ void test_g14_e3_boyer_moore() {
     printf("PASS G14-E3 Boyer-Moore SPI storm guard identifies majority culprit INTID 115 at 16384\n");
 }
 
+void test_g14_m6_tsens_seqlock() {
+    volatile uint64_t lastSampleUs = 0ULL;
+    int32_t out[ELDEN_TSENS_THERMAL_GROUPS] = {};
+
+    // Case 1: info[0] != 2u and allowSample=false -> rejected cleanly
+    gMockTsensSamples = 0u;
+    elden_thermal_info[0] = 0u;
+    elden_thermal_seq = 0u;
+    assert(!elden_tsens_read_groups_seqlock(out, false, 1000000ULL, &lastSampleUs));
+    assert(gMockTsensSamples == 0u);
+
+    // Case 2: info[0] != 2u with allowSample=true triggers elden_tsens_sample() and succeeds
+    elden_thermal_now[0] = 74000; // CPU_D0
+    elden_thermal_now[1] = 86000; // CPU_D1 (>= 85 C passive cap threshold)
+    elden_thermal_now[2] = 71000; // CPUSS
+    elden_thermal_now[3] = 63000; // GPU
+    elden_thermal_seq = 2u;
+    assert(elden_tsens_read_groups_seqlock(out, true, 1000000ULL, &lastSampleUs));
+    assert(gMockTsensSamples == 1u);
+    assert(lastSampleUs == 1000000ULL);
+    assert(out[0] == 74000 && out[1] == 86000 && out[2] == 71000 && out[3] == 63000);
+
+    // Case 3: fresh snapshot (< 500 ms) does not re-sample
+    assert(elden_tsens_read_groups_seqlock(out, true, 1400000ULL, &lastSampleUs));
+    assert(gMockTsensSamples == 1u);
+
+    // Case 4: stale snapshot (>= 500 ms) triggers elden_tsens_sample()
+    assert(elden_tsens_read_groups_seqlock(out, true, 1500000ULL, &lastSampleUs));
+    assert(gMockTsensSamples == 2u);
+    assert(lastSampleUs == 1500000ULL);
+
+    // Case 5: odd sequence number (writer in progress / tear) -> rejected cleanly
+    elden_thermal_seq = 3u;
+    assert(!elden_tsens_read_groups_seqlock(out, true, 1600000ULL, &lastSampleUs));
+
+    // Case 6: even sequence number resumes normal reads
+    elden_thermal_seq = 4u;
+    assert(elden_tsens_read_groups_seqlock(out, true, 1600000ULL, &lastSampleUs));
+    assert(out[1] == 86000);
+    printf("PASS G14-M6 TSENS canonical array ABI + seqlock tear-reject + 500ms staleness refresh\n");
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +319,7 @@ int main() {
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();
     test_g14_e3_boyer_moore();
+    test_g14_m6_tsens_seqlock();
     printf("ALL GOAL 14 OFFLINE HOST UNIT TESTS PASSED\n");
     return 0;
 }
