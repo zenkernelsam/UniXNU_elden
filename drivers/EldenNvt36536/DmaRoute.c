@@ -7,6 +7,8 @@
 #define NEW_SMR (0x80000000u|ELDEN_TOUCH_SE_DMA_SID)
 extern int elden_smmu_boot_route_seal(void) __attribute__((weak));
 extern int elden_smmu_boot_route_expected(uint32_t offset,uint32_t baseline,uint32_t *expected) __attribute__((weak));
+extern void elden_smmu_route_read_lock(void) __attribute__((weak));
+extern void elden_smmu_route_read_unlock(void) __attribute__((weak));
 extern void IOLog(const char *format,...) __attribute__((weak,format(printf,1,2)));
 static uint32_t g_last_mismatch_kind,g_last_mismatch_index,g_last_mismatch_got,g_last_mismatch_want;
 static void note_mismatch(uint32_t kind,uint32_t index,uint32_t got,uint32_t want){
@@ -32,7 +34,7 @@ static bool span(uint64_t a,size_t n,unsigned bits){
     return a&&n&&bits&&bits<64&&a<(UINT64_C(1)<<bits)&&n<=(UINT64_C(1)<<bits)-a;
 }
 /* 0=boot baseline, 1=owned active route, 2=owned invalid SMR tombstone. */
-static int snapshot(EldenTouchDmaRouteOwner *p,unsigned state){
+static int snapshot_locked(EldenTouchDmaRouteOwner *p,unsigned state){
     const EldenTouchRouteIo *io=&p->io;
     if(!elden_smmu_cr0_valid(io->read(io->context,0))||
        io->read(io->context,0x20)!=ELDEN_TOUCH_DMA_ID0||
@@ -75,6 +77,12 @@ static int snapshot(EldenTouchDmaRouteOwner *p,unsigned state){
         if(code>=6||!span(p->tx,p->bytes,widths[code])||!span(p->rx,p->bytes,widths[code]))return -22;
     }
     return io->idle(io->context);
+}
+static int snapshot(EldenTouchDmaRouteOwner *p,unsigned state){
+    if(elden_smmu_route_read_lock)elden_smmu_route_read_lock();
+    int rc=snapshot_locked(p,state);
+    if(elden_smmu_route_read_unlock)elden_smmu_route_read_unlock();
+    return rc;
 }
 static int put(EldenTouchDmaRouteOwner *p,unsigned offset,uint32_t value){
     if(offset!=SLOT_SMR&&offset!=SLOT_S2CR)return reject(p,-22);

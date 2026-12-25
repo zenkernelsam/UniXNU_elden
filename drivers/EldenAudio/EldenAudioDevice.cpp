@@ -314,6 +314,7 @@ class EldenAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(EldenAudioUserClient)
     typedef IOUserClient super;
     EldenAudioDevice *device = nullptr;
+    IOLock *notifyLock = nullptr;
     bool startedIO = false;
     mach_port_t notificationPort = MACH_PORT_NULL;
     io_user_reference_t notificationRefCon = 0;
@@ -446,8 +447,17 @@ IOReturn EldenAudioDevice::apply(OSObject *properties, IORegistryEntry *client) 
             auto fn = isInput ? gTransport->input_control : gTransport->control;
             if (fn) fn(gTransport->context, v, m);
         }
-        if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, levelKey(isInput), volumePercent); changed = true; }
-        if (m >= 0) { masterMute = (m != 0); setProperty(muteKey(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); changed = true; }
+        /* R4-AUD-02: Serialize volumePercent/masterMute updates under device lock. */
+        uint32_t pubVol = 0u;
+        bool pubMute = true;
+        if (lock) IOLockLock(lock);
+        if (v >= 0) { volumePercent = uint32_t(v); changed = true; }
+        if (m >= 0) { masterMute = (m != 0); changed = true; }
+        pubVol = volumePercent;
+        pubMute = masterMute;
+        if (lock) IOLockUnlock(lock);
+        if (v >= 0) setNumber(this, levelKey(isInput), pubVol);
+        if (m >= 0) setProperty(muteKey(isInput), pubMute ? kOSBooleanTrue : kOSBooleanFalse);
     }
     if (OSNumber *owner = OSDynamicCast(OSNumber, d->getObject("exclusive access owner"))) {
         IOLockLock(lock);
@@ -495,6 +505,8 @@ IOReturn EldenAudioDevice::startIO() {
             thread_deallocate(engine);
         } else {
             running = false;
+            /* R4-AUD-07: Never leave "is running"=true if engine thread creation fails. */
+            setProperty("is running", kOSBooleanFalse);
             transportSet(!isInput, false);
         }
     }
@@ -579,7 +591,14 @@ void EldenAudioDevice::run() {
 
 bool EldenAudioUserClient::start(IOService *provider) {
     device = OSDynamicCast(EldenAudioDevice, provider);
-    if (!device || !super::start(provider)) return false;
+    if (!device) return false;
+    notifyLock = IOLockAlloc();
+    if (!notifyLock) return false;
+    if (!super::start(provider)) {
+        IOLockFree(notifyLock);
+        notifyLock = nullptr;
+        return false;
+    }
     device->publish(this);
     elden_audio_dev_clients = elden_audio_dev_clients + 1u;
     return true;
@@ -598,17 +617,37 @@ void EldenAudioUserClient::stop(IOService *provider) {
 }
 
 void EldenAudioUserClient::free() {
-    if (notificationPort != MACH_PORT_NULL) {
-        IOUserClient::releaseNotificationPort(notificationPort);
+    mach_port_t old = MACH_PORT_NULL;
+    if (notifyLock) {
+        IOLockLock(notifyLock);
+        old = notificationPort;
         notificationPort = MACH_PORT_NULL;
+        notificationRefCon = 0;
+        IOLockUnlock(notifyLock);
+    } else {
+        old = notificationPort;
+        notificationPort = MACH_PORT_NULL;
+        notificationRefCon = 0;
     }
-    notificationRefCon = 0;
+    if (old != MACH_PORT_NULL) {
+        IOUserClient::releaseNotificationPort(old);
+    }
+    if (notifyLock) {
+        IOLockFree(notifyLock);
+        notifyLock = nullptr;
+    }
     super::free();
 }
 
 mach_msg_return_t EldenAudioUserClient::sendControlNotification(uint32_t controlID, uint32_t applied) {
+    if (!notifyLock) return MACH_SEND_INVALID_DEST;
+    /* R4-AUD-03: Serialize send with registerNotificationPort/free so port cannot be released mid-send. */
+    IOLockLock(notifyLock);
     mach_port_t port = notificationPort;
-    if (port == MACH_PORT_NULL) return MACH_SEND_INVALID_DEST;
+    if (port == MACH_PORT_NULL) {
+        IOLockUnlock(notifyLock);
+        return MACH_SEND_INVALID_DEST;
+    }
     EldenAudio2NotificationMessage msg;
     memset(&msg, 0, sizeof(msg));
     msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
@@ -618,7 +657,9 @@ mach_msg_return_t EldenAudioUserClient::sendControlNotification(uint32_t control
     msg.entry.controlID = controlID;
     msg.entry.event = EventCval;
     msg.entry.value = int32_t(applied);
-    return mach_msg_send_from_kernel(&msg.header, msg.header.msgh_size);
+    mach_msg_return_t mr = mach_msg_send_from_kernel(&msg.header, msg.header.msgh_size);
+    IOLockUnlock(notifyLock);
+    return mr;
 }
 
 IOReturn EldenAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
@@ -667,12 +708,13 @@ IOReturn EldenAudioUserClient::externalMethod(uint32_t selector, IOExternalMetho
         return kIOReturnSuccess;
     case 4: { /* SetNominalSampleRate */
         int64_t rate = 0;
-        if (a->structureInputSize == sizeof(rate)) memcpy(&rate, a->structureInput, sizeof(rate));
+        if (!a->structureInput || a->structureInputSize != sizeof(rate)) return kIOReturnBadArgument;
+        memcpy(&rate, a->structureInput, sizeof(rate));
         return rate == fixed64(Rate) ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     case 5: { /* SetStreamCurrentFormat */
         struct { int64_t rate; uint32_t id, flags, bpp, fpp, bpf, ch, bits, res; } f;
-        if (a->scalarInputCount < 1u || a->structureInputSize != sizeof(f)) return kIOReturnBadArgument;
+        if (!device || a->scalarInputCount < 1u || !a->structureInput || a->structureInputSize != sizeof(f)) return kIOReturnBadArgument;
         memcpy(&f, a->structureInput, sizeof(f));
         return (f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.ch == device->channels() && f.bits == 16u)
              ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -701,17 +743,14 @@ IOReturn EldenAudioUserClient::setProperties(OSObject *properties) {
 
 IOReturn EldenAudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
     if (type != 0u) return kIOReturnBadArgument;
-    if (port != MACH_PORT_NULL) {
-        if (notificationPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(notificationPort);
-        notificationRefCon = refCon;
-        __sync_synchronize();
-        notificationPort = port;
-    } else {
-        mach_port_t old = notificationPort;
-        notificationRefCon = 0;
-        __sync_synchronize();
-        notificationPort = MACH_PORT_NULL;
-        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+    if (!notifyLock) return kIOReturnNotReady;
+    IOLockLock(notifyLock);
+    mach_port_t old = notificationPort;
+    notificationPort = port;
+    notificationRefCon = (port != MACH_PORT_NULL) ? refCon : 0;
+    IOLockUnlock(notifyLock);
+    if (old != MACH_PORT_NULL && old != port) {
+        IOUserClient::releaseNotificationPort(old);
     }
     return kIOReturnSuccess;
 }

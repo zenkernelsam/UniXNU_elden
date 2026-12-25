@@ -281,6 +281,7 @@ struct Sta {
   uint16_t baSsn[kStaBaTids] = {};
   uint16_t baStatus[kStaBaTids] = {};
   uint16_t baActiveWin[kStaBaTids] = {};
+  uint16_t baActiveSsn[kStaBaTids] = {};
   uint8_t baReoqBank[kStaBaTids] = {};  // G11-WIFI-DHCP: 0=env.reoq, 1=env.reoqBa (never overwrite live REO descriptor in-place)
   uint32_t baAddbaRx = 0, baAddbaRespTx = 0, baDelbaRx = 0;
   // counters
@@ -1255,6 +1256,11 @@ inline int staRun(Sta &s, uint64_t nowMs)
       const uint32_t tid = s.tidsSent;
       uint8_t *q = s.env.reoq.va + reoqOffset(tid);
       reoQueueInit(q, tid, 1, 0);
+#if defined(__aarch64__)
+      __asm__ volatile("dsb oshst" ::: "memory");
+#else
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
       const uint64_t bus = s.env.reoq.bus + reoqOffset(tid);
       if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) {
             return assocBuildReorderQueueSetup(w, b, c, vdev, peer, tid, bus, 1);
@@ -1369,7 +1375,8 @@ inline int staRun(Sta &s, uint64_t nowMs)
         const uint8_t ph = s.baPhase[tid];
         if (!ph) continue;
         if (ph == 1u && s.env.reoq.va) {
-          if (s.baActiveWin[tid] == s.baWindow[tid] && s.baActiveWin[tid] > 1u) {
+          /* R1-WIFI-02: Only skip REO setup if both window AND SSN match the active BA session. */
+          if (s.baActiveWin[tid] == s.baWindow[tid] && s.baActiveWin[tid] > 1u && s.baActiveSsn[tid] == s.baSsn[tid]) {
             s.baPhase[tid] = 2u;
             baHandled = true;
             break;
@@ -1395,6 +1402,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
               })) {
             s.baReoqBank[tid] = nextBank;
             s.baActiveWin[tid] = s.baWindow[tid];
+            s.baActiveSsn[tid] = s.baSsn[tid];
             s.baPhase[tid] = 2u;
           }
           baHandled = true;
@@ -1428,6 +1436,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
               })) {
             s.baReoqBank[tid] = nextBank;
             s.baActiveWin[tid] = 1u;
+            s.baActiveSsn[tid] = 0u;
             s.baPhase[tid] = 0u;
           }
           baHandled = true;

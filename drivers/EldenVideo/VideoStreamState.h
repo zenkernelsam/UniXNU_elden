@@ -22,16 +22,18 @@ inline FinishDecision finishDecision(bool started, bool invalidating, bool faile
   if(failed)return FinishDecision::Failed;
   return running&&!stopping&&!pending?FinishDecision::Schedule:FinishDecision::BadState;
 }
-// IRIS-LEASE (2026-11-30): the close decision for a session that ended with an error. A picture-level
-// firmware error (one 0x06 per-picture event: kErrHfi = -19 as errorType 0x06000001/2/4) on a healthy
-// core ends like a healthy session: the ordinary cancel + STOP/CLOSE shutdown confirms, so the lease
+// IRIS-LEASE + R4-VPU-04: the close decision for a session that ended with an error. A picture-level
+// firmware error (0x06000001/2/4) or a session-local mid-stream DRC/drain/settings/buffer rejection
+// (0x06000006/7, 0x01000009, 0x0100000c; e.g. YouTube seek or resolution change) on a healthy core
+// ends like a healthy session: the ordinary cancel + STOP/CLOSE shutdown confirms, so the lease
 // returns to Idle instead of being poisoned for the boot. Any other error source (a host-side
 // prepare/input error, a watchdog, SMMU fault bits, the core's own error register, an existing
 // quarantine, a timeout or a system event) keeps the V9c quarantine: only quarantine poisons the lease.
 inline bool leaseRecoverable(int rc,int txError,uint32_t errorType,bool ownerError,
                              bool watchdogSeen,uint32_t faultBits,bool coreError,int quarantineReason) {
   return rc==-19 && rc==txError && !ownerError && !watchdogSeen && !faultBits && !coreError && !quarantineReason &&
-    (errorType==0x06000001||errorType==0x06000002||errorType==0x06000004);
+    (errorType==0x06000001||errorType==0x06000002||errorType==0x06000004||
+     errorType==0x06000006||errorType==0x06000007||errorType==0x01000009||errorType==0x0100000c);
 }
 // Synchronous requests own a deferred original reply. They can enter hardware
 // before that reply; asynchronous requests still wait for publication.

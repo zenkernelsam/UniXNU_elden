@@ -583,13 +583,12 @@ static inline uint32_t requestedBootHz() {
 
 // Called by NativeLegacyDisplay to select effective VSync/IOMFB refresh rate
 // without altering default 120 Hz behavior when elden-dpu-hz is absent/120.
+// R4-DSP-05: Only report 144/165 Hz when initIfEnabled() has verified and
+// latched that hardware refresh rate; never advertise 144/165 Hz while
+// uninitialized or after fallback to 120 Hz.
 static inline uint32_t effectiveVsyncHz(uint32_t shengVsyncHz) {
     if (gR165.activeHz == 144u || gR165.activeHz == 165u) {
         return gR165.activeHz;
-    }
-    const uint32_t req = requestedBootHz();
-    if (!gR165.bootBlocked && isHighRefreshTarget(req) && shengVsyncHz == 0u) {
-        return req;
     }
     return shengVsyncHz;
 }

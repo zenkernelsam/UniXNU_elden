@@ -503,8 +503,15 @@ struct SurfacePublisher {
 #endif
 bool copyFrameKernel(Session *s,const Frame &f,const contract::Surface &v){
   OSObject *surf=s->kernelSurface;s->kernelSurface=nullptr;if(!surf){failure(s,90,kBadState);return false;}
+  // R4-VPU-05: enforce the exact same source/layout/surface contract as copyFrame() and OSDynamicCast IOSurface+0x30.
+  if(!f.memory||f.memory->getLength()<f.length||!f.cpu||
+     !contract::layout(f.layout,f.length)||!contract::surface(v,f.layout.width,f.layout.height,f.layout.format)){
+    surf->release();failure(s,60,kBadData);return false;
+  }
   const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
-  IOMemoryDescriptor *md=*reinterpret_cast<IOMemoryDescriptor *const *>(b+0x30);const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
+  OSObject *rawMd=*reinterpret_cast<OSObject *const *>(b+0x30);
+  IOMemoryDescriptor *md=rawMd?OSDynamicCast(IOMemoryDescriptor,rawMd):nullptr;
+  const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
   bool ok=false;
   if(md&&off<=md->getLength()&&v.size<=md->getLength()-off&&!md->prepare()){
     IOMemoryMap *map=md->createMappingInTask(kernel_task,0,kIOMapAnywhere,off,v.size);

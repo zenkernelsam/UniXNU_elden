@@ -59,6 +59,7 @@ constexpr uint32_t kCbMair0     = 0x038u;
 constexpr uint32_t kCbMair1     = 0x03cu;
 constexpr uint32_t kCbFsr       = 0x058u;
 constexpr uint32_t kCbTlbiAsid  = 0x610u;
+constexpr uint32_t kCbTlbiAll   = 0x618u;
 constexpr uint32_t kCbTlbSync   = 0x7f0u;
 constexpr uint32_t kCbTlbStatus = 0x7f4u;
 
@@ -189,13 +190,52 @@ void vbusOverride(bool on) {
     elden_xdci_stats[10] = *hs;
 }
 
-void smmuGlobalTlbSync() {
+inline size_t dcacheLineSize() {
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const unsigned dmin = static_cast<unsigned>((ctr >> 16) & 0xfu);
+    const size_t line = static_cast<size_t>(4u) << dmin;
+    return (line >= 16u && line <= 256u) ? line : 64u;
+}
+
+bool smmuCbTlbSync(volatile uint32_t *cb) {
+    // Qualcomm trapped MMIO requires non-zero writes to TLBIALL (0x618) and TLBSYNC (0x7f0).
+    cb[kCbTlbiAll / 4] = 0xffffffffu;
+    barrier();
+    cb[kCbTlbSync / 4] = 0xffffffffu;
+    barrier();
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if ((cb[kCbTlbStatus / 4] & 1u) == 0u) return true;
+        IODelay(10);
+    }
+    return (cb[kCbTlbStatus / 4] & 1u) == 0u;
+}
+
+bool smmuGlobalTlbSync() {
     // Qualcomm trapped MMIO: write non-zero to TLBIALLNSNH (0x68) and sTLBGSYNC (0x70).
     gSmmu.va[0x68 / 4] = 0xffffffffu;
     barrier();
     gSmmu.va[0x70 / 4] = 0xffffffffu;
     barrier();
-    for (unsigned i = 0; i < 1000u && (gSmmu.va[0x74 / 4] & 1u); ++i) IODelay(10);
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if ((gSmmu.va[0x74 / 4] & 1u) == 0u) return true;
+        IODelay(10);
+    }
+    return (gSmmu.va[0x74 / 4] & 1u) == 0u;
+}
+
+bool smmuAsidUsed(unsigned pages, unsigned banks, unsigned skipBank, uint32_t asid) {
+    for (unsigned b = 0; b < banks; ++b) {
+        if (b == skipBank) continue;
+        volatile uint32_t *ocb = gSmmu.va + (pages + b) * 1024;
+        if (!(ocb[kCbSctlr / 4] & 1u)) continue;
+        const uint32_t cbar = gSmmu.va[(0x1000 + 4 * b) / 4];
+        if (((cbar >> 16) & 3u) == 0u) continue;
+        const uint32_t t0hi = ocb[kCbTtbr0 / 4 + 1];
+        const uint32_t t1hi = ocb[kCbTtbr1 / 4 + 1];
+        if (((t0hi >> 16) & 0xffffu) == asid || ((t1hi >> 16) & 0xffffu) == asid) return true;
+    }
+    return false;
 }
 
 bool smmuInstallCoherentIdentity() {
@@ -205,23 +245,57 @@ bool smmuInstallCoherentIdentity() {
 
     const uint32_t idr0 = gSmmu.va[0x20 / 4];
     const uint32_t idr1 = gSmmu.va[0x24 / 4];
+    const uint32_t idr2 = gSmmu.va[0x28 / 4];
     unsigned groups = idr0 & 0xffu;
     if (groups > 128u) groups = 128u;
     const unsigned banks = idr1 & 0xffu;
     const unsigned pages = 1u << (((idr1 >> 28) & 7u) + 1u);
-    if ((idr1 >> 31) || !groups || banks < 2u || banks > 128u || pages > 128u ||
+    const unsigned oasCode = (idr2 >> 4) & 7u;
+    static constexpr unsigned kOasBits[6] = {32u, 36u, 40u, 42u, 44u, 48u};
+    const unsigned oasBits = (oasCode < 6u) ? kOasBits[oasCode] : 36u;
+    if ((idr1 >> 31) || !groups || banks <= 64u || banks > 128u || pages > 128u ||
         (pages + banks) * 4096u > ELDEN_USB_SMMU_BYTES) {
         stage(-7);
         return false;
     }
 
+    if (!gSmmuTable) {
+        IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::withOptions(
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            4096, 4096);
+        if (!tbl || tbl->prepare() != kIOReturnSuccess) {
+            OSSafeReleaseNULL(tbl);
+            stage(-8);
+            return false;
+        }
+        gSmmuTable = tbl;
+    }
+    const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
+    if (!tablePa || (tablePa & 4095u) || (oasBits < 64u && (tablePa >> oasBits) != 0u)) {
+        stage(-8);
+        return false;
+    }
+    uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
+    bzero(table, 4096);
+    const uint64_t maxGib = (oasBits >= 36u) ? 64ull : 4ull;
+    for (uint64_t i = 2; i < maxGib; ++i) {
+        table[i] = (i << 30) | (1ull << 10) | (3ull << 8) | (1ull << 6) | 1ull;
+    }
+    const size_t lineSize = dcacheLineSize();
+    for (uintptr_t at = reinterpret_cast<uintptr_t>(table);
+         at < reinterpret_cast<uintptr_t>(table) + 4096; at += lineSize) {
+        __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+    }
+    barrier();
+
+    if (elden_smmu_usb_route_write_lock) elden_smmu_usb_route_write_lock();
     uint64_t used[2] = {0, 0};
     uint32_t freeSlot = 0xffffffffu;
     uint32_t exactSidSlot = 0xffffffffu;
     for (unsigned i = 0; i < groups; ++i) {
         const uint32_t smr = gSmmu.va[(0x800 + 4 * i) / 4];
         if (!(smr & 0x80000000u)) {
-            if (freeSlot == 0xffffffffu) freeSlot = i;
+            if (i >= 8u && freeSlot == 0xffffffffu) freeSlot = i;
             continue;
         }
         const uint32_t s2cr = gSmmu.va[(0xc00 + 4 * i) / 4];
@@ -236,6 +310,7 @@ bool smmuInstallCoherentIdentity() {
                 elden_xdci_stats[9] = s2cr;
                 continue;
             }
+            if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
             IOLog("ELDEN_XDCI: conflicting SID 0x40 route smr=%08x s2cr=%08x\n", smr, s2cr);
             stage(-7);
             return false;
@@ -247,79 +322,88 @@ bool smmuInstallCoherentIdentity() {
     }
 
     const uint32_t slot = (exactSidSlot != 0xffffffffu) ? exactSidSlot : freeSlot;
-    if (slot == 0xffffffffu) { stage(-7); return false; }
+    if (slot == 0xffffffffu || (slot != 3u && slot < 8u)) {
+        if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+        stage(-7);
+        return false;
+    }
 
     uint32_t bank = 0xffffffffu;
-    for (unsigned b = banks - 1u; b-- > 0;) {
+    for (unsigned b = banks; b-- > 64u;) {
         if ((used[b / 64] >> (b % 64)) & 1ull) continue;
         if (gSmmu.va[(pages + b) * 1024] & 1u) continue;
+        if (smmuAsidUsed(pages, banks, b, b)) continue;
         bank = b;
         break;
     }
-    if (bank == 0xffffffffu) { stage(-7); return false; }
+    if (bank == 0xffffffffu) {
+        if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+        stage(-7);
+        return false;
+    }
 
-    if (!gSmmuTable) {
-        gSmmuTable = IOBufferMemoryDescriptor::withOptions(
-            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            4096, 4096);
-        if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) { stage(-8); return false; }
+    const uint32_t usbCbar = (1u << 16) | (0xfu << 12) | (3u << 8);
+    if (elden_smmu_usb_route_set_bank &&
+        elden_smmu_usb_route_set_bank(bank, usbCbar, 1u) != 0) {
+        if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+        stage(-7);
+        return false;
     }
-    uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
-    bzero(table, 4096);
-    for (uint64_t i = 2; i < 64; ++i) {
-        table[i] = (i << 30) | (1ull << 10) | (3ull << 8) | (1ull << 6) | 1ull;
+
+    volatile uint32_t *cb = gSmmu.va + (pages + bank) * 1024;
+    cb[kCbSctlr / 4] = 0u;
+    barrier();
+    gSmmu.va[(0x1800 + 4 * bank) / 4] = 1u;
+    gSmmu.va[(0x1000 + 4 * bank) / 4] = usbCbar;
+    cb[kCbTcr2 / 4]      = (oasCode > 5u ? 1u : oasCode) | (7u << 15);
+    cb[kCbTcr / 4]       = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
+    cb[kCbTtbr0 / 4]     = static_cast<uint32_t>(tablePa);
+    cb[kCbTtbr0 / 4 + 1] = static_cast<uint32_t>(tablePa >> 32) | ((bank & 0xffu) << 16);
+    cb[kCbTtbr1 / 4]     = 0;
+    cb[kCbTtbr1 / 4 + 1] = ((bank & 0xffu) << 16);
+    cb[kCbMair0 / 4]     = 0xffu;
+    cb[kCbMair1 / 4]     = 0;
+    cb[kCbFsr / 4]       = cb[kCbFsr / 4];
+    barrier();
+    /* Release BootRoute spin rwlock before bounded TLB sync poll (BootRoute == HW). */
+    if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+    const bool cbSynced = smmuCbTlbSync(cb);
+
+    if (elden_smmu_usb_route_write_lock) elden_smmu_usb_route_write_lock();
+    if (!cbSynced ||
+        (elden_smmu_usb_route_set_slot &&
+         elden_smmu_usb_route_set_slot(slot, 0x80000000u | kSid, bank) != 0)) {
+        gSmmu.va[(0x1000 + 4 * bank) / 4] = 0u;
+        gSmmu.va[(0x1800 + 4 * bank) / 4] = 0u;
+        barrier();
+        if (elden_smmu_usb_route_set_bank) (void)elden_smmu_usb_route_set_bank(bank, 0u, 0u);
+        if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+        stage(-8);
+        return false;
     }
-    for (uintptr_t at = reinterpret_cast<uintptr_t>(table);
-         at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) {
-        __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
-    }
+
+    cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12);
     barrier();
 
     if (gHadPriorSidRoute) {
         gSmmu.va[(0x800 + 4 * slot) / 4] = 0;
         barrier();
     }
-
-    const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
-    volatile uint32_t *cb = gSmmu.va + (pages + bank) * 1024;
-    const uint32_t usbCbar = (1u << 16) | (0xfu << 12) | (3u << 8);
-    if (elden_smmu_usb_route_write_lock) elden_smmu_usb_route_write_lock();
-    if (elden_smmu_usb_route_set_bank) (void)elden_smmu_usb_route_set_bank(bank, usbCbar, 1u);
-    gSmmu.va[(0x1800 + 4 * bank) / 4] = 1u;
-    gSmmu.va[(0x1000 + 4 * bank) / 4] = usbCbar;
-    cb[kCbTcr2 / 4]      = 2u | (7u << 15); // 40-bit IPS
-    cb[kCbTcr / 4]       = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
-    cb[kCbTtbr0 / 4]     = static_cast<uint32_t>(tablePa);
-    cb[kCbTtbr0 / 4 + 1] = static_cast<uint32_t>(tablePa >> 32);
-    cb[kCbTtbr1 / 4]     = 0;
-    cb[kCbTtbr1 / 4 + 1] = 0;
-    cb[kCbMair0 / 4]     = 0xffu;
-    cb[kCbMair1 / 4]     = 0;
-    barrier();
-
-    cb[kCbTlbiAsid / 4] = 0;
-    cb[kCbTlbSync / 4]  = 0;
-    barrier();
-    for (unsigned i = 0; i < 1000u && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);
-
-    cb[kCbFsr / 4]   = cb[kCbFsr / 4];
-    cb[kCbSctlr / 4] = 1u | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12);
-    barrier();
-
     gSmmu.va[(0xc00 + 4 * slot) / 4] = bank;
     barrier();
     gSmmu.va[(0x800 + 4 * slot) / 4] = 0x80000000u | kSid;
     barrier();
-    smmuGlobalTlbSync();
-    if (elden_smmu_usb_route_set_slot) (void)elden_smmu_usb_route_set_slot(slot, 0x80000000u | kSid, bank);
     if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+
+    const bool globSynced = smmuGlobalTlbSync();
 
     gSmmuSlot = slot;
     gSmmuBank = bank;
     gSmmuPages = pages;
     elden_xdci_stats[7] = slot | (bank << 16);
 
-    const bool ok = (cb[kCbSctlr / 4] & 1u) &&
+    const bool ok = globSynced &&
+                    (cb[kCbSctlr / 4] & 1u) &&
                     ((gSmmu.va[(0xc00 + 4 * slot) / 4] & 0xffu) == bank) &&
                     (gSmmu.va[(0x800 + 4 * slot) / 4] == (0x80000000u | kSid));
     if (!ok) { stage(-8); return false; }
@@ -332,31 +416,38 @@ void smmuRestoreForCdc() {
     EldenXdciSmmuGuard guard;
     if (!guard.ready()) return;
 
+    const uint32_t slot = gSmmuSlot;
+    const uint32_t bank = gSmmuBank;
+    volatile uint32_t *cb = (bank != 0xffffffffu) ? (gSmmu.va + (gSmmuPages + bank) * 1024) : nullptr;
+
     if (elden_smmu_usb_route_write_lock) elden_smmu_usb_route_write_lock();
-    gSmmu.va[(0x800 + 4 * gSmmuSlot) / 4] = 0;
+    gSmmu.va[(0x800 + 4 * slot) / 4] = 0;
     barrier();
     if (gHadPriorSidRoute) {
-        gSmmu.va[(0xc00 + 4 * gSmmuSlot) / 4] = gSavedS2cr;
+        gSmmu.va[(0xc00 + 4 * slot) / 4] = gSavedS2cr;
         barrier();
-        gSmmu.va[(0x800 + 4 * gSmmuSlot) / 4] = gSavedSmr;
+        gSmmu.va[(0x800 + 4 * slot) / 4] = gSavedSmr;
         barrier();
     }
-    if (gSmmuBank != 0xffffffffu) {
-        volatile uint32_t *cb = gSmmu.va + (gSmmuPages + gSmmuBank) * 1024;
+    if (elden_smmu_usb_route_set_slot) (void)elden_smmu_usb_route_set_slot(slot, 0u, 0x0300006eu);
+    if (cb) {
         cb[kCbSctlr / 4] = 0;
         barrier();
-        cb[kCbTlbiAsid / 4] = 0;
-        cb[kCbTlbSync / 4]  = 0;
-        barrier();
-        /* G11-USB-COEX: zero high bank CBAR/CBA2R so touch 64-frame SMMU audit never hits -16. */
-        gSmmu.va[(0x1000 + 4 * gSmmuBank) / 4] = 0;
-        gSmmu.va[(0x1800 + 4 * gSmmuBank) / 4] = 0;
-        barrier();
     }
-    smmuGlobalTlbSync();
-    if (elden_smmu_usb_route_set_slot) (void)elden_smmu_usb_route_set_slot(gSmmuSlot, 0u, 0x0300006eu);
-    if (elden_smmu_usb_route_set_bank && gSmmuBank != 0xffffffffu) (void)elden_smmu_usb_route_set_bank(gSmmuBank, 0u, 0u);
     if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+
+    if (cb) (void)smmuCbTlbSync(cb);
+
+    if (bank != 0xffffffffu) {
+        if (elden_smmu_usb_route_write_lock) elden_smmu_usb_route_write_lock();
+        /* G11-USB-COEX: zero high bank CBAR/CBA2R so touch 64-frame SMMU audit never hits -16. */
+        gSmmu.va[(0x1000 + 4 * bank) / 4] = 0;
+        gSmmu.va[(0x1800 + 4 * bank) / 4] = 0;
+        barrier();
+        if (elden_smmu_usb_route_set_bank) (void)elden_smmu_usb_route_set_bank(bank, 0u, 0u);
+        if (elden_smmu_usb_route_write_unlock) elden_smmu_usb_route_write_unlock();
+    }
+    (void)smmuGlobalTlbSync();
     gSmmuSlot = 0xffffffffu;
     gSmmuBank = 0xffffffffu;
 }
@@ -375,17 +466,17 @@ class EldenDwc3Nub : public IOService {
     bool enabled = false;
 
     static void primary(void *) {
-        EldenDwc3Nub *self = gActiveNub;
+        EldenDwc3Nub *self = __atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE);
         elden_xdci_stats[11] = elden_xdci_stats[11] + 1u;
         if (self && self->action) self->action(self->target, self->refcon, self, 0);
     }
     void syncMask() {
-        if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);
+        if (__atomic_load_n(&gActiveNub, __ATOMIC_ACQUIRE) == this) armcpu_spi_mask(kIrq, !enabled);
     }
 public:
     static void route(EldenDwc3Nub *nub) {
         armcpu_spi_mask(kIrq, true);
-        gActiveNub = nub;
+        __atomic_store_n(&gActiveNub, nub, __ATOMIC_RELEASE);
         __asm__ volatile("dmb ish" ::: "memory");
         if (nub) nub->syncMask();
     }
@@ -508,8 +599,23 @@ static EldenDwc3Nub *gDeviceNub = nullptr;
 static EldenDwc3Xdci *gController = nullptr;
 extern "C" void elden_xdci_static_init(void) __asm__("__GLOBAL__sub_I_EldenAppleUsbXdci.cpp");
 
+static void haltDwc3BeforeSmmuRestore() {
+    Region win = {};
+    if (!mapRegion(win, kAppleWindow, 0x1000)) return;
+    const uint32_t dctl = win.va[0x704 / 4];
+    if (dctl & (1u << 31)) {
+        win.va[0x704 / 4] = dctl & ~(1u << 31);
+        barrier();
+    }
+    for (unsigned i = 0; i < 50u; ++i) {
+        if (win.va[0x70c / 4] & (1u << 22)) break; // DSTS.DEVCTRLHLT
+        IOSleep(1);
+    }
+    unmapRegion(win);
+}
+
 static void teardownAndReturnToCdc() {
-    elden_xdci_stats[22] = 2u;
+    __atomic_store_n(&elden_xdci_stats[22], 2u, __ATOMIC_RELEASE);
     IOService::getResourceService()->removeProperty("AppleUSBCableType");
     if (gController) {
         const uint32_t before = elden_xdci_stats[13];
@@ -524,8 +630,9 @@ static void teardownAndReturnToCdc() {
         gDeviceNub = nullptr;
         gController = nullptr;
     }
+    haltDwc3BeforeSmmuRestore();
     smmuRestoreForCdc();
-    elden_xdci_stats[22] = 0u;
+    __atomic_store_n(&elden_xdci_stats[22], 0u, __ATOMIC_RELEASE);
     IOLog("ELDEN_XDCI: rolled back SMMU SID 0x40 & DWC3 ownership to COM13 CDC-ACM\n");
     if (elden_usb_cdc_resume_after_xdci) {
         elden_usb_cdc_resume_after_xdci();
@@ -539,7 +646,7 @@ static void handoffWorker(void *arg, wait_result_t) {
         IOLog("ELDEN_XDCI: persistent mode clamped to %us (no elden-deadline/autoreturn armed)\n", timeoutSec);
     }
     elden_xdci_stats[23] = timeoutSec;
-    elden_xdci_stats[22] = 1u;
+    __atomic_store_n(&elden_xdci_stats[22], 1u, __ATOMIC_RELEASE);
 
     if (!verifyInheritedHardware() || !smmuInstallCoherentIdentity()) {
         teardownAndReturnToCdc();
@@ -633,12 +740,16 @@ extern "C" int elden_usb_xdci_handoff(uint32_t timeout_sec) {
     if (!PE_parse_boot_argn("eusb", eusbMode, sizeof(eusbMode)) || strcmp(eusbMode, "apple") != 0) {
         return -1;
     }
-    if (elden_xdci_stats[22] != 0u) return -2;
+    uint32_t idle = 0u;
+    if (!__atomic_compare_exchange_n(&elden_xdci_stats[22], &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return -2;
+    }
     if (timeout_sec > ELDEN_XDCI_MAX_TIMEOUT_SEC) timeout_sec = ELDEN_XDCI_MAX_TIMEOUT_SEC;
     thread_t th = nullptr;
     if (kernel_thread_start(handoffWorker,
                             reinterpret_cast<void *>(static_cast<uintptr_t>(timeout_sec)),
                             &th) != KERN_SUCCESS) {
+        __atomic_store_n(&elden_xdci_stats[22], 0u, __ATOMIC_RELEASE);
         return -3;
     }
     thread_deallocate(th);

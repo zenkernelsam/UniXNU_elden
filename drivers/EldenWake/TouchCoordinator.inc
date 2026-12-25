@@ -141,21 +141,30 @@ extern "C" int elden_touch_wake_request(uint64_t owner,uint64_t epoch,int asleep
     if(!__atomic_load_n(&c->wake_ready,__ATOMIC_ACQUIRE)||__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE))return -19;
     if(current_thread()==c->wake_thread)return -16; // provider must queue actual power request/resume off this worker
     IOLockLock(c->wake_lock);uint32_t sequence=__atomic_load_n(&c->wake_sequence,__ATOMIC_RELAXED);
-    if(c->wake_busy||sequence!=__atomic_load_n(&c->wake_ack,__ATOMIC_ACQUIRE)||sequence==UINT32_MAX){IOLockUnlock(c->wake_lock);return -16;}
+    const uint32_t acked=__atomic_load_n(&c->wake_ack,__ATOMIC_ACQUIRE);
+    if(c->wake_busy||sequence==UINT32_MAX){IOLockUnlock(c->wake_lock);return -16;}
     if(__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE)||elden_touch_run_state(&run_control)!=EldenTouchRunning){IOLockUnlock(c->wake_lock);return -125;}
-    c->wake_busy=1;c->wake_asleep=(uint32_t)asleep;c->wake_gesture=(uint32_t)gesture;sequence++;
-    __atomic_store_n(&c->wake_sequence,sequence,__ATOMIC_RELEASE);IOLockUnlock(c->wake_lock);wake_signal(c);
-    // Bounded API acknowledgment; actual upload/transport/power results remain
-    // separate. Timeout permanently withdraws this coordinator, never success.
+    c->wake_busy=1;c->wake_asleep=(uint32_t)asleep;c->wake_gesture=(uint32_t)gesture;
+    if(sequence==acked){sequence++;__atomic_store_n(&c->wake_sequence,sequence,__ATOMIC_RELEASE);}
+    IOLockUnlock(c->wake_lock);wake_signal(c);
+    // R8-PWR-03: Bounded API acknowledgment with 3-timeout retry budget before
+    // closing coordinator, preventing a single transient SPI stall from killing touch forever.
     for(unsigned i=0;i<2500;i++){
         if(__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE)||__atomic_load_n(&c->wake_ack,__ATOMIC_ACQUIRE)==sequence){
             int rc=__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE)?wake_closed_result(c):__atomic_load_n(&c->wake_result,__ATOMIC_ACQUIRE);
-            IOLockLock(c->wake_lock);c->wake_busy=0;IOLockUnlock(c->wake_lock);return rc;
+            IOLockLock(c->wake_lock);c->wake_busy=0;c->wake_timeouts=0;IOLockUnlock(c->wake_lock);return rc;
         }
         IOSleep(1); /* GUARDRAIL_ALLOW: bounded sleep/wake API handshake, non-hotpath */
     }
-    __atomic_store_n(&c->wake_error,-110,__ATOMIC_RELEASE);__atomic_store_n(&c->wake_closed,1u,__ATOMIC_RELEASE);wake_signal(c);
-    IOLockLock(c->wake_lock);c->wake_busy=0;IOLockUnlock(c->wake_lock);return -110;
+    IOLockLock(c->wake_lock);
+    const uint32_t timeouts=++c->wake_timeouts;
+    c->wake_busy=0;
+    IOLockUnlock(c->wake_lock);
+    if(timeouts>=3u){
+        __atomic_store_n(&c->wake_error,-110,__ATOMIC_RELEASE);__atomic_store_n(&c->wake_closed,1u,__ATOMIC_RELEASE);
+    }
+    wake_signal(c);
+    return -110;
 }
 extern "C" int elden_touch_wake_status(uint64_t owner,uint64_t epoch,EldenTouchWakeStatus *out){
     Context *c=__atomic_load_n(&wake_touch_active,__ATOMIC_ACQUIRE);if(!c||!out||owner!=c->wake_power.owner||epoch!=c->wake_power.epoch)return -116;

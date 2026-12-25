@@ -61,14 +61,41 @@ int main(void) {
     CHECK(elden_level_step_ext(&st, &ext, grp, 1, 4, &in) == ELDEN_LEVEL_TRAPPING);
     CHECK(elden_level_iopm_warning(st.level) == 100u);
 
+    /* R8-PWR-04: Monotonic 105 C TRAPPING < 108 C SLEEPING (no trip inversion). */
+    in.batt_centi_c = 3500;
+    grp[ELDEN_THERMAL_GROUP_GPU] = 70000;
+    grp[ELDEN_THERMAL_GROUP_CPU_D1] = 105000;
+    in.now_ns = 1500000000ULL;
+    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 5, &in) == ELDEN_LEVEL_TRAPPING);
+    CHECK(!ext.crit_active && !ext.sleeping);
+    CHECK(elden_level_iopm_warning(st.level) == 100u);
+
     /* Sustained 3s critical (SoC >= 108 C) -> SLEEPING (IOPM 110). */
     grp[ELDEN_THERMAL_GROUP_CPU_D1] = 109000;
     in.now_ns = 2000000000ULL;
-    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 5, &in) == ELDEN_LEVEL_TRAPPING);
+    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 6, &in) == ELDEN_LEVEL_TRAPPING);
     in.now_ns = 5500000000ULL;
-    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 6, &in) == ELDEN_LEVEL_SLEEPING);
+    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 7, &in) == ELDEN_LEVEL_SLEEPING);
+    CHECK(ext.sleeping == 1u);
     CHECK(elden_level_iopm_warning(st.level) == 110u);
 
-    printf("PASS Elden thermal level: %u checks, SM8750 TSENS + multi-source fusion + IOPM gating\n", checks);
+    /* R8-PWR-01: TSENS stall (>=3 identical sample counts) MUST fail-closed and hold SLEEPING/IOPM 110. */
+    for (unsigned stall = 0; stall < 5; ++stall) {
+        in.now_ns += 1000000000ULL;
+        CHECK(elden_level_step_ext(&st, &ext, grp, 1, 7, &in) == ELDEN_LEVEL_SLEEPING);
+        CHECK(ext.sleeping == 1u);
+        CHECK(elden_level_iopm_warning(st.level) == 110u);
+    }
+    CHECK(st.stale >= 3u);
+
+    /* Fresh cool TSENS (< 100 C) + cool battery (< 48 C) exits SLEEPING cleanly. */
+    grp[ELDEN_THERMAL_GROUP_CPU_D1] = 65000;
+    in.batt_centi_c = 3600;
+    in.now_ns += 1000000000ULL;
+    CHECK(elden_level_step_ext(&st, &ext, grp, 1, 8, &in) == ELDEN_LEVEL_NOMINAL);
+    CHECK(ext.sleeping == 0u);
+    CHECK(elden_level_iopm_warning(st.level) == 0u);
+
+    printf("PASS Elden thermal level: %u checks, SM8750 TSENS + R8-PWR-01 fail-closed + R8-PWR-04 monotonic trips\n", checks);
     return 0;
 }

@@ -111,6 +111,8 @@ static inline void elden_edge_note_gpu_render_slot(struct elden_gpu_render_slot 
     struct elden_gpu_render_slot *s = &slots[idx];
     uint32_t seq = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
     __atomic_store_n(&s->seq, seq + 1U, __ATOMIC_RELEASE);
+    /* R2-CPU-06: Full fence prevents payload stores from hoisting ahead of odd seq on ARM64. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     s->tid = tid;
     s->tg_id = tg_id;
     s->expire_abs = now_abs + lease_abs;
@@ -129,14 +131,21 @@ static inline bool elden_edge_gpu_render_active(const struct elden_gpu_render_sl
     for (unsigned attempt = 0; attempt < 2U; ++attempt) {
         const uint32_t s0 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1U) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
             continue;
         }
         const uint64_t slot_tid = s->tid;
         const uint64_t expire = s->expire_abs;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint32_t s1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
         if (s0 == s1) {
             return (slot_tid == tid) && (now_abs <= expire);
         }
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
     }
     return false;
 }

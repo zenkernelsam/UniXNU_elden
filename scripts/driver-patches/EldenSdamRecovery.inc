@@ -128,6 +128,8 @@ extern "C" {
   int vnode_put(void *);
   struct elden_vfsstatfs *vfs_statfs(void *);
   int vfs_unmountbyfsid(void *,int,void *);
+  int elden_gpu_quiesce_for_reboot(uint32_t timeout_us) __attribute__((weak_import));
+  uint32_t armcpu_spi_park_to_boot(void) __attribute__((weak_import));
 }
 static int eldenUnmountMountPath(const char *path,const char *expectFs,bool writableOnly){
   void *ctx=vfs_context_kernel();if(!ctx)return 22;
@@ -147,7 +149,18 @@ static int eldenUnmountMountPath(const char *path,const char *expectFs,bool writ
   return lastErr;
 }
 static void eldenShutdownPersistentData(void){
-  static const char *const overlays[]={"/System/Library/xpc","/usr/libexec","/usr/sbin","/System/Library/CoreServices"};
+  /* R8-PWR-02: Unmount Wave 30e UI + LaunchDaemons + core bindfs overlays deepest-first before /private/var APFS. */
+  static const char *const overlays[]={
+    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/7570.iPadOS_17_Background-834w-1112h@2x~ipad.ca",
+    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper/7570.iPadOS_17_Floating-834w-1112h@2x~ipad.ca",
+    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-834w-1112h@2x~ipad.wallpaper",
+    "/System/Library/PrivateFrameworks/CMCapture.framework",
+    "/System/Library/LaunchDaemons",
+    "/System/Library/xpc",
+    "/usr/libexec",
+    "/usr/sbin",
+    "/System/Library/CoreServices"
+  };
   for(unsigned i=0;i<sizeof(overlays)/sizeof(overlays[0]);i++)(void)eldenUnmountMountPath(overlays[i],"bindfs",false);
   int derr=eldenUnmountMountPath("/private/var","apfs",true);
   if(derr){char line[128];snprintf(line,sizeof(line),"\nELDEN_DATA UNMOUNT_WARN path=/private/var err=%d\n",derr);eldenSdamLog(line);}
@@ -164,12 +177,19 @@ static void eldenQuiesceUserspace(void){
       psignal(initp,15);
       (void)proc_rele(initp);
       eldenSdamLog("\nELDEN_RPC QUIESCE init=SIGTERM\n");
+      /* R8-PWR-02: Give launchd a bounded 200ms window to stop respawning daemons before teardown. */
+      IOSleep(200);
     }
   }
 }
 static void eldenRecoveryShutdown(void){
   __atomic_store_n(&gEldenRpcHoldLogs,0,__ATOMIC_RELEASE);
   eldenQuiesceUserspace();
+  /* R8-PWR-02: Drain & fence GPU strictly BEFORE UFS/APFS shutdown and reboot. */
+  if(elden_gpu_quiesce_for_reboot){
+    int grc=elden_gpu_quiesce_for_reboot(2000000u);
+    char gline[128];snprintf(gline,sizeof(gline),"\nELDEN_GPU RPC quiesce rc=%d\n",grc);eldenSdamLog(gline);
+  }
   if(elden_wcn_request_stop){
     int stopped=elden_wcn_request_stop();
     eldenSdamLog(stopped?"\nELDEN_WCN RPC stop=1; radio/UART stopped, boot-shared votes retained\n":
@@ -217,6 +237,8 @@ static void eldenRecoveryShutdown(void){
 #if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE
   if(storeMode()==2)eldenShutdownPersistentData();
 #endif
+  /* R8-PWR-02: Park retargeted peripheral SPIs back to boot CPU before platform reset. */
+  if(armcpu_spi_park_to_boot)(void)armcpu_spi_park_to_boot();
   int error=reboot_kernel(rebootFlags,nullptr);
   char line[100];snprintf(line,sizeof(line),"\nELDEN_RPC reboot_kernel returned %d; no second request\n",error);eldenSdamLog(line);
   thread_terminate(current_thread());

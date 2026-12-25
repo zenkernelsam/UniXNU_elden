@@ -276,8 +276,9 @@ struct Routed {
   bool group[2] = {};          // the group's S2CR was written
 };
 
-// G9-01: RAII serializer & post-write BootRoute publisher so ELDEN_TOUCH_DMA full
-// Apps SMMU snapshots never race with or reject PianoVideo's high bank/slot writes.
+// G9-01 + G13A: RAII serializer & BootRoute publisher so ELDEN_TOUCH_DMA full
+// Apps SMMU snapshots never race with or reject PianoVideo's high bank/slot writes,
+// and spin rwlock is never held across 100 ms TLB sync polls.
 template <class O>
 struct VideoRouteWriteGuard {
   const Plan &p;
@@ -285,29 +286,40 @@ struct VideoRouteWriteGuard {
   bool locked = false;
   bool syncOnExit = false;
   VideoRouteWriteGuard(const Plan &plan, O &o) : p(plan), ops(o) {
-    if (&elden_smmu_video_route_write_lock != nullptr) {
+    relock();
+  }
+  void relock() {
+    if (!locked && &elden_smmu_video_route_write_lock != nullptr) {
       elden_smmu_video_route_write_lock();
       locked = true;
     }
   }
-  ~VideoRouteWriteGuard() {
-    if (syncOnExit) {
-      if (&elden_smmu_video_route_set_bank != nullptr && p.bank < 83u) {
-        (void)elden_smmu_video_route_set_bank(
-            p.bank, ops.rd(kSmmu + cbarOffset(p.bank)), ops.rd(kSmmu + cba2rOffset(p.bank)));
-      }
-      if (&elden_smmu_video_route_set_slot != nullptr) {
-        for (unsigned k = 0; k < 2u; ++k) {
-          if (p.group[k] < 128u) {
-            (void)elden_smmu_video_route_set_slot(
-                k, p.group[k], ops.rd(kSmmu + smrOffset(p.group[k])), ops.rd(kSmmu + s2crOffset(p.group[k])));
-          }
+  void syncFromHw() {
+    if (&elden_smmu_video_route_set_bank != nullptr && p.bank < 83u) {
+      (void)elden_smmu_video_route_set_bank(
+          p.bank, ops.rd(kSmmu + cbarOffset(p.bank)), ops.rd(kSmmu + cba2rOffset(p.bank)));
+    }
+    if (&elden_smmu_video_route_set_slot != nullptr) {
+      for (unsigned k = 0; k < 2u; ++k) {
+        if (p.group[k] < 128u) {
+          (void)elden_smmu_video_route_set_slot(
+              k, p.group[k], ops.rd(kSmmu + smrOffset(p.group[k])), ops.rd(kSmmu + s2crOffset(p.group[k])));
         }
       }
     }
+  }
+  void unlock() {
     if (locked && &elden_smmu_video_route_write_unlock != nullptr) {
       elden_smmu_video_route_write_unlock();
+      locked = false;
     }
+  }
+  ~VideoRouteWriteGuard() {
+    if (syncOnExit) {
+      if (!locked) relock();
+      syncFromHw();
+    }
+    unlock();
   }
 };
 
@@ -357,13 +369,17 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfff) || (tablePa + kTablePages * 4096 - 1) >> kPaBits[p.pasize])
     return "the table is not aligned or exceeds the output size";
+  VideoRouteWriteGuard<O> routeGuard(p, ops);
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;
   if (!conflict) conflict = owners(p, ops, before);
-  ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx (no cross-kext lock)", conflict ? conflict : "clear", p.bank,
+  ops.hw.note("smmu: V3 recheck %s bank %u ASID %u owners %016llx", conflict ? conflict : "clear", p.bank,
               p.asid, (unsigned long long)before);
   if (conflict) return conflict;
-  VideoRouteWriteGuard<O> routeGuard(p, ops);
+  if (&elden_smmu_video_route_set_bank != nullptr &&
+      elden_smmu_video_route_set_bank(p.bank, kCbarStage1, kCba2rVa64) != 0) {
+    return "BootRoute refused video bank reservation";
+  }
   routeGuard.syncOnExit = true;
   const uint32_t cb = p.cb();
   done.bank = true;
@@ -385,7 +401,11 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
               unsigned((fsr & kFsrFaults) != 0));
   if (fsr & kFsrSs) ops.wr(kSmmu + cb + kResume, 1, "smmu bank RESUME: terminate a stalled transaction");
   if (fsr & kFsrFaults) ops.wr(kSmmu + cb + kFsr, fsr & kFsrFaults, "smmu bank FSR: stale faults cleared");
-  if (!tlbSync(ops, cb)) return "the bank's TLB sync did not finish";
+  routeGuard.syncFromHw();
+  routeGuard.unlock();
+  const bool bankSynced = tlbSync(ops, cb);
+  routeGuard.relock();
+  if (!bankSynced) return "the bank's TLB sync did not finish";
   ops.wr(kSmmu + cb + kSctlr, kSctlrVideo, "smmu bank SCTLR: M TRE AFE CFRE, optional ASIDPNE");
   bool ok = true;
   auto check = [&](const char *word, uint32_t off, uint32_t want, uint32_t mask = 0xffffffffu) {
@@ -410,11 +430,14 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   ops.hw.note("smmu: owners before-routes %016llx->%016llx ASID %u result %u", (unsigned long long)before,
               (unsigned long long)after, p.asid, unsigned(!conflict && before == after));
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
-  // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
+  // Recheck the selected groups immediately before publishing. Reserve in BootRoute before HW write.
   for (unsigned k = 0; k < 2; ++k) {
     const unsigned g = p.group[k];
     if (ops.rd(kSmmu + smrOffset(g)) != p.smrFound[k] || ops.rd(kSmmu + s2crOffset(g)) != p.s2crFound[k])
       return "a selected group changed during bank apply";
+    if (&elden_smmu_video_route_set_slot != nullptr &&
+        elden_smmu_video_route_set_slot(k, g, 0x80000000u | kStreams[k], p.bank) != 0)
+      return "BootRoute refused video stream slot reservation";
   }
   for (unsigned k = 0; k < 2; ++k) {
     const unsigned g = p.group[k];
@@ -431,6 +454,9 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
     if (!verify(ops, "SMR", kSmmu + smrOffset(g), 0x80000000u | kStreams[k], 0xffffffffu))
       return "a stream's SMR does not read back";
   }
+  routeGuard.syncFromHw();
+  routeGuard.syncOnExit = false;
+  routeGuard.unlock();
   if (!globalSync(ops)) return "the global TLB sync did not finish";
   return nullptr;
 }
@@ -488,7 +514,11 @@ bool teardown(const Plan &p, O &ops, Routed &done)
     const uint32_t cb = p.cb();
     ops.wr(kSmmu + cb + kSctlr, 0, "smmu release SCTLR: translation off");
     if (!verify(ops, "release-SCTLR", kSmmu + cb + kSctlr, 0, kSctlrM)) return false;
-    if (!tlbSync(ops, cb)) return false;
+    routeGuard.syncFromHw();
+    routeGuard.unlock();
+    const bool bankSynced = tlbSync(ops, cb);
+    routeGuard.relock();
+    if (!bankSynced) return false;
     const bool restore = cbarRestorable(p.cbarFound, p.idr0) && p.cba2rFound == kCba2rVa64;
     if (restore) {
       ops.wr(kSmmu + cbarOffset(p.bank), p.cbarFound, "smmu release CBAR: supported as found");
@@ -501,6 +531,9 @@ bool teardown(const Plan &p, O &ops, Routed &done)
                 p.cbarFound, unsigned(!restore), unsigned(legal));
     if (!legal) return false;
   }
+  routeGuard.syncFromHw();
+  routeGuard.syncOnExit = false;
+  routeGuard.unlock();
   if (!globalSync(ops)) return false;
   for (unsigned k = 0; k < 2; ++k)
     if (done.group[k] && (ops.rd(kSmmu + smrOffset(p.group[k])) & 0x80000000u)) return false;

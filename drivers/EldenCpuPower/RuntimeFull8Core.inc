@@ -15,8 +15,9 @@ static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr
         !elden_recovery_armed() || native_owner_data_status || !elden_init_exec_accepted ||
         !elden_recovery_rpc_ready() || elden_recovery_deadline_remaining() < 15) return false;
     int temperature = 0; uint32_t e = 0, cycle = 0;
+    /* R8-PWR-04: Align continuous DVFS battery cutoff with elden_batt_trips[0] (43.0 C MODERATE). */
     if (!elden_battery_temperature_get(&temperature, &e, &cycle) || !e || !cycle ||
-        temperature < 500 || temperature > 4000 || (expectedEpoch && expectedEpoch != e)) return false;
+        temperature < 500 || temperature > 4300 || (expectedEpoch && expectedEpoch != e)) return false;
     if (epoch) *epoch = e;
     return true;
 }
@@ -81,6 +82,9 @@ static void governorFull8Worker(void) {
         /* Safe Android / PianoThermal normal-scene caps: Silver 2745.6 MHz, Prime 3072.0 MHz, bootCeiling=false */
         unsigned soffCap = 1;
         PE_parse_boot_argn("elden-screenoff-cap", &soffCap, sizeof(soffCap));
+        /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
+        govPeakKhz[0] = govPeakKhz[1] = 0u;
+        govMinKhz[0] = govMinKhz[1] = 0u;
         const elden_cpufreq::Config config = {{2745600, 3072000}, false, soffCap != 0, true};
         bool initialized = false;
         {

@@ -634,6 +634,13 @@ static void leaseCloseTests() {
   CHECK(stream::leaseRecoverable(hfi,hfi,0x06000001,false,false,0,false,0));
   CHECK(stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,0,false,0));
   CHECK(stream::leaseRecoverable(hfi,hfi,0x06000004,false,false,0,false,0));
+  // R4-VPU-04: mid-stream DRC/drain/settings/buffer rejection on a healthy core is also recoverable
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x06000006,false,false,0,false,0));
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x06000007,false,false,0,false,0));
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x01000009,false,false,0,false,0));
+  CHECK(stream::leaseRecoverable(hfi,hfi,0x0100000c,false,false,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000007,false,true,0,false,0));
+  CHECK(!stream::leaseRecoverable(hfi,hfi,0x0100000c,false,false,1,false,0));
   CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,true,false,0,false,0));
   CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,true,0,false,0));
   CHECK(!stream::leaseRecoverable(hfi,hfi,0x06000002,false,false,2,false,0));

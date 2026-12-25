@@ -269,7 +269,9 @@ struct SurfaceSlot {
     uint64_t            frameBytes;
     uint32_t            mappedPages;
     uint64_t            lastUsed;
+    uint32_t            pinCount;
     uint8_t             prepMode;
+    bool                retirePending;
     bool                occupied;
 };
 
@@ -605,6 +607,11 @@ static __attribute__((noinline)) void releaseSlotLocked(DirectRuntime &rt, uint3
     if (slot >= elden_dpu_smmu::kSlots) return;
     SurfaceSlot &sl = rt.slots[slot];
     if (!sl.occupied) return;
+    /* R4-DSP-01: Never free cpuAlias/memory while a thread outside rt.lock is cleaning cache. */
+    if (sl.pinCount != 0u) {
+        sl.retirePending = true;
+        return;
+    }
 
     (void)elden_dpu_smmu::unmapSlotAndInvalidate(rt.smmu, slot, sl.mappedPages);
     if (sl.cpuAlias) {
@@ -629,8 +636,18 @@ static __attribute__((noinline)) void releaseSlotLocked(DirectRuntime &rt, uint3
     sl.mappedPages = 0u;
     sl.lastUsed = 0ull;
     sl.prepMode = kPrepNone;
+    sl.retirePending = false;
     sl.occupied = false;
     rt.prevReleased++;
+}
+
+static inline void unpinSlotLocked(DirectRuntime &rt, uint32_t slot) {
+    if (slot >= elden_dpu_smmu::kSlots) return;
+    SurfaceSlot &sl = rt.slots[slot];
+    if (sl.pinCount > 0u) --sl.pinCount;
+    if (sl.pinCount == 0u && sl.retirePending) {
+        releaseSlotLocked(rt, slot);
+    }
 }
 
 static __attribute__((noinline)) void releaseAllSlotsLocked(DirectRuntime &rt) {
@@ -704,7 +721,7 @@ static __attribute__((noinline)) uint8_t prepareSurfaceMemory(IOMemoryDescriptor
 static inline int32_t findSlotLocked(DirectRuntime &rt, OSObject *surface, IOMemoryDescriptor *memory, uint64_t frameBytes) {
     for (uint32_t i = 0u; i < elden_dpu_smmu::kSlots; ++i) {
         SurfaceSlot &sl = rt.slots[i];
-        if (sl.occupied && sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes) {
+        if (sl.occupied && !sl.retirePending && sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes) {
             sl.lastUsed = ++rt.lruClock;
             return static_cast<int32_t>(i);
         }
@@ -712,11 +729,12 @@ static inline int32_t findSlotLocked(DirectRuntime &rt, OSObject *surface, IOMem
     return -1;
 }
 
-// Pick free slot first, else least-recently-used slot != shownSlot.
+// Pick free slot first, else least-recently-used slot != shownSlot and not pinned.
 static inline int32_t pickVictimSlotLocked(const DirectRuntime &rt) {
     int32_t pick = -1;
     for (uint32_t i = 0u; i < elden_dpu_smmu::kSlots; ++i) {
         if (static_cast<int32_t>(i) == rt.shownSlot) continue;
+        if (rt.slots[i].pinCount != 0u || rt.slots[i].retirePending) continue;
         if (!rt.slots[i].occupied) return static_cast<int32_t>(i);
         if (pick < 0 || (rt.lruClock - rt.slots[i].lastUsed) > (rt.lruClock - rt.slots[pick].lastUsed)) {
             pick = static_cast<int32_t>(i);
@@ -983,44 +1001,52 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
     const uint64_t frameBytes = static_cast<uint64_t>(height) * stride;
     const uint32_t wantStride = static_cast<uint32_t>(stride);
 
-    // 2. Find cached IOVA window or allocate LRU victim (never evicting shownSlot)
+    // 2. Find cached IOVA window or prepare/map/clean outside rt.lock (R4-DSP-01)
+    auto completePrepared = [&](uint8_t prep, IOMemoryMap *alias) {
+        if (alias) alias->release();
+        if (prep == kPrepShared) memory->complete(kIODirectionNone);
+        else if (prep == kPrepReadOnly) memory->complete(kIODirectionOut);
+    };
+
     int32_t slot = findSlotLocked(rt, surface, memory, frameBytes);
     if (slot >= 0) {
         rt.cacheHits++;
-        SurfaceSlot &sl = rt.slots[slot];
-        if (sl.aliasVa) {
-            elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(sl.aliasVa),
-                                            static_cast<size_t>(sl.frameBytes));
+        const uint32_t uSlot = static_cast<uint32_t>(slot);
+        SurfaceSlot &sl = rt.slots[uSlot];
+        const uintptr_t va = sl.aliasVa;
+        const uint64_t cleanBytes = sl.frameBytes;
+        sl.pinCount++;
+        IOLockUnlock(rt.lock);
+        if (va) {
+            elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(va),
+                                            static_cast<size_t>(cleanBytes));
         }
-    } else {
-        slot = pickVictimSlotLocked(rt);
-        if (slot < 0) {
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "no_slot");
-            logFallback("no_slot");
+        IOLockLock(rt.lock);
+        const bool stillValid = isActive() && sl.occupied && !sl.retirePending &&
+                                sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes;
+        unpinSlotLocked(rt, uSlot);
+        if (!stillValid) {
+            logFallback("interrupted_hit");
             IOLockUnlock(rt.lock);
             return false;
         }
-        const uint32_t uSlot = static_cast<uint32_t>(slot);
-        releaseSlotLocked(rt, uSlot);
-
+    } else {
+        IOLockUnlock(rt.lock);
         const uint8_t prep = prepareSurfaceMemory(memory);
         if (prep == kPrepNone) {
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "prep_failed");
+            IOLockLock(rt.lock);
+            if (isActive() && rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "prep_failed");
             logFallback("prep_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
 
         IOMemoryMap *alias = memory->map(kIOMapAnywhere | kIOMapReadOnly);
-        uint32_t mappedPages = 0u;
-        const char *why = nullptr;
-        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < frameBytes ||
-            !elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, frameBytes, &mappedPages, &why)) {
-            if (alias) alias->release();
-            if (prep == kPrepShared) memory->complete(kIODirectionNone);
-            else memory->complete(kIODirectionOut);
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, why ? why : "map_failed");
-            logFallback(why ? why : "map_failed");
+        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < frameBytes) {
+            completePrepared(prep, alias);
+            IOLockLock(rt.lock);
+            if (isActive() && rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "map_failed");
+            logFallback("map_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
@@ -1029,18 +1055,52 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(aliasVa),
                                         static_cast<size_t>(frameBytes));
 
-        surface->retain();
-        memory->retain();
-        SurfaceSlot &sl = rt.slots[uSlot];
-        sl.surface     = surface;
-        sl.memory      = memory;
-        sl.cpuAlias    = alias;
-        sl.aliasVa     = aliasVa;
-        sl.frameBytes  = frameBytes;
-        sl.mappedPages = mappedPages;
-        sl.lastUsed    = ++rt.lruClock;
-        sl.prepMode    = prep;
-        sl.occupied    = true;
+        IOLockLock(rt.lock);
+        if (!isActive()) {
+            IOLockUnlock(rt.lock);
+            completePrepared(prep, alias);
+            return false;
+        }
+        slot = findSlotLocked(rt, surface, memory, frameBytes);
+        if (slot >= 0) {
+            completePrepared(prep, alias);
+        } else {
+            slot = pickVictimSlotLocked(rt);
+            if (slot < 0) {
+                if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "no_slot");
+                logFallback("no_slot");
+                IOLockUnlock(rt.lock);
+                completePrepared(prep, alias);
+                return false;
+            }
+            const uint32_t uSlot = static_cast<uint32_t>(slot);
+            releaseSlotLocked(rt, uSlot);
+
+            uint32_t mappedPages = 0u;
+            const char *why = nullptr;
+            if (!elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, frameBytes, &mappedPages, &why)) {
+                if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, why ? why : "map_failed");
+                logFallback(why ? why : "map_failed");
+                IOLockUnlock(rt.lock);
+                completePrepared(prep, alias);
+                return false;
+            }
+
+            surface->retain();
+            memory->retain();
+            SurfaceSlot &sl = rt.slots[uSlot];
+            sl.surface       = surface;
+            sl.memory        = memory;
+            sl.cpuAlias      = alias;
+            sl.aliasVa       = aliasVa;
+            sl.frameBytes    = frameBytes;
+            sl.mappedPages   = mappedPages;
+            sl.lastUsed      = ++rt.lruClock;
+            sl.pinCount      = 0u;
+            sl.prepMode      = prep;
+            sl.retirePending = false;
+            sl.occupied      = true;
+        }
     }
 
     // 3. Program VIG0/VIG1 SRC0_ADDR (+ YSTRIDE0 when changed) and trigger CTL0_FLUSH
@@ -1113,57 +1173,97 @@ static __attribute__((noinline)) bool tryDirectUbwcScanout(OSObject *surface,
         IOLockUnlock(rt.lock);
         return false;
     }
+    auto completePrepared = [&](uint8_t prep, IOMemoryMap *alias) {
+        if (alias) alias->release();
+        if (prep == kPrepShared) memory->complete(kIODirectionNone);
+        else if (prep == kPrepReadOnly) memory->complete(kIODirectionOut);
+    };
+
     const uint64_t totalBytes = pixelOffset + static_cast<uint64_t>(height) * rowBytes;
     int32_t slot = findSlotLocked(rt, surface, memory, totalBytes);
     if (slot >= 0) {
         rt.cacheHits++;
-        SurfaceSlot &sl = rt.slots[slot];
-        if (sl.aliasVa) {
-            elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(sl.aliasVa),
-                                            static_cast<size_t>(sl.frameBytes));
+        const uint32_t uSlot = static_cast<uint32_t>(slot);
+        SurfaceSlot &sl = rt.slots[uSlot];
+        const uintptr_t va = sl.aliasVa;
+        const uint64_t cleanBytes = sl.frameBytes;
+        sl.pinCount++;
+        IOLockUnlock(rt.lock);
+        if (va) {
+            elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(va),
+                                            static_cast<size_t>(cleanBytes));
         }
-    } else {
-        slot = pickVictimSlotLocked(rt);
-        if (slot < 0) {
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "ubwc_no_slot");
+        IOLockLock(rt.lock);
+        const bool stillValid = isActive() && rt.ubwcOptIn && sl.occupied && !sl.retirePending &&
+                                sl.surface == surface && sl.memory == memory && sl.frameBytes == totalBytes;
+        unpinSlotLocked(rt, uSlot);
+        if (!stillValid) {
             IOLockUnlock(rt.lock);
             return false;
         }
-        const uint32_t uSlot = static_cast<uint32_t>(slot);
-        releaseSlotLocked(rt, uSlot);
+    } else {
+        IOLockUnlock(rt.lock);
         const uint8_t prep = prepareSurfaceMemory(memory);
         if (prep == kPrepNone) {
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "ubwc_prep_failed");
+            IOLockLock(rt.lock);
+            if (isActive() && rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "ubwc_prep_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
         IOMemoryMap *alias = memory->map(kIOMapAnywhere | kIOMapReadOnly);
-        uint32_t mappedPages = 0u;
-        const char *why = nullptr;
-        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < totalBytes ||
-            !elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, totalBytes, &mappedPages, &why)) {
-            if (alias) alias->release();
-            if (prep == kPrepShared) memory->complete(kIODirectionNone);
-            else memory->complete(kIODirectionOut);
-            if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, why ? why : "ubwc_map_failed");
+        if (!alias || alias->getVirtualAddress() == 0 || alias->getLength() < totalBytes) {
+            completePrepared(prep, alias);
+            IOLockLock(rt.lock);
+            if (isActive() && rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "ubwc_map_failed");
             IOLockUnlock(rt.lock);
             return false;
         }
         const uintptr_t aliasVa = static_cast<uintptr_t>(alias->getVirtualAddress());
         elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(aliasVa),
                                         static_cast<size_t>(totalBytes));
-        surface->retain();
-        memory->retain();
-        SurfaceSlot &sl = rt.slots[uSlot];
-        sl.surface     = surface;
-        sl.memory      = memory;
-        sl.cpuAlias    = alias;
-        sl.aliasVa     = aliasVa;
-        sl.frameBytes  = totalBytes;
-        sl.mappedPages = mappedPages;
-        sl.lastUsed    = ++rt.lruClock;
-        sl.prepMode    = prep;
-        sl.occupied    = true;
+
+        IOLockLock(rt.lock);
+        if (!isActive() || !rt.ubwcOptIn) {
+            IOLockUnlock(rt.lock);
+            completePrepared(prep, alias);
+            return false;
+        }
+        slot = findSlotLocked(rt, surface, memory, totalBytes);
+        if (slot >= 0) {
+            completePrepared(prep, alias);
+        } else {
+            slot = pickVictimSlotLocked(rt);
+            if (slot < 0) {
+                if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, "ubwc_no_slot");
+                IOLockUnlock(rt.lock);
+                completePrepared(prep, alias);
+                return false;
+            }
+            const uint32_t uSlot = static_cast<uint32_t>(slot);
+            releaseSlotLocked(rt, uSlot);
+            uint32_t mappedPages = 0u;
+            const char *why = nullptr;
+            if (!elden_dpu_smmu::mapSlotFromDescriptor(rt.smmu, uSlot, memory, totalBytes, &mappedPages, &why)) {
+                if (rt.shownSlot >= 0) (void)revertToSplashLocked(rt, why ? why : "ubwc_map_failed");
+                IOLockUnlock(rt.lock);
+                completePrepared(prep, alias);
+                return false;
+            }
+            surface->retain();
+            memory->retain();
+            SurfaceSlot &sl = rt.slots[uSlot];
+            sl.surface       = surface;
+            sl.memory        = memory;
+            sl.cpuAlias      = alias;
+            sl.aliasVa       = aliasVa;
+            sl.frameBytes    = totalBytes;
+            sl.mappedPages   = mappedPages;
+            sl.lastUsed      = ++rt.lruClock;
+            sl.pinCount      = 0u;
+            sl.prepMode      = prep;
+            sl.retirePending = false;
+            sl.occupied      = true;
+        }
     }
 
     const uint32_t flagsIova = elden_dpu_smmu::slotIova(static_cast<uint32_t>(slot));

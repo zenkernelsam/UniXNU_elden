@@ -150,10 +150,12 @@ static inline void confirm(Control *c){
     uint64_t at=now(c);if(at<c->nextRead)return;
     if(at>c->pendingDeadline){
         if(c->tolerateTransient&&!c->pendingRestore){
+            /* R2-CPU-01: Never adopt unconfirmed pendingTarget or fabricate confirmation count on timeout. */
             unsigned d=c->pendingDomain;
-            uint32_t adopted=c->observed<c->perf.domain[d].count?c->observed:c->pendingTarget;
-            cpufreq::governorSet(&c->governor,d,adopted,at);c->requested[d]=adopted;
-            ++c->confirmations;c->nextDomain=1u-d;
+            if(c->observed<c->perf.domain[d].count){
+                cpufreq::governorSet(&c->governor,d,c->observed,at);c->requested[d]=c->observed;
+            }
+            c->nextDomain=1u-d;
             c->nextSet[d]=at+cpufreq::ticks(c->perf.channel.io.hz,200);
             if(c->stopping)restoreNext(c);else c->phase=Running;
             return;
@@ -171,10 +173,14 @@ static inline void confirm(Control *c){
             recordTransient(c,d,c->pendingTarget,r);
             if(c->pendingRestore){
                 if(now(c)<c->pendingDeadline)return;
-                c->dirty[d]=false;++c->restoreConfirmed;restoreNext(c);return;
+                /* R2-CPU-01: Do NOT fabricate restoreConfirmed on unconfirmed restore timeout; hold fail-closed. */
+                fail(c,ConfirmationTimeout,r);c->phase=Held;return;
             }
-            cpufreq::governorSet(&c->governor,d,c->pendingTarget,now(c));c->requested[d]=c->pendingTarget;
-            ++c->confirmations;c->nextDomain=1u-d;
+            /* R2-CPU-01: Keep last confirmed governor level; never adopt unconfirmed pendingTarget. */
+            if(c->observed<c->perf.domain[d].count){
+                cpufreq::governorSet(&c->governor,d,c->observed,now(c));c->requested[d]=c->observed;
+            }
+            c->nextDomain=1u-d;
             c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
             if(c->stopping)restoreNext(c);else c->phase=Running;
             return;
@@ -186,7 +192,8 @@ static inline void confirm(Control *c){
         if(c->tolerateTransient&&!c->pendingRestore){
             unsigned d=c->pendingDomain;
             cpufreq::governorSet(&c->governor,d,index,now(c));c->requested[d]=index;
-            ++c->confirmations;c->nextDomain=1u-d;
+            if(index==c->pendingTarget)++c->confirmations;
+            c->nextDomain=1u-d;
             c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
             if(c->stopping)restoreNext(c);else c->phase=Running;
             return;
@@ -201,7 +208,7 @@ static inline void confirm(Control *c){
         if(c->tolerateTransient&&!c->pendingRestore){
             unsigned d=c->pendingDomain;
             cpufreq::governorSet(&c->governor,d,index,now(c));c->requested[d]=index;
-            ++c->confirmations;c->nextDomain=1u-d;
+            c->nextDomain=1u-d;
             c->nextSet[d]=now(c)+cpufreq::ticks(c->perf.channel.io.hz,200);
             if(c->stopping)restoreNext(c);else c->phase=Running;
             return;

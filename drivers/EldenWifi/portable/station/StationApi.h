@@ -62,6 +62,7 @@ void elden_wifi_station_set_phy(uint32_t phy);
 void elden_wifi_station_phy_info(uint32_t *kind,uint32_t *mode,uint32_t *width_mhz,uint32_t *center_freq);
 void elden_wifi_station_set_perf_flags(uint32_t flags);
 void elden_wifi_station_perf_counters(struct EldenWifiPerfStats *out);
+int elden_wifi_station_program_ring_msi(uint64_t msi_addr,uint32_t ce_vector,uint32_t dp_vector);
 #ifdef __cplusplus
 }
 #endif

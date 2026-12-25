@@ -1533,6 +1533,23 @@ const OSSymbol *ArmCpu::getCPUName (void)
   return cpuName;
 }
 
+// R6-CORE-01: IRQ-disabled atomic spinlock serializing GICD RMW (IGROUPR/ICFGR/IROUTER/ISENABLER)
+// and gSpi[]/gSpiUsed updates across attach, mask, retarget, and shutdown park.
+static volatile uint32_t gEldenGicdLock = 0U;
+static inline boolean_t eldenGicdLockAcquire (void)
+{
+  const boolean_t prev = ml_set_interrupts_enabled (FALSE);
+  while (__atomic_exchange_n (&gEldenGicdLock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+    __asm__ volatile ("yield" ::: "memory");
+  }
+  return prev;
+}
+static inline void eldenGicdLockRelease (boolean_t prev)
+{
+  __atomic_store_n (&gEldenGicdLock, 0U, __ATOMIC_RELEASE);
+  (void)ml_set_interrupts_enabled (prev);
+}
+
 // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
 extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
                                        uint32_t *readback, uint64_t *router)
@@ -1540,14 +1557,15 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+  const boolean_t irqPrev = eldenGicdLockAcquire ();
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   for (uint32_t slot = 0; slot < used; slot++) {
-    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
+    if (gSpi[slot].id == intid) { eldenGicdLockRelease (irqPrev); return kIOReturnExclusiveAccess; }
   }
-  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+  if (used >= ARMCPU_SPI_SLOTS) { eldenGicdLockRelease (irqPrev); return kIOReturnNoResources; }
   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
-  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
+  if (!waitClear (gDist, 0, 1U << 31)) { eldenGicdLockRelease (irqPrev); return kIOReturnTimeout; }
   write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
   *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
@@ -1563,6 +1581,7 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
   }
   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
+  eldenGicdLockRelease (irqPrev);
   return kIOReturnSuccess;
 }
 
@@ -1580,14 +1599,16 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
   if (gDist == 0 || intid < 32) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
   if (intid >= interrupts) { return kIOReturnNotReady; }
+  const boolean_t irqPrev = eldenGicdLockAcquire ();
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   bool found = false;
   for (uint32_t slot = 0; slot < used; slot++) {
-    if (gSpi[slot].id == intid) { found = true; }
+    if (gSpi[slot].id == intid) { found = true; break; }
   }
-  if (!found) { return kIOReturnNotFound; }
+  if (!found) { eldenGicdLockRelease (irqPrev); return kIOReturnNotFound; }
   write32 (gDist, (masked ? 0x180 : 0x100) + (intid / 32) * 4, 1U << (intid % 32));
   __asm__ volatile ("dsb sy" ::: "memory");
+  eldenGicdLockRelease (irqPrev);
   return kIOReturnSuccess;
 }
 
@@ -1612,6 +1633,7 @@ extern "C" uint32_t armcpu_spi_retarget_pcores (void)
     }
   }
   if (targetCount == 0U) { return 0; }
+  const boolean_t irqPrev = eldenGicdLockAcquire ();
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   uint32_t moved = 0;
   for (uint32_t slot = 0; slot < used; ++slot) {
@@ -1627,12 +1649,14 @@ extern "C" uint32_t armcpu_spi_retarget_pcores (void)
   gSpiRetargeted = moved;
   armcpu_spi_target_mask = mask;
   armcpu_spi_retargeted = moved;
+  eldenGicdLockRelease (irqPrev);
   return moved;
 }
 
 extern "C" uint32_t armcpu_spi_park_to_boot (void)
 {
   if (gDist == 0 || armcpu_gic_ready == 0) { return 0; }
+  const boolean_t irqPrev = eldenGicdLockAcquire ();
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
   uint32_t parked = 0;
   for (uint32_t slot = 0; slot < used; ++slot) {
@@ -1645,5 +1669,6 @@ extern "C" uint32_t armcpu_spi_park_to_boot (void)
   __asm__ volatile ("dsb sy" ::: "memory");
   armcpu_spi_target_mask = 1U;
   armcpu_spi_retargeted = 0U;
+  eldenGicdLockRelease (irqPrev);
   return parked;
 }

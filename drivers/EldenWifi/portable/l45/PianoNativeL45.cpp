@@ -33,6 +33,7 @@ extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 #include "../station/StationApi.h"
 #include "EldenWifiAspm.h"
 #include "EldenWifiDeepPs.h"
+#include "EldenWifiPollAdapt.h"
 
 /* Isolate PianoWifi's QRTR symbols from EldenPower/EldenMotion's QcomQrtr. */
 #define qcom_qrtr_init         elden_pw_qrtr_init
@@ -87,9 +88,20 @@ bool g_chip_dead;
 bool g_wake_asserted;
 static constexpr uint32_t kEldenWifiDeepPsDefault = 3u; /* Default ON (Wave 47-Sprint 10, +0 B boot-args); 0=OFF kill-switch, 1=DTIM, 2=+MHI M2, 3=+PCIe0 L1SS */
 static constexpr uint32_t kEldenWifiDeepDtimDefault = 3u;
+static constexpr uint32_t kEldenLenovoAmssBytes = 6959168u;
+static constexpr uint32_t kEldenBannedOplusAmssBytes = 6840384u;
+static constexpr uint32_t kEldenWifiMsiDefault = 1u;
+static constexpr uint32_t kEldenWifiPollAdaptDefault = 1u;
 uint32_t g_deep_ps_mode = kEldenWifiDeepPsDefault;
 uint32_t g_deep_ps_dtim = kEldenWifiDeepDtimDefault;
 bool g_deep_ps_allow_m2;
+uint32_t g_wifi_msi_en = kEldenWifiMsiDefault;
+uint32_t g_wifi_poll_adapt_en = kEldenWifiPollAdaptDefault;
+uint32_t g_wifi_irq_mode = 0u;
+uint32_t g_wifi_irq_vectors = 0u;
+uint64_t g_wifi_msi_events = 0u;
+bool g_wifi_last_busy = false;
+eldenwifi::PollAdaptState g_poll_adapt;
 eldenwifi::MhiWakeState g_mhi_wake;
 eldenwifi::L1ssState g_l1ss;
 uint32_t g_l1ss_root_cap;
@@ -191,7 +203,10 @@ static inline void chip_select_window(uint32_t address)
 
 static uint32_t chip_read(void *, uint32_t address)
 {
-    if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
+    /* R1-WIFI-05: Refuse BAR0 read while waking or on wake timeout (never touch BAR0 in M2). */
+    if (g_mhi_wake.released || g_mhi_wake.inM2) {
+        if (g_mhi_wake.waking || !mhi_ensure_awake()) return 0xffffffffu;
+    }
     if (address < kChipWindowStart) return bar_rd(nullptr, address);
     chip_select_window(address);
     return bar_rd(nullptr, kChipWindowStart + (address & kChipWindowRange));
@@ -199,7 +214,10 @@ static uint32_t chip_read(void *, uint32_t address)
 
 static void chip_write(void *, uint32_t address, uint32_t value)
 {
-    if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
+    /* R1-WIFI-05: Refuse BAR0 write while waking or on wake timeout (never touch BAR0 in M2). */
+    if (g_mhi_wake.released || g_mhi_wake.inM2) {
+        if (g_mhi_wake.waking || !mhi_ensure_awake()) return;
+    }
     if (address < kChipWindowStart) {
         bar_wr(nullptr, address, value);
         return;
@@ -268,8 +286,9 @@ static bool wlfw_find(uint32_t *node, uint32_t *port)
 
 static int qrtr_send_cb(void *, const uint8_t *packet, uint32_t length)
 {
+    /* R1-WIFI-05: Never submit IPCR TX while waking or still in M2. */
     if (g_mhi_wake.released || g_mhi_wake.inM2) {
-        if (!mhi_ensure_awake()) return -1;
+        if (g_mhi_wake.waking || !mhi_ensure_awake()) return -1;
     }
     const MhiIo io = mhi_io();
     for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
@@ -326,8 +345,10 @@ static unsigned pump_mhi(bool &stop)
             }
         });
     if (seen) {
-        if (g_mhi_wake.released || g_mhi_wake.inM2) (void)mhi_ensure_awake();
-        ipcrPostRx(g_ipcr, io);
+        /* R1-WIFI-05: Only ring IPCR RX doorbell when awake (never recursively during M2 wake). */
+        if (!g_mhi_wake.waking && ((!g_mhi_wake.released && !g_mhi_wake.inM2) || mhi_ensure_awake())) {
+            ipcrPostRx(g_ipcr, io);
+        }
     }
     qcom_qrtr_poll(&g_router);
     if (!g_mhi_wake.inM2 || g_wake_asserted || seen) {
@@ -570,6 +591,14 @@ static int run_level4_and_level5()
         l45_log(3, "ELDEN_PIANO_L45 amss.bin missing/short bytes=%llu", (unsigned long long)amss_bytes);
         return -2;
     }
+    /* Sprint 13A FW Gate: strictly reject OnePlus 6,840,384 B AMSS; enforce Lenovo TB322FC 6,959,168 B. */
+    if (amss_bytes == kEldenBannedOplusAmssBytes) {
+        l45_log(3, "ELDEN_PIANO_L45 REFUSED banned OnePlus amss.bin bytes=%llu (expected Lenovo %u)",
+                (unsigned long long)amss_bytes, kEldenLenovoAmssBytes);
+        return -22;
+    }
+    l45_log(4, "ELDEN_PIANO_L45 amss.bin bytes=%llu lenovo_tb322fc=%u",
+            (unsigned long long)amss_bytes, (amss_bytes == kEldenLenovoAmssBytes) ? 1u : 0u);
     FwLayout layout;
     const uint8_t *magic2 = amss + kMhiSblBytes;
     if (!firmwareLayoutFromMagic(magic2, (uint32_t)amss_bytes, kMhiSblBytes, layout)) {
@@ -786,13 +815,41 @@ void nw_wifi_set_platform(const struct lx_platform *plat)
     g_plat = plat;
 }
 
-void nw_wifi_irq_mode(int) {}
-void nw_wifi_irq_pending(uint32_t) {}
+void nw_wifi_irq_mode(int on)
+{
+    g_wifi_irq_mode = on ? 1u : 0u;
+}
+
+void nw_wifi_irq_pending(uint32_t mask)
+{
+    if (mask) {
+        g_wifi_irq_vectors |= mask;
+        ++g_wifi_msi_events;
+        eldenwifi::pollAdaptNoteActivity(g_poll_adapt, now_ms());
+    }
+}
+
 void nw_wifi_poll(void) {}
+
+unsigned elden_wifi_poll_wait_us(unsigned max_ms)
+{
+    const uint64_t t = now_ms();
+    const int scr_off = (&elden_screen_off_state != nullptr)
+        ? (int)(__atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) : 0;
+    const bool scanning = (g_port_status.scans > g_port_status.completed);
+    uint32_t us = eldenwifi::pollAdaptNextUs(
+        g_poll_adapt, t, g_wifi_last_busy, scanning, scr_off != 0);
+    const uint32_t max_us = max_ms ? (max_ms * 1000u) : 20000u;
+    if (us > max_us) us = max_us;
+    return us;
+}
 
 unsigned nw_wifi_wait_ms(unsigned max_ms)
 {
-    return max_ms > 5u ? 5u : max_ms;
+    const unsigned us = elden_wifi_poll_wait_us(max_ms);
+    unsigned ms = (us + 999u) / 1000u;
+    if (ms == 0u) ms = 1u;
+    return (max_ms && ms > max_ms) ? max_ms : ms;
 }
 
 void nw_wifi_set_events(const struct nw_wifi_events *ev)
@@ -1139,6 +1196,28 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
         return rc;
     }
     g_portable_ready = true;
+    uint32_t msi_en = kEldenWifiMsiDefault;
+    uint32_t poll_adapt_en = kEldenWifiPollAdaptDefault;
+    if (&PE_parse_boot_argn != nullptr) {
+        (void)PE_parse_boot_argn("elden-wifi-msi", &msi_en, sizeof(msi_en));
+        (void)PE_parse_boot_argn("elden-wifi-poll-adapt", &poll_adapt_en, sizeof(poll_adapt_en));
+    }
+    g_wifi_msi_en = msi_en ? 1u : 0u;
+    g_wifi_poll_adapt_en = poll_adapt_en ? 1u : 0u;
+    g_wifi_irq_mode = 0u;
+    g_wifi_irq_vectors = 0u;
+    g_wifi_msi_events = 0u;
+    g_wifi_last_busy = false;
+    eldenwifi::pollAdaptReset(g_poll_adapt, now_ms(), g_wifi_poll_adapt_en != 0u);
+    if (g_wifi_msi_en && g_board.msi_target) {
+        uint32_t msi_lo = 0u, msi_hi = 0u, msi_data = 0u;
+        if (g_board.msi_target(&msi_lo, &msi_hi, &msi_data) == 0 && (msi_lo || msi_hi)) {
+            const uint64_t msi_addr = ((uint64_t)msi_hi << 32) | (uint64_t)msi_lo;
+            const int mrc = elden_wifi_station_program_ring_msi(msi_addr, 3u, 8u);
+            l45_log(4, "ELDEN_WIFI_MSI ring_program rc=%d addr=%#llx ce_vec=3 dp_vec=8 adapt=%u",
+                    mrc, (unsigned long long)msi_addr, g_wifi_poll_adapt_en);
+        }
+    }
     uint32_t ps_mode = 1u;
     uint32_t ps_idle_ms = 200u;
     if (&PE_parse_boot_argn != nullptr) {
@@ -1216,7 +1295,9 @@ int nw_wifi_step(void)
     const uint64_t t = now_ms();
     const int busy = elden_wifi_portable_tick(&g_consumer_tag, t, &g_port_status);
     const bool dp_active = (busy > 0);
+    g_wifi_last_busy = (dp_active || mhi_ev != 0u);
     if (dp_active) g_last_dp_busy_ms = t;
+    if (g_wifi_last_busy) eldenwifi::pollAdaptNoteActivity(g_poll_adapt, t);
     if (nw_wifi_stats.stage < 4) {
         struct nw_wifi_status station = {};
         elden_wifi_station_status(&station);
@@ -1288,6 +1369,12 @@ int nw_wifi_step(void)
                     g_mhi_wake.blocked, g_mhi_wake.wakes, g_mhi_wake.lastWakeMs, g_mhi_wake.maxWakeMs,
                     g_l1ss.applied, g_l1ss.blocked, g_l1ss.enabledBits);
         }
+        l45_log(4, "ELDEN_WIFI_IRQ_STAT msi_en=%u irq_mode=%u vec=%x msi_ev=%llu adapt=%u last_us=%u b=%llu w=%llu c=%llu i=%llu so=%llu",
+                g_wifi_msi_en, g_wifi_irq_mode, g_wifi_irq_vectors, (unsigned long long)g_wifi_msi_events,
+                g_poll_adapt.enabled, g_poll_adapt.lastUs,
+                (unsigned long long)g_poll_adapt.burstHits, (unsigned long long)g_poll_adapt.warmHits,
+                (unsigned long long)g_poll_adapt.coolHits, (unsigned long long)g_poll_adapt.idleHits,
+                (unsigned long long)g_poll_adapt.screenOffHits);
     }
     return (dp_active || mhi_ev) ? 1 : 0;
 }

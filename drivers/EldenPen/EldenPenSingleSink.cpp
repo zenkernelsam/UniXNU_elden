@@ -13,6 +13,8 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 
+static volatile uint32_t sinkSpin;
+static volatile uint32_t sinkInFlight;
 static EldenPenSingleSinkFn activeSink;
 static void *activeSinkContext;
 static EldenPenNativeRoute route;
@@ -26,24 +28,49 @@ static uint32_t firstPacketLogged;
 static uint32_t firstCoordLogged;
 static uint32_t firstBtnLogged;
 
+static inline void sinkLockAcquire() {
+    while (__atomic_exchange_n(&sinkSpin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#endif
+    }
+}
+
+static inline void sinkLockRelease() {
+    __atomic_store_n(&sinkSpin, 0u, __ATOMIC_RELEASE);
+}
+
 static uint64_t nowUs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000;
 }
 
+/* R3-TCH-06: Atomically publish (fn, context) as a single pair under sinkSpin
+ * and drain any in-flight callback before returning on unbind/rebind (zero torn pair / UAF). */
 extern "C" void elden_pen_set_sink(EldenPenSingleSinkFn fn, void *context) {
-    __atomic_store_n(&activeSinkContext, context, __ATOMIC_RELEASE);
-    __atomic_store_n(&activeSink, fn, __ATOMIC_RELEASE);
+    sinkLockAcquire();
+    activeSink = fn;
+    activeSinkContext = context;
+    sinkLockRelease();
+    for (unsigned i = 0; i < 5000u && __atomic_load_n(&sinkInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IODelay(10);
+    }
 }
 
 static int sendPen(void *, const EldenPenFrame *f) {
-    EldenPenSingleSinkFn fn = __atomic_load_n(&activeSink, __ATOMIC_ACQUIRE);
+    sinkLockAcquire();
+    EldenPenSingleSinkFn fn = activeSink;
+    void *ctx = activeSinkContext;
+    if (fn) __atomic_add_fetch(&sinkInFlight, 1u, __ATOMIC_ACQ_REL);
+    sinkLockRelease();
     if (!fn) return int(kIOReturnNotReady);
-    void *ctx = __atomic_load_n(&activeSinkContext, __ATOMIC_ACQUIRE);
     uint64_t packed = 0ULL;
     int rc = elden_pen_pack_single_digitizer(f, limits.max_pressure, &packed);
-    if (rc) return rc;
+    if (rc) {
+        __atomic_sub_fetch(&sinkInFlight, 1u, __ATOMIC_ACQ_REL);
+        return rc;
+    }
     if (proMode) {
         const uint32_t prev_dt = proState.double_tap_events;
         const uint32_t prev_sq = proState.squeeze_events;
@@ -72,7 +99,9 @@ static int sendPen(void *, const EldenPenFrame *f) {
             }
         }
     }
-    return fn(ctx, packed);
+    rc = fn(ctx, packed);
+    __atomic_sub_fetch(&sinkInFlight, 1u, __ATOMIC_ACQ_REL);
+    return rc;
 }
 
 static int released() {

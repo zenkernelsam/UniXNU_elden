@@ -373,6 +373,10 @@ extern "C" int elden_wcn_stop_requested(void){
 }
 extern "C" int elden_wcn_request_stop(void){
     unsigned state=elden_wcn_run_stop(&run_control);
+#if defined(ELDEN_BT_NATIVE_BUILD)
+    /* R1-BT-06: Wake elden_bt_host_run immediately instead of waiting up to 250ms in clk-gate sleep. */
+    elden_bt_host_kick();
+#endif
     // UART live/acquire leases are now closed. The existing executor observes
     // this at its next operation; only that executor resets BT_EN and releases
     // UART. A timeout/held result still lets the established platform reset run.

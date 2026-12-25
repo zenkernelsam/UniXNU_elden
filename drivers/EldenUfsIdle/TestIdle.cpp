@@ -15,8 +15,8 @@ struct IO {
     bool wake(){assert(!activeFlag&&!reg[0x18/4]&&reg[0x24/4]==1);wakes++;return wakeGood;}
 };
 int main(){unsigned cases=0;
-    assert((EldenAh8Control::timer&1023)*10==5000&&((EldenAh8Control::timer>>10)&7)==1);
-    {IO io;EldenAh8Control s;assert(s.start(io)==0&&s.phase==s.Enabled&&io.activeFlag&&io.reg[0x18/4]==0x5f4&&io.reg[0x24/4]==0x61);
+    assert(EldenAh8Control::timer==0xc96&&(EldenAh8Control::timer&1023)==150&&((EldenAh8Control::timer>>10)&7)==3);
+    {IO io;EldenAh8Control s;assert(s.start(io)==0&&s.phase==s.Enabled&&io.activeFlag&&io.reg[0x18/4]==0xc96&&io.reg[0x24/4]==0x61);
      assert(io.log.size()==3&&io.log[0].first==0xfc&&io.log[1].first==0x24&&io.log[2].first==0x18);
      unsigned writes=io.writes;assert(s.start(io)==0&&io.writes==writes);assert(s.stop(io)==0&&s.phase==s.Restored&&!io.activeFlag&&io.wakes==1&&io.reg[0xfc/4]==0xa5000000);cases++;}
     for(unsigned field:{0u,0xe4u,0xc0u,0x30u,0x58u,0x78u,0x60u,0x20u,0x24u,0x18u}){
@@ -31,7 +31,9 @@ int main(){unsigned cases=0;
     }
     for(unsigned fail=1;fail<=3;fail++){
         IO io;EldenAh8Control s;assert(s.start(io)==0);io.dropWrite=io.writes+fail;
-        assert(s.stop(io)<0&&s.phase==s.Held);if(fail<3)assert(!io.wakes);cases++;
+        assert(s.stop(io)<0&&s.phase==s.Held);if(fail<3)assert(!io.wakes);
+        /* R2-UFS-07: repeated stop on terminal Held error must fail fast (not -1). */
+        io.available=false;assert(s.stop(io)==-static_cast<int>(s.error)&&s.stop(io)<-1);cases++;
     }
     {IO io;EldenAh8Control s;assert(s.start(io)==0);io.available=false;unsigned writes=io.writes;assert(s.stop(io)==-1&&io.writes==writes&&io.activeFlag);cases++;}
     {IO io;EldenAh8Control s;assert(s.start(io)==0);io.wakeGood=false;assert(s.stop(io)==-10&&s.phase==s.Held&&(io.reg[0xfc/4]&0x3c)==0x3c);cases++;}

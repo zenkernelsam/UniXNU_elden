@@ -20,9 +20,17 @@ extern "C" void native_adreno_close_gate(){++closes;}
 extern "C" int native_adreno_quiesce_for_reboot(uint32_t n){CHECK(n&&n<=2000000);++drains;return drainResult;}
 extern "C" void elden_gpu_framebuffer_block_for_reboot(){++frameBlocks;}
 static void IOLog(const char*,...){}
+static unsigned idleInit,dcvsInit,llccInit,idleWakes,irqStops,oobAcq,oobRel;
+static void eldenGpuIdleVotesInit(){++idleInit;}
+static void eldenGpuDcvsTuneInit(){++dcvsInit;}
+static void eldenGpuLlccInit(){++llccInit;}
+static void elden_gpu_idle_votes_wake(){++idleWakes;}
+static int acquireOobGpu(){++oobAcq;return 1;}
+static void releaseOobGpu(){++oobRel;}
+static void eldenGpuIrqStop(bool){++irqStops;}
 static int start(){++starts;if(cancelInside)CHECK(elden_gpu_quiesce_for_reboot(1000)==kIOReturnBusy);return startResult;}
 #include "ActualRuntimeEntries.inc"
-static void reset(){delete context;context=nullptr;route=rpc=true;failAllocation=cancelInside=false;startResult=drainResult=0;starts=drains=closes=frameBlocks=0;runtimeState=EldenGpuIdle;runtimeStage=runtimeResult=stopRequested=0;targetHz=startDeadline=0;}
+static void reset(){delete context;context=nullptr;route=rpc=true;failAllocation=cancelInside=false;startResult=drainResult=0;starts=drains=closes=frameBlocks=0;idleInit=dcvsInit=llccInit=idleWakes=irqStops=oobAcq=oobRel=0;runtimeState=EldenGpuIdle;runtimeStage=runtimeResult=stopRequested=0;targetHz=startDeadline=0;}
 int main(){
  reset();CHECK(elden_gpu_start(0)==kIOReturnNotReady&&!starts&&!context);
  reset();CHECK(elden_gpu_start(1100000001)==kIOReturnNotReady&&!starts);

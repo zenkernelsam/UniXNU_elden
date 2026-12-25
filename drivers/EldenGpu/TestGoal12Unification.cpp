@@ -18,6 +18,8 @@
 
 #include "EldenGpuDcvsPolicy.h"
 #include "BootRoute.h"
+#include "EldenWifiDeepPs.h"
+#include "EldenSchedEdge6Plus2.h"
 
 /* Minimal host shims for NativeAdrenoPhysPageIndex.h */
 #define IONewData(T, n) (static_cast<T *>(calloc((n), sizeof(T))))
@@ -117,15 +119,19 @@ static void test_dcvs_policy(void) {
 
 static void test_boot_route_usb_guards(void) {
     elden_smmu_usb_route_write_lock();
-    /* Boot slots 0..6 and touch slot 7 MUST be rejected */
+    /* Boot slots 0,1,2,4,5,6 and touch slot 7 MUST be rejected; slot 3 is exact ABL USB SID 0x40 */
     for (uint32_t s = 0; s <= 7; ++s) {
+        if (s == 3u) continue;
         assert(elden_smmu_usb_route_set_slot(s, 0x80000040u, 70u) == -22);
     }
-    /* Boot banks 0..6 in s2cr MUST be rejected */
-    for (uint32_t b = 0; b <= 6; ++b) {
+    /* Boot banks 0..6 and early banks 7..63 in s2cr MUST be rejected for USB */
+    for (uint32_t b = 0; b <= 63; ++b) {
         assert(elden_smmu_usb_route_set_slot(20u, 0x80000040u, b) == -22);
     }
-    /* Valid USB slot >= 8 & bank >= 7 && < 83 accepted */
+    /* Exact ABL USB slot 3 with high bank 70 accepted, and restore to ABL baseline s2cr=3 accepted */
+    assert(elden_smmu_usb_route_set_slot(3u, 0x80000040u, 70u) == 0);
+    assert(elden_smmu_usb_route_set_slot(3u, 0x80000040u, 3u) == 0);
+    /* Valid dynamic USB slot >= 8 & high bank >= 64 && < 83 accepted */
     assert(elden_smmu_usb_route_set_slot(20u, 0x80000040u, 70u) == 0);
     /* Cleanup */
     assert(elden_smmu_usb_route_set_slot(20u, 0u, 0x0300006eu) == 0);
@@ -352,6 +358,69 @@ static void test_rotate_present_concurrency_h33c(void) {
     printf("[PASS] test_rotate_present_concurrency_h33c\n");
 }
 
+static void test_sprint13d_wifi_and_sched_contracts(void) {
+    /* R1-WIFI-05: Nested mhiDeepPsEnsureAwake() while waking==1 MUST return false (never report awake in M2). */
+    eldenwifi::MhiWakeState ws = {};
+    ws.released = 1u;
+    ws.inM2 = 1u;
+    ws.waking = 1u;
+    eldenwifi::MhiWakeIo emptyIo = {};
+    assert(!eldenwifi::mhiDeepPsEnsureAwake(ws, emptyIo, 100u));
+    assert(ws.waking == 1u && ws.inM2 == 1u && ws.wakes == 0u);
+
+    /* Successful wake from M2 transitions to M0 cleanly. */
+    ws.waking = 0u;
+    struct WakeModel {
+        uint32_t devWakeOn = 0;
+        uint32_t polls = 0;
+        bool nestedSawNotAwake = false;
+        eldenwifi::MhiWakeState *st = nullptr;
+        eldenwifi::MhiWakeIo *io = nullptr;
+    } wm;
+    wm.st = &ws;
+    eldenwifi::MhiWakeIo wakeIo = {
+        &wm,
+        [](void *c, bool on) -> bool { if (on) ++static_cast<WakeModel *>(c)->devWakeOn; return true; },
+        nullptr,
+        [](void *c) -> uint32_t {
+            auto *m = static_cast<WakeModel *>(c);
+            return (++m->polls >= 2u) ? eldenwifi::kMhiDeepPsStateM0 : eldenwifi::kMhiDeepPsStateM2;
+        },
+        [](void *) -> bool { return false; },
+        [](void *c) -> uint64_t { return static_cast<WakeModel *>(c)->polls; },
+        [](void *, unsigned) {},
+        [](void *c) {
+            auto *m = static_cast<WakeModel *>(c);
+            /* Simulate reentrant call from drainEvents while still waking -> must refuse! */
+            if (!eldenwifi::mhiDeepPsEnsureAwake(*m->st, *m->io, 10u)) m->nestedSawNotAwake = true;
+        },
+    };
+    wm.io = &wakeIo;
+    assert(eldenwifi::mhiDeepPsEnsureAwake(ws, wakeIo, 50u));
+    assert(wm.devWakeOn == 1u && wm.nestedSawNotAwake && ws.wakes == 1u && ws.inM2 == 0u && ws.released == 0u);
+
+    /* R2-CPU-06: EldenSchedEdge6Plus2 real seqlock slot publish/read/expiry + odd-seq rejection. */
+    struct elden_gpu_render_slot slots[ELDEN_EDGE_GPU_LEASE_SLOTS];
+    memset(slots, 0, sizeof(slots));
+    const uint64_t tid = 0x12345ULL;
+    const uint64_t nowAbs = 100000ULL;
+    elden_edge_note_gpu_render_slot(slots, tid, 7ULL, nowAbs, 5000ULL);
+    assert(elden_edge_gpu_render_active(slots, tid, nowAbs + 4999ULL));
+    assert(elden_edge_gpu_render_active(slots, tid, nowAbs + 5000ULL));
+    assert(!elden_edge_gpu_render_active(slots, tid, nowAbs + 5001ULL));
+    assert(!elden_edge_gpu_render_active(slots, tid + 1ULL, nowAbs));
+    /* Odd seq (writer in progress) must safely return false without spinning forever. */
+    const uint32_t idx = static_cast<uint32_t>((tid ^ (tid >> 6)) & (ELDEN_EDGE_GPU_LEASE_SLOTS - 1U));
+    slots[idx].seq |= 1U;
+    assert(!elden_edge_gpu_render_active(slots, tid, nowAbs));
+    /* Role classification + Prime core selection */
+    assert(elden_edge_classify_role(true, false, 31, 47) == EldenPrimeRoleRender);
+    assert(elden_edge_preferred_prime_cpu(EldenPrimeRoleRender, true) == ELDEN_EDGE_PRIME_PRIMARY_CPU);
+    assert(elden_edge_preferred_prime_cpu(EldenPrimeRoleCritical, true) == ELDEN_EDGE_PRIME_SECONDARY_CPU);
+
+    printf("[PASS] test_sprint13d_wifi_and_sched_contracts\n");
+}
+
 int main(void) {
     test_dcvs_policy();
     test_boot_route_usb_guards();
@@ -360,6 +429,7 @@ int main(void) {
     test_rot_ring_and_touch_saturation_and_restart_fsm();
     test_redteam_h33b_contracts();
     test_rotate_present_concurrency_h33c();
-    printf("ALL GOAL 12 + H33c PRE-SILICON HARDENING UBSAN HOST UNIT TESTS PASSED (7/7)\n");
+    test_sprint13d_wifi_and_sched_contracts();
+    printf("ALL GOAL 12 + H33c + SPRINT 13D PRE-SILICON HARDENING UBSAN HOST UNIT TESTS PASSED (8/8)\n");
     return 0;
 }

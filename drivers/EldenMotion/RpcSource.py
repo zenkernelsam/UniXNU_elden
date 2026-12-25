@@ -44,28 +44,43 @@ def derive():
     int (*complete_cookie)(void *context,uint64_t wire_ctx);''','actual lifetime/cookie provider contract')
     patch('RpcPrivate.h','    volatile int32_t response_value;',
           '''    volatile int32_t response_value;
-    struct {uint64_t ctx;int32_t value;} reply[8];
-    volatile uint32_t reply_head,reply_tail,reply_overflow;''','coherent bounded reply mailbox')
+    struct {uint64_t ctx;int32_t value;} reply[16];
+    volatile uint32_t reply_head,reply_tail,reply_overflow,reply_dropped;''','coherent bounded 16-slot lockless SPSC reply mailbox')
     start=out['RpcCore.c'].index('void elden_sensor_rpc_core_receive(')
     end=out['RpcCore.c'].index('\n/* ---- one invoke ---- */',start)
     original=out['RpcCore.c'][start:end]
     patch('RpcCore.c',original,'''void elden_sensor_rpc_core_receive(SsrCore *c,const uint8_t *data,uint32_t length)
 {
     if(!c||!data||length<12||length>64)return;
-    /* Sole original DSP callback is the producer. Release head commits the
-     * ctx/value pair together; the worker never reads mixed responses. */
+    /* Sole original DSP callback is the producer (16-slot lock-free SPSC ring,
+     * aligned with QcomQshSensors SensorsRpc.c). Release head commits ctx/value together. */
     uint32_t head=__atomic_load_n(&c->reply_head,__ATOMIC_RELAXED),tail=__atomic_load_n(&c->reply_tail,__ATOMIC_ACQUIRE);
-    if(head-tail>=8){__atomic_store_n(&c->reply_overflow,1u,__ATOMIC_RELEASE);return;}
-    c->reply[head%8].ctx=get64(data);c->reply[head%8].value=(int32_t)get32(data+8);
-    __atomic_store_n(&c->reply_head,head+1,__ATOMIC_RELEASE);
+    if(head-tail>=16u){
+        __atomic_fetch_add(&c->reply_dropped,1u,__ATOMIC_RELAXED);
+        __atomic_store_n(&c->reply_overflow,1u,__ATOMIC_RELEASE);
+        return;
+    }
+    c->reply[head&15u].ctx=get64(data);c->reply[head&15u].value=(int32_t)get32(data+8);
+    __atomic_store_n(&c->reply_head,head+1u,__ATOMIC_RELEASE);
 }
-''','replace split-atomic ctx/status with coherent reply ledger')
+''','replace split-atomic ctx/status with 16-slot lockless SPSC reply ledger')
     patch('RpcCore.c','    c->next_id = c->next_id >= 255 ? 1 : c->next_id + 1;\n    const uint64_t ctx = (uint64_t)c->next_id << 8 | SSR_PD_SENSORS;',
           '''    if(!c->ops->live(CTX))return InvokeLink;
     uint64_t ctx=0;
     if(c->ops->reserve_cookie(CTX,&ctx)||!ctx||(ctx&15)!=SSR_PD_SENSORS||!(ctx>>4))return InvokeRefused;''',
           'real transport cookie reservation instead of reused donor counter')
-    patch('RpcCore.c','    uint32_t seen = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);','    uint32_t seen = __atomic_load_n(&c->reply_tail, __ATOMIC_RELAXED);','worker reply ledger cursor')
+    patch('RpcCore.c','    uint32_t seen = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);',
+          '''    /* Pre-invoke stale SPSC drain (QcomQshSensors SensorsRpc.c:232-240):
+     * advance tail past any unclaimed stray entries prior to sending a new request. */
+    uint32_t seen = __atomic_load_n(&c->reply_tail, __ATOMIC_RELAXED);
+    {
+        const uint32_t pre_head = __atomic_load_n(&c->reply_head, __ATOMIC_ACQUIRE);
+        while (seen != pre_head) {
+            seen++;
+            c->stray++;
+        }
+        __atomic_store_n(&c->reply_tail, seen, __ATOMIC_RELEASE);
+    }''','worker reply ledger cursor with pre-invoke stale drain')
     patch('RpcCore.c','''        const uint32_t responses = __atomic_load_n(&c->responses, __ATOMIC_ACQUIRE);
         if (responses != seen) {
             seen = responses;
@@ -78,7 +93,7 @@ def derive():
         }''','''        if(!c->ops->live(CTX)||__atomic_load_n(&c->reply_overflow,__ATOMIC_ACQUIRE))return InvokeLink;
         const uint32_t head=__atomic_load_n(&c->reply_head,__ATOMIC_ACQUIRE);
         if(head!=seen){
-            uint64_t actual=c->reply[seen%8].ctx;int32_t result=c->reply[seen%8].value;
+            uint64_t actual=c->reply[seen&15u].ctx;int32_t result=c->reply[seen&15u].value;
             seen++;__atomic_store_n(&c->reply_tail,seen,__ATOMIC_RELEASE);
             if(actual==ctx){
                 if(c->ops->complete_cookie(CTX,ctx))return InvokeLink;

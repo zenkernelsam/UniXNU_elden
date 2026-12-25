@@ -7,14 +7,21 @@ from PrdtSource import header,function
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--cxx',required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     out=a.output.resolve();out.mkdir(parents=True,exist_ok=False);(out/'EldenUfsPrdtAlgorithm.h').write_bytes(header())
-    reference=function((DRIVER/'upstream/RootCommands.h').read_text(),'static unsigned hostBuildPrds (')
+    reference=function((DRIVER/'upstream/RootCommands.h').read_text(),'static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32_t *table)\n{')
     fixture='''#include <stdint.h>
 namespace reference {
 struct UfsPrd{uint64_t addr;uint32_t bytes;};
 static constexpr unsigned kMaxPrds=64,kXferMax=1U<<20,kPrdMax=256U<<10;
 static bool gZeroCopy=true;static uint64_t(*map)(const void*);
 static uint64_t hostDmaAddress(const void*p){return map(p);}
-'''+reference+'\n}\n'
+'''+reference+'''
+static unsigned hostBuildPrds(const void *buffer, uint64_t bytes, UfsPrd *prd){
+  uint32_t table[kMaxPrds*4]={};
+  unsigned count=hostBuildPrdsToTable(buffer,bytes,table);
+  for(unsigned i=0;i<count;++i){prd[i].addr=uint64_t(table[4*i])|(uint64_t(table[4*i+1])<<32);prd[i].bytes=table[4*i+3]+1U;}
+  return count;
+}
+}\n'''
     (out/'ReferencePrdt.h').write_text(fixture,encoding='utf-8')
     exe=out/'queue-test';cmd=[a.cxx,'-std=c++17','-O1','-g','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer','-I',str(out),'-I',str(DRIVER),*[str(DRIVER/n) for n in ('TestQueue.cpp','QueueCore.cpp','DmaPlan.cpp')],'-o',str(exe)]
     if sys.platform.startswith('linux'):cmd[1:1]=['-fno-pie','-no-pie']

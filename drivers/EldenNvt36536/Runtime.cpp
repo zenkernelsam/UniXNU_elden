@@ -214,13 +214,16 @@ static void dt2w_signal_waiters(void){
 }
 static int dt2w_irq_gate(void *v,uint64_t owner,uint64_t epoch,int cleanup){
     Context *c=static_cast<Context *>(v);
-    if(!c||owner!=kDt2wOwner||epoch!=kDt2wEpoch||!__atomic_load_n(&lease,__ATOMIC_ACQUIRE)||
-       c->platform.quarantined||(!cleanup&&c->device.poisoned))return -13;
-    if(!cleanup&&(elden_touch_run_state(&run_control)!=EldenTouchRunning||
-       !elden_recovery_armed()||native_owner_data_status!=0||!elden_init_exec_accepted))return -125;
+    if(!c||owner!=kDt2wOwner||epoch!=kDt2wEpoch)return -13;
+    /* R3-TCH-03: cleanup=1 MUST ALWAYS succeed on matching owner/epoch even if platform/DMA/route
+     * is quarantined or poisoned, so elden_wake_native_irq_stop() never leaks GPIO162 / GIC IRQ 652. */
+    if(cleanup)return 0;
+    if(!__atomic_load_n(&lease,__ATOMIC_ACQUIRE)||c->platform.quarantined||c->device.poisoned)return -13;
+    if(elden_touch_run_state(&run_control)!=EldenTouchRunning||
+       !elden_recovery_armed()||native_owner_data_status!=0||!elden_init_exec_accepted)return -125;
     if(c->dma_mode){
         if(c->dma_transfer.active||c->dma_transfer.quarantined||c->route.poisoned||!c->route.attached)return -16;
-        if(!cleanup&&dma_idle(c)!=0)return -16;
+        if(dma_idle(c)!=0)return -16;
     }
     return 0;
 }
@@ -582,6 +585,8 @@ static void run(unsigned mode){
     uint32_t screen_off_ms=0;uint64_t dt2w_off_start_ms=0ULL;bool screen_backed_off=false;
     bool panel_sleep_paused=false;
     unsigned panel_wake_grace=0;
+    unsigned spi_errors=0,recoveries=0;
+    constexpr unsigned kMaxTouchRecoveries=3u;
     auto panel_is_asleep=[]()->bool{
         if(&elden_dpu_panel_scanout_stopped!=nullptr&&
            __atomic_load_n(&elden_dpu_panel_scanout_stopped,__ATOMIC_ACQUIRE)!=0u)return true;
@@ -619,9 +624,41 @@ static void run(unsigned mode){
                 log("\nELDEN_TOUCH panel-sleep restore-warn=%d\n",prc);
             }
         }
+        /* R3-TCH-01/02: Bounded touch firmware re-upload recovery on transient SPI/frame faults
+         * when platform/DMA/route is not quarantined (up to kMaxTouchRecoveries times). */
+        auto try_recover=[&](int cause,const char *stage)->bool{
+            if(c->platform.quarantined||c->dma_transfer.quarantined||c->route.poisoned||
+               recoveries>=kMaxTouchRecoveries)return false;
+            recoveries++;
+            release_contacts(c);
+            IOSleep(20);
+            int rrc=panel_sleep_restore(c,&image);
+            log("\nELDEN_TOUCH recover=%u/%u stage=%s cause=%d upload=%d\n",
+                recoveries,kMaxTouchRecoveries,stage,cause,rrc);
+            if(rrc!=0)return false;
+            spi_errors=0u;
+            c->errors=0u;
+            panel_wake_grace=10u;
+            return true;
+        };
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);
-        if(error){finish(c,error);return;}
+        if(error){
+            if(panel_is_asleep()||panel_wake_grace>0u){
+                if(panel_wake_grace>0u)panel_wake_grace--;
+                release_contacts(c);
+                IOSleep(10);
+                continue;
+            }
+            spi_errors++;
+            if(!c->platform.quarantined&&!c->dma_transfer.quarantined&&!c->route.poisoned&&spi_errors<3u){
+                IOSleep(4);
+                continue;
+            }
+            if(try_recover(error,"spi-points"))continue;
+            finish(c,error);return;
+        }
+        spi_errors=0u;
         error=elden_nvt_decode_rotated(packet,sizeof(packet),ELDEN_TOUCH_RAW_MAX_X,ELDEN_TOUCH_RAW_MAX_Y,fb_rot,&frame);
         if(c->frames+c->invalid<2||error){
             char raw[180];unsigned at=(unsigned)snprintf(raw,sizeof(raw),"\nELDEN_TOUCH_PACKET first66=");
@@ -635,12 +672,15 @@ static void run(unsigned mode){
                 IOSleep(10);
                 continue;
             }
-            /* G12-DISP-SMMU: Do not wipe active MOBA/game touches on a single transient SPI glitch,
-             * and back off before killing the touch thread (allow up to 12 consecutive errors). */
+            /* G12-DISP-SMMU + R3-TCH-02: Do not wipe active MOBA/game touches on a single transient SPI glitch,
+             * and attempt bounded firmware re-upload recovery before killing the touch thread. */
             c->invalid++;c->errors++;
             if(c->errors>=2u)release_contacts(c);
             log("\nELDEN_TOUCH bad-frame=%d consecutive=%u\n",error,c->errors);
-            if(c->errors>=12u){finish(c,error);return;}
+            if(c->errors>=12u){
+                if(try_recover(error,"bad-frames"))continue;
+                finish(c,error);return;
+            }
             IOSleep(4);
         }else{
             panel_wake_grace=0;
@@ -713,7 +753,8 @@ static void run(unsigned mode){
         if(screen_backed_off){screen_backed_off=false;log("\nELDEN_TOUCH screen-on resume=%ums frames=%u\n",c->fast_mode?1u:8u,c->frames);}
         screen_off_ms=0;dt2w_off_start_ms=0ULL;
         if(c->fast_mode){
-            const bool pen_active=(packet[66]!=0u);
+            /* R3-TCH-05: Only inspect stylus byte packet[66] when the SPI frame decoded cleanly. */
+            const bool pen_active=(error==0&&packet[66]!=0u);
             uint32_t irq=c->region[EldenTouchIrq].read(4)&1u;
             if(frame.count>0||pen_active||irq==0u||irq!=last_irq){
                 idle_polls=0;IOSleep(1);

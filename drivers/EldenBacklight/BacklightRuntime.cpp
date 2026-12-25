@@ -164,6 +164,8 @@ class EldenBacklight : public AppleARMBacklight {
         int rc=applyLevel(self->context,level);
         if(rc){
             __atomic_store_n(&self->running,false,__ATOMIC_RELEASE);
+            /* R1-PM-02: Re-publish last confirmed hardware brightness so IORegistry stays truthful. */
+            (void)self->publish(self->context->chip.level);
             self->setProperty("EldenBacklightError",(uint32_t)rc,32);
             report("\nELDEN_BACKLIGHT brightness failed=%d platform=%d quarantine=%u last-confirmed=%u\n",
                 rc,self->context->platform.error,self->context->platform.quarantined,self->context->chip.level);return;

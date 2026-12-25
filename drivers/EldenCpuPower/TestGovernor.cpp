@@ -78,5 +78,32 @@ int main(){
  // Deterministic changing workloads with periodic touches: every emitted SET
  // is checked at the real SCMI doorbell, and both original levels must return.
  for(unsigned seed=1;seed<=128;++seed){Firmware f;CHECK(start(f));uint32_t rng=seed,touches=0;for(unsigned n=0;n<250;++n){rng=rng*1664525u+1013904223u;if((rng&31)==0)touches++;auto in=sample(0,touches);for(unsigned c=0;c<8;++c){rng=rng*1664525u+1013904223u;in.cpu[c].busy=(uint64_t)384000*(rng%1001)/1000;}step(f,in);CHECK(!terminal(&f.control));}stop(f);CHECK(f.control.phase==Stopped&&f.current[0]==8&&f.current[1]==0);++cases;}
+ // R2-CPU-01: tolerateTransient=true MUST NOT adopt unconfirmed pendingTarget or fabricate confirmations/restoreConfirmed.
+ {
+  Firmware f;
+  CHECK(initialize(&f.control,io(f),{{3532800,4089600},true,true,true},true));
+  f.delayMs=2000;
+  firstSet(f);
+  CHECK(f.control.phase==Confirming&&f.control.confirmations==0);
+  uint32_t levelBefore=f.control.governor.domain[0].level;
+  step(f,sample(),1100);
+  CHECK(f.control.phase==Running&&f.control.confirmations==0&&f.control.governor.domain[0].level==levelBefore);
+  /* Transient GET rejection (-2) during normal confirm keeps last confirmed level, never fabricates confirmation. */
+  f.delayMs=40;
+  f.rejectGet=true;
+  for(unsigned n=0;n<30&&f.control.phase!=Confirming;++n)step(f,sample());
+  CHECK(f.control.phase==Confirming);
+  step(f,sample());
+  CHECK(f.control.phase==Running&&f.control.confirmations==0&&f.control.transientErrors>=1);
+  /* Transient GET rejection during restore timeout MUST hold fail-closed, never fabricate restoreConfirmed. */
+  f.rejectGet=false;
+  for(unsigned n=0;n<30&&f.control.confirmations==0;++n)step(f,sample());
+  CHECK(f.control.confirmations>=1);
+  f.rejectGet=true;
+  auto sin=sample();sin.stop=true;
+  for(unsigned n=0;n<120&&!terminal(&f.control);++n)step(f,sin);
+  CHECK(f.control.phase==Held&&f.control.failure==ConfirmationTimeout&&f.control.restoreConfirmed==0);
+  ++cases;
+ }
  printf("PASS %u scenarios / %u checks: actual demand policy + SCMI transport + restore controller\n",cases,checks);
 }

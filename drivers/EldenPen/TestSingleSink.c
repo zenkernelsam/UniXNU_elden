@@ -69,7 +69,7 @@ int main(void) {
     assert(elden_pen_pack_single_digitizer(&hover, 8191, &packed) == 0);
     elden_pen_put_stylus_report3(tail, packed);
     elden_pen_put_pose_report3(pose, packed);
-    assert(tail[0] == 16); /* only in_range bit; never falsely sets invert/eraser */
+    assert(tail[0] == (16 | 32)); /* in_range + secondary barrel; never falsely sets invert/eraser */
     assert(tail[1] == 11);
     assert((uint16_t)(tail[2] | ((uint16_t)tail[3] << 8)) == 32767);
     assert((int8_t)tail[8] == -60);
@@ -113,13 +113,15 @@ int main(void) {
 
     /* 6. Apple Pencil Pro-style hover / double-tap / squeeze gesture state machine (elden-pen-pro=1|2). */
     EldenPenProState pst = {0};
-    assert(elden_pen_pack_single_digitizer(&hover, 4095, &packed) == 0);
+    EldenPenFrame hover_nobtn = hover;
+    hover_nobtn.buttons = 0;
+    assert(elden_pen_pack_single_digitizer(&hover_nobtn, 4095, &packed) == 0);
     uint64_t h1 = elden_pen_apply_pro_gestures(packed, 180, 1000000ULL, 1, &pst);
     assert(elden_pen_unpack_flags(h1) == 16 && pst.hover_active == 1 && pst.hover_frames == 1 && pst.last_distance == 180);
     /* Double-tap: two presses 200 ms apart toggle invert|eraser (20 = invert|in_range while hovering). */
     assert(elden_pen_pack_single_digitizer(&hover_btn, 4095, &packed) == 0);
     (void)elden_pen_apply_pro_gestures(packed, 150, 2000000ULL, 1, &pst);
-    assert(elden_pen_pack_single_digitizer(&hover, 4095, &packed) == 0);
+    assert(elden_pen_pack_single_digitizer(&hover_nobtn, 4095, &packed) == 0);
     (void)elden_pen_apply_pro_gestures(packed, 150, 2050000ULL, 1, &pst);
     assert(elden_pen_pack_single_digitizer(&hover_btn, 4095, &packed) == 0);
     uint64_t dt = elden_pen_apply_pro_gestures(packed, 150, 2200000ULL, 1, &pst);

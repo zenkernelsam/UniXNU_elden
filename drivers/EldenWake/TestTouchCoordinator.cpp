@@ -117,7 +117,17 @@ int main(int argc,char **argv){
     CHECK(wake_round(c)==1&&clears==1&&pending==1);destroy(c);
     c=setup(fw,(size_t)bytes);CHECK(!elden_touch_wake_request(11,7,1,1));wait_hook=stop_during_wait;
     CHECK(wake_round(c)==1&&clears==1&&run_control.state==EldenTouchStopping);CHECK(!wake_stop(c));destroy(c);
-    c=setup(fw,(size_t)bytes);sleep_hook=nullptr;CHECK(elden_touch_wake_request(11,7,1,1)==-110&&c->wake_closed&&!c->wake_paused);
+    /* R8-PWR-03: 1st/2nd transient timeout must NOT permanently kill touch; worker catchup recovers. */
+    c=setup(fw,(size_t)bytes);sleep_hook=nullptr;
+    CHECK(elden_touch_wake_request(11,7,1,1)==-110&&!c->wake_closed&&!c->wake_paused&&c->wake_timeouts==1);
+    sleep_hook=worker_round;
+    CHECK(elden_touch_wake_request(11,7,1,1)==0&&!c->wake_closed&&c->wake_paused&&c->wake_timeouts==0);
+    destroy(c);
+    /* 3 consecutive dead-worker timeouts DO latch wake_closed=1 fail-safe. */
+    c=setup(fw,(size_t)bytes);sleep_hook=nullptr;
+    CHECK(elden_touch_wake_request(11,7,1,1)==-110&&!c->wake_closed&&c->wake_timeouts==1);
+    CHECK(elden_touch_wake_request(11,7,1,1)==-110&&!c->wake_closed&&c->wake_timeouts==2);
+    CHECK(elden_touch_wake_request(11,7,1,1)==-110&&c->wake_closed&&!c->wake_paused&&c->wake_timeouts==3);
     CHECK(wake_round(c)==-110);destroy(c);
     c=setup(fw,(size_t)bytes);CHECK(!elden_touch_wake_request(11,7,1,1));irq_error=-13;
     CHECK(wake_round(c)==-13&&c->wake_closed);destroy(c);

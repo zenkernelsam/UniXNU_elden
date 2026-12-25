@@ -106,7 +106,8 @@ static inline bool mhiDeepPsOnM1(MhiWakeState &s, const MhiWakeIo &io, bool allo
 static inline bool mhiDeepPsEnsureAwake(MhiWakeState &s, const MhiWakeIo &io, uint32_t timeoutMs)
 {
     if (!s.released && !s.inM2) return true;
-    if (s.waking) return true;
+    /* R1-WIFI-05: Nested re-entry while wake is still in progress must NOT report chip awake. */
+    if (s.waking) return false;
     s.waking = 1u;
     const uint64_t began = io.nowMs ? io.nowMs(io.ctx) : 0ull;
     if (io.devWake) (void)io.devWake(io.ctx, true);

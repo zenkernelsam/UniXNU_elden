@@ -49,13 +49,21 @@ void elden_smmu_video_route_write_unlock(void);
 int elden_smmu_video_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r);
 int elden_smmu_video_route_set_slot(unsigned idx,uint32_t slot,uint32_t smr,uint32_t s2cr);
 /* G11-USB-COEX: Bounded dynamic Apps SMMU route registration for Apple USB xDCI
- * (eusb=apple) restricted to high bank [64..82] and SID 0x40 (or invalid 0).
- * Shares the atomic rwlock with touch snapshot reads and PianoVideo routes.
+ * (eusb=apple) restricted to high bank [64..82] and SID 0x40 (slot 3 ABL route
+ * or dynamic slot [8..127], or invalid 0). Shares the writer-priority atomic
+ * rwlock with touch snapshot reads, PianoVideo, and UFS coherent routes.
  * Zero effect when eusb=apple is disabled. */
 void elden_smmu_usb_route_write_lock(void);
 void elden_smmu_usb_route_write_unlock(void);
 int elden_smmu_usb_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r);
 int elden_smmu_usb_route_set_slot(uint32_t slot,uint32_t smr,uint32_t s2cr);
+/* G13A-UFS-COEX: Bounded dynamic Apps SMMU route registration for UFS 4.1
+ * Stage-1 HW-coherent identity map (SID 0x60 on ABL slot 0, bank [60..63]).
+ * Installed only after early SMMU commit/seal; CB0 remains untouched. */
+void elden_smmu_ufs_route_write_lock(void);
+void elden_smmu_ufs_route_write_unlock(void);
+int elden_smmu_ufs_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r);
+int elden_smmu_ufs_route_set_slot(uint32_t slot,uint32_t smr,uint32_t s2cr);
 #ifdef __cplusplus
 }
 #endif

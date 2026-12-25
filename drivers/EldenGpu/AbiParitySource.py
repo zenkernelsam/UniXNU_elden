@@ -1967,6 +1967,52 @@ def hwinit_cpp(text):
     return text
 
 
+def preempt_h(text):
+    text = once(text,
+        '    bool timedOut(uint32_t limit_us) const;\n',
+        '    bool timedOut(uint32_t limit_us) const;\n'
+        '    /* G7-04 (Adreno740#39 29ae992, 4K-only): detect CP idle-stuck in waitin and re-arm STOP edge. */\n'
+        '    bool idleStuck(uint32_t *hw_wptr) const;\n'
+        '    bool rearm(uint32_t cntl);\n',
+        'preempt_h idleStuck + rearm')
+    return text
+
+
+def preempt_cpp(text):
+    text = once(text,
+        'uint32_t NativeAdrenoPreempt::readCntl() const\n',
+        'bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const\n'
+        '{\n'
+        '    if(!attached_ || !armed_ || !hw_wptr)return false;\n'
+        '    uint32_t cntl=0,status=0,rptr=0,wptr=0;\n'
+        '    if(io_.read32(io_.cookie,PreemptCntl,&cntl) || !(cntl&CntlStop))return false;\n'
+        '    if(io_.read32(io_.cookie,RegRbbmStatus,&status) || (status&~1u))return false;\n'
+        '    if(io_.read32(io_.cookie,RegCpRbRptr,&rptr) || io_.read32(io_.cookie,RegCpRbWptr,&wptr))return false;\n'
+        '    if(rptr!=wptr)return false;\n'
+        '    *hw_wptr=wptr;\n'
+        '    return true;\n'
+        '}\n'
+        'bool NativeAdrenoPreempt::rearm(uint32_t cntl)\n'
+        '{\n'
+        '    if(!attached_ || !armed_ || next_>=NativeAdrenoPreemptRingCount)return false;\n'
+        '    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,1))return false;\n'
+        '    if(io_.barrier(io_.cookie))return false;\n'
+        '    /* Clear STOP first so writing `cntl` creates a clean 0 -> 1 rising edge in CP hardware. */\n'
+        '    if(io_.write32(io_.cookie,PreemptCntl,0) || io_.barrier(io_.cookie))return false;\n'
+        '    const uint64_t info=rings_.smmu_info[next_],record=rings_.record[next_];\n'
+        '    if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||\n'
+        '        io_.write32(io_.cookie,PreemptSmmuInfo+1,(uint32_t)(info>>32)) ||\n'
+        '        io_.write32(io_.cookie,PreemptRestoreAddr,(uint32_t)record) ||\n'
+        '        io_.write32(io_.cookie,PreemptRestoreAddr+1,(uint32_t)(record>>32)) ||\n'
+        '        io_.barrier(io_.cookie))return false;\n'
+        '    if(io_.write32(io_.cookie,PreemptCntl,cntl) || io_.barrier(io_.cookie))return false;\n'
+        '    return true;\n'
+        '}\n'
+        'uint32_t NativeAdrenoPreempt::readCntl() const\n',
+        'preempt_cpp idleStuck + rearm')
+    return text
+
+
 def derive(file, raw):
     text = raw.decode('utf-8').replace('\r\n', '\n')
     if file == 'NativeAdrenoABI.h':
@@ -1995,6 +2041,10 @@ def derive(file, raw):
         text = client_cpp(text)
     elif file == 'NativeAdrenoA830HwInit.cpp':
         text = hwinit_cpp(text)
+    elif file == 'NativeAdrenoPreempt.h':
+        text = preempt_h(text)
+    elif file == 'NativeAdrenoPreempt.cpp':
+        text = preempt_cpp(text)
     else:
         raise ValueError('no ABI parity derivation for ' + file)
     return text.encode('utf-8')

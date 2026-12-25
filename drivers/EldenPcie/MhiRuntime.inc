@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 static Context *runtime_context;
+extern "C" unsigned elden_wifi_poll_wait_us(unsigned max_ms) __attribute__((weak_import));
 static uint64_t runtime_ns(){uint64_t t;__asm__ volatile("mrs %0,cntpct_el0":"=r"(t));return (t/12)*625+(t%12)*625/12;}
 static uint64_t runtime_ms(){return runtime_ns()/1000000;}
 static void runtime_sleep(unsigned ms){IOSleep(ms);}
@@ -122,15 +123,44 @@ static void runtime_run(Context *c){
         (uint16_t)c->config.msi_cap,1000,runtime_config_read,runtime_config_write,runtime_msi_target,runtime_map_phys,0};
     c->runtime_stage=2;c->runtime_entered=true;
     nw_wifi_set_platform(&c->runtime_platform);nw_wifi_irq_mode(0);
-    rc=nw_wifi_start(&c->runtime_platform,&c->runtime_board);c->runtime_start_error=rc;c->runtime_stack_started=!rc;
+    rc=nw_wifi_start(&c->runtime_platform,&c->runtime_board);
+    /* Sprint 13A (9d3d6d3): Bounded 3-attempt warm-reset start recovery when L4/L5
+     * was actually entered (stage >= 2) and failed transiently (-110/-5/-16). */
+    for(unsigned attempt=1;rc&&(rc==-110||rc==-5||rc==-16)&&nw_wifi_stats.stage>=2&&attempt<3&&
+        !__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)&&elden_recovery_deadline_remaining()>45;++attempt){
+        log("\nELDEN_WIFI_RUNTIME retry=%u prev_rc=%d stage=%u\n",attempt,rc,nw_wifi_stats.stage);
+        IOSleep(100);
+        nw_wifi_irq_mode(0);
+        int attempt_res=nw_wifi_start(&c->runtime_platform,&c->runtime_board);
+        rc=attempt_res;
+    }
+    c->runtime_start_error=rc;c->runtime_stack_started=!rc;
     log("\nELDEN_WIFI_RUNTIME start=%d linux-stage=%u master=%u command=%x\n",rc,nw_wifi_stats.stage,(unsigned)c->config.master_attempted,c->config.command);
     uint64_t report_at=0,slice=now(nullptr),scan_at=0;bool scan=false;unsigned scan_attempts=0;
+    /* Sprint 13A: DesignWare iMSI-RX SleepWatch state (onepluspad-2pro-macos WifiIrq.h) */
+    uint32_t sw_lost_streak=0,sw_fallback=0,sw_irq_wakes=0,sw_lost_total=0;
+    bool sw_last_timed_out=false;uint32_t sw_last_slept_ms=0;
     while(!rc&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)&&elden_recovery_deadline_remaining()>20){
         c->runtime_stage=3;
         int fault=__atomic_load_n(&c->msi.irq_error,__ATOMIC_ACQUIRE);
         if(fault){rc=fault;break;}
         if(!elden_wifi_smmu_ready()){rc=-5;break;}
+        /* Drain pending MSI bits before stepping so SleepWatch & L45 see real IRQs. */
+        uint32_t msi_bits=elden_pcie_msi_pending(&c->msi);
+        if(msi_bits){
+            c->runtime_irq_seen|=msi_bits;
+            nw_wifi_irq_mode(1);
+            nw_wifi_irq_pending(msi_bits);
+            sw_lost_streak=0;sw_fallback=0;sw_last_timed_out=false;
+        }
         int busy=nw_wifi_step();c->runtime_rounds++;
+        if(sw_last_timed_out){
+            sw_last_timed_out=false;
+            if(c->runtime_irq_seen&&busy&&sw_last_slept_ms>=5u){
+                ++sw_lost_total;
+                if(++sw_lost_streak>=3u)sw_fallback=1u;
+            }
+        }
         if(__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE))break;
         uint64_t t=now(nullptr);
         if(!scan&&scan_attempts<3&&t>=scan_at&&nw_wifi_stats.stage>=4){
@@ -138,13 +168,50 @@ static void runtime_run(Context *c){
         }
         if(t>=report_at){
             c->runtime_bss=nw_wifi_bss_count();
-            log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u\n",
+            log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u sw_wakes=%u sw_lost=%u sw_fb=%u\n",
                 nw_wifi_stats.stage,nw_wifi_stats.last_err,(unsigned long long)c->runtime_rounds,
-                __atomic_load_n(&c->msi.irq_count,__ATOMIC_RELAXED),c->runtime_irq_seen,c->runtime_bss,c->runtime_log_repeats);
+                __atomic_load_n(&c->msi.irq_count,__ATOMIC_RELAXED),c->runtime_irq_seen,c->runtime_bss,c->runtime_log_repeats,
+                sw_irq_wakes,sw_lost_total,sw_fallback);
             report_at=t+1000000;
         }
-        if(!busy){unsigned ms=nw_wifi_wait_ms(20);if(ms)IOSleep(ms);slice=now(nullptr);}
-        else if(t-slice>=10000){IOSleep(1);slice=now(nullptr);}
+        if(!busy){
+            uint32_t wait_us=(&elden_wifi_poll_wait_us!=nullptr)?elden_wifi_poll_wait_us(20):nw_wifi_wait_ms(20)*1000u;
+            if(!wait_us)wait_us=250u;
+#if defined(KERNEL)
+            const bool msi_sleep=(c->runtime_irq_seen!=0u&&!sw_fallback);
+            if(msi_sleep){
+                uint32_t msi_cap_us=(sw_lost_streak>0u)?10000u:200000u;
+                if(wait_us<msi_cap_us)wait_us=msi_cap_us;
+            }
+            const uint64_t sleep_begin=now(nullptr);
+            unsigned woken=__atomic_exchange_n(&c->transport_wake,0u,__ATOMIC_ACQ_REL);
+            if(!woken&&!__atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)&&
+               !__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
+                if(assert_wait_timeout((event_t)&c->transport_wake,THREAD_UNINT,wait_us,NSEC_PER_USEC)==THREAD_WAITING){
+                    if(__atomic_load_n(&c->transport_wake,__ATOMIC_ACQUIRE)||
+                       __atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)||
+                       __atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
+                        clear_wait(current_thread(),THREAD_AWAKENED);
+                        woken=1u;
+                    } else {
+                        wait_result_t wr=thread_block(THREAD_CONTINUE_NULL);
+                        woken=(wr==THREAD_AWAKENED||__atomic_exchange_n(&c->transport_wake,0u,__ATOMIC_ACQ_REL)!=0u)?1u:0u;
+                    }
+                }
+            }
+            if(woken){
+                if(msi_sleep){++sw_irq_wakes;sw_lost_streak=0;sw_fallback=0;}
+                sw_last_timed_out=false;
+            } else if(msi_sleep){
+                const uint64_t sleep_end=now(nullptr);
+                sw_last_slept_ms=(sleep_end>sleep_begin)?(uint32_t)((sleep_end-sleep_begin)/1000u):0u;
+                sw_last_timed_out=true;
+            }
+#else
+            unsigned ms=(wait_us+999u)/1000u;if(ms)IOSleep(ms);
+#endif
+            slice=now(nullptr);
+        } else if(t-slice>=10000){IOSleep(1);slice=now(nullptr);}
     }
     c->runtime_error=rc;
     int stop=runtime_finish(c);if(!c->runtime_error)c->runtime_error=stop;

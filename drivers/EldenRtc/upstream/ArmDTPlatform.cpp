@@ -206,6 +206,7 @@ bool ArmDTPlatform::createDeviceNubs (IOService *provider)
 extern "C" {
 extern void elden_ufs_queue_halt(void) __attribute__((weak_import));
 extern void elden_backlight_power_off_for_halt(void) __attribute__((weak_import));
+extern int elden_wake_stop_for_reboot(void) __attribute__((weak_import));
 }
 
 static void platformStageReset (void)
@@ -233,6 +234,10 @@ static void platformSystemOff (void)
 static int armdtHaltRestart (unsigned int type)
 {
   if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+    /* R1-PM-05: Stop & retire non-blocking wake owner before halt/reboot. */
+    if (&elden_wake_stop_for_reboot != nullptr) {
+      (void)elden_wake_stop_for_reboot ();
+    }
     if (&elden_backlight_power_off_for_halt != nullptr) {
       elden_backlight_power_off_for_halt ();
     }
@@ -245,7 +250,10 @@ static int armdtHaltRestart (unsigned int type)
     return 0;
   }
   if (type == kPERestartCPU) {
-    /* R1-PM-05: Blank AW99706 backlight cleanly on reboot path too. */
+    /* R1-PM-05: Retire wake owner & blank AW99706 backlight cleanly on reboot path too. */
+    if (&elden_wake_stop_for_reboot != nullptr) {
+      (void)elden_wake_stop_for_reboot ();
+    }
     if (&elden_backlight_power_off_for_halt != nullptr) {
       elden_backlight_power_off_for_halt ();
     }

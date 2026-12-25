@@ -21,7 +21,9 @@ void elden_tsens_level_static_init(void) __asm__("__GLOBAL__sub_I_EldenTsensLeve
 void elden_usb_log_putc(char);
 extern volatile uint32_t elden_thermal_info[11] __attribute__((weak_import));
 extern volatile int32_t elden_thermal_now[ELDEN_THERMAL_GROUPS] __attribute__((weak_import));
+extern volatile uint32_t elden_thermal_seq __attribute__((weak_import));
 extern volatile int32_t elden_battery_stats[10] __attribute__((weak_import));
+extern volatile int32_t elden_charger_thermal_level __attribute__((weak_import));
 void elden_tsens_sample(void) __attribute__((weak_import));
 volatile int32_t elden_thermal_level_stats[6];
 void elden_tsens_level_probe(void);
@@ -60,11 +62,31 @@ uint64_t nowNs() {
 unsigned currentLevel(bool initial) {
     if (!initial && elden_tsens_sample) elden_tsens_sample();
     int32_t groups[ELDEN_THERMAL_GROUPS];
-    for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = elden_thermal_now[g];
+    if (&elden_thermal_seq != nullptr) {
+        /* R2-THM-03: Seqlock-consistent snapshot of all thermal groups. */
+        for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+            const uint32_t s0 = __atomic_load_n(&elden_thermal_seq, __ATOMIC_ACQUIRE);
+            if (s0 & 1u) continue;
+            for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = elden_thermal_now[g];
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s1 = __atomic_load_n(&elden_thermal_seq, __ATOMIC_ACQUIRE);
+            if (s0 == s1) break;
+        }
+    } else {
+        for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = elden_thermal_now[g];
+    }
     elden_thermal_level_ext_input extIn = {};
     if (&elden_battery_stats[0] && (elden_battery_stats[0] == 2 || elden_battery_stats[0] == 4)) {
         extIn.batt_valid = 1;
         extIn.batt_centi_c = elden_battery_stats[4];
+    }
+    /* R8-PWR-05: Fuse charger thermal level when exported by charger/thermal runtime. */
+    if (&elden_charger_thermal_level) {
+        const int32_t chgLvl = __atomic_load_n(&elden_charger_thermal_level, __ATOMIC_ACQUIRE);
+        if (chgLvl >= 0 && chgLvl <= 10) {
+            extIn.chg_valid = 1;
+            extIn.chg_thermal_level = chgLvl;
+        }
     }
     extIn.now_ns = nowNs();
     const uint32_t stage = elden_thermal_info[0];
@@ -89,9 +111,15 @@ void notifyThermalRootDomain(unsigned level) {
 
     IOLockLock(gLock);
     const int32_t prevVal = gIopmNotifiedVal;
+    const bool tsensStalled = (elden_thermal_info[0] != 2u) || (gLevel.same_samples >= ELDEN_LEVEL_STALE_ROUNDS);
     uint32_t effectiveVal = rawIopm;
     if (prevVal > 0 && rawIopm == 0u) {
-        if (!gIopmClearPending) {
+        if (tsensStalled) {
+            /* R8-PWR-01: Hold IOPM warning while TSENS is stalled (fail-closed). */
+            gIopmClearPending = false;
+            gIopmClearSinceNs = 0;
+            effectiveVal = static_cast<uint32_t>(prevVal);
+        } else if (!gIopmClearPending) {
             gIopmClearPending = true;
             gIopmClearSinceNs = tNs;
             effectiveVal = static_cast<uint32_t>(prevVal);

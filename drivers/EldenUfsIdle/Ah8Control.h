@@ -8,7 +8,10 @@ struct EldenAh8Control {
     enum Phase {Fresh,Changing,Enabled,Restoring,Restored,Held};
     Phase phase=Fresh;
     uint32_t oldCfg=0,oldIe=0,oldTimer=0,error=0;
-    static constexpr uint32_t timer=0x5f4; // 500 *10us = stock5000us
+    // G1-04b: 150 ms Auto-Hibern8 (TS=3 [1 ms] << 10 | AH8ITV=150 = 0xc96).
+    // Replaces stock 5 ms (0x5f4) to eliminate back-to-back H8 enter/exit thrashing
+    // during bursty I/O while keeping idle link power savings. Static UTRIACR stays OFF.
+    static constexpr uint32_t timer=0xc96; // 150 * 1ms = 150ms
     static constexpr uint32_t clockMask=0x3c,errorMask=0x60;
     template<class IO> int start(IO &io){
         if(phase==Enabled)return 0;
@@ -29,6 +32,7 @@ struct EldenAh8Control {
     }
     template<class IO> int stop(IO &io){
         if(phase==Fresh||phase==Restored)return 0;
+        if(phase==Held&&error>=8)return -static_cast<int>(error);
         if(!io.idle()||io.read(0x58)||io.read(0x78))return -1;
         phase=Restoring;
         // Disable autonomous transitions and their IRQs before manual UIC wake.

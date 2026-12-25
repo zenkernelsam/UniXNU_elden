@@ -20,22 +20,54 @@ static unsigned nativeBuildPrds(const void *buffer,uint64_t bytes,UfsPrd *out){
 }
 static IOReturn hostRead4k(uint8_t lun,uint64_t lba,uint32_t blocks,void *dst){
     if(!queueReady()||!dst||!blocks||lba>0xffffffffULL-(blocks-1))return kIOReturnBadArgument;
-    UfsPrd prd[kMaxPrds];unsigned prds=blocks<=kXferMax/4096?nativeBuildPrds(dst,uint64_t(blocks)*4096,prd):0;
-    if(!prds&&blocks>kDataMax/4096){
-        const uint32_t step=blocks>kXferMax/4096?kXferMax/4096:kDataMax/4096;
-        for(uint32_t done=0;done<blocks;done+=step){
-            uint32_t count=blocks-done>step?step:blocks-done;
-            IOReturn result=hostRead4k(lun,lba+done,count,static_cast<uint8_t*>(dst)+uint64_t(done)*4096);
-            if(result!=kIOReturnSuccess)return result;
+    /* R2-UFS-06: Iterative chunk loop — eliminates recursive 1 KiB UfsPrd stack frames.
+     * R2-UFS-04: Bounded SCSI BUSY (0x08) / TASK SET FULL (0x28) retry ONLY when transport
+     *            succeeded cleanly (never retry transport timeout/OCS uncertainty). */
+    UfsPrd prd[kMaxPrds];
+    uint32_t done=0;
+    while(done<blocks){
+        if(!queueReady())return kIOReturnNotReady;
+        const uint32_t remaining=blocks-done;
+        uint8_t *chunkDst=static_cast<uint8_t*>(dst)+uint64_t(done)*4096ULL;
+        const uint32_t maxDirect=kXferMax/4096U;
+        uint32_t count=remaining>maxDirect?maxDirect:remaining;
+        unsigned prds=nativeBuildPrds(chunkDst,uint64_t(count)*4096ULL,prd);
+        if(!prds&&count>kDataMax/4096U){
+            count=kDataMax/4096U;
+            prds=nativeBuildPrds(chunkDst,uint64_t(count)*4096ULL,prd);
         }
-        return kIOReturnSuccess;
+        IOReturn result=kIOReturnNotReady;
+        for(unsigned attempt=0;attempt<4u;++attempt){
+            uint32_t scsi=0;
+            {
+                NativeSlotGuard guard;
+                if(!guard.valid)return kIOReturnNotReady;
+                const UfsSlot &slot=guard.slot;
+                const uint64_t chunkLba=lba+done;
+                slot.diagnostic->lba=chunkLba;
+                __atomic_fetch_add(prds?&gDirectCommands:&gStagedCommands,1ull,__ATOMIC_RELAXED);
+                uint8_t cdb[10]={0x28,0,uint8_t(chunkLba>>24),uint8_t(chunkLba>>16),uint8_t(chunkLba>>8),uint8_t(chunkLba),0,uint8_t(count>>8),uint8_t(count),0};
+                result=hostScsiDir(slot,lun,cdb,10,2,count*4096U,1000000,&scsi,prds?prd:nullptr,prds,prds?chunkDst:nullptr);
+                if(result==kIOReturnSuccess){
+                    if(!prds)memcpy(chunkDst,slot.data,count*4096U);
+                    break;
+                }
+            }
+            /* Only retry clean SCSI BUSY (0x08) / TASK SET FULL (0x28) when queue is healthy.
+             * Slot is released above before sleeping so peer commands are never starved. */
+            if((scsi==0x08u||scsi==0x28u)&&attempt<3u&&queueReady()&&!panic_active()){
+                if(preemption_enabled()&&ml_get_interrupts_enabled()){
+                    if(assert_wait_timeout((event_t)&attempt,THREAD_UNINT,2000u,NSEC_PER_USEC)==THREAD_WAITING)
+                        thread_block(THREAD_CONTINUE_NULL);
+                } else {
+                    IODelay(2000);
+                }
+                continue;
+            }
+            break;
+        }
+        if(result!=kIOReturnSuccess)return result;
+        done+=count;
     }
-    NativeSlotGuard guard;if(!guard.valid)return kIOReturnNotReady;
-    const UfsSlot &slot=guard.slot;slot.diagnostic->lba=lba;
-    __atomic_fetch_add(prds?&gDirectCommands:&gStagedCommands,1ull,__ATOMIC_RELAXED);
-    uint8_t cdb[10]={0x28,0,uint8_t(lba>>24),uint8_t(lba>>16),uint8_t(lba>>8),uint8_t(lba),0,uint8_t(blocks>>8),uint8_t(blocks),0};
-    uint32_t scsi=0;
-    IOReturn result=hostScsiDir(slot,lun,cdb,10,2,blocks*4096U,1000000,&scsi,prds?prd:nullptr,prds,prds?dst:nullptr);
-    if(result==kIOReturnSuccess&&!prds)memcpy(dst,slot.data,blocks*4096U);
-    return result; // no BUSY retry, cancel/reset or release of uncertain DMA
+    return kIOReturnSuccess;
 }

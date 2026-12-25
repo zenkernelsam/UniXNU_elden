@@ -601,6 +601,11 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
             if (!bus) break;
             const uint32_t c = cookieOf(info);
             if (c + 1 < kRxRefillEntries && bus == rx->refillBus[c]) {
+              /* R1-WIFI-03: Deliver valid MSDUs unpacked from link descriptors before recycling. */
+              if (const uint8_t *va = rx->refillVa[c]) {
+                const uint32_t info5 = get16(va + kRxDescInfo5);
+                (void)deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver);
+              }
               if (httRefillPostDeferred(*rx, c)) ++dp.st.rxRecycled;
               else ++dp.st.rxRecycleFull;
             }

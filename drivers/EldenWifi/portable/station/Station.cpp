@@ -43,8 +43,10 @@ static nw_wifi_status snapshot;
 static EldenStationProfile profile;
 static unsigned prepared,stopping,disabled,station_began,network_notified;
 static bool profile_pending,profile_set,profile_sent,link_sent,leave_pending,user_leave,query_pending,authorize_pending;
-static bool power_off,power_off_rejoin;
-static uint64_t last_disconnect_ms=0;
+static bool power_off,power_off_rejoin,power_stop_pending;
+static uint64_t last_disconnect_ms=0,authorized_at_ms=0;
+static uint64_t ps_backoff_until_ms=0;
+static uint32_t ps_fail_streak=0;
 static bool scan_notice,scan_pending;
 static uint64_t control_session,profile_revision,join_revision;
 static uint32_t generation,message_sequence,rx_selection;
@@ -182,13 +184,15 @@ static void follow(uint64_t now){
         dpTxSetupPeer(dp,{owner_io.owner,owner_io.read,owner_io.write},link.options.vdevId,kDpPdevSingle,httPeerMapOf(htt,link.options.vdevId,sta.bssid));
     }
     if(!current&&live){
-        live=false;dpTxStop(dp);link_sent=false;
+        live=false;dpTxStop(dp);link_sent=false;authorized_at_ms=0;
         lock();query_pending=true;netKeysReset(keys);group_completed=false;netQueueClear(tx_queue);unlock();
-        ps_applied=0;ps_step=0;ps_dtim_applied=1u;
+        ps_applied=0;ps_step=0;ps_dtim_applied=1u;ps_fail_streak=0;ps_backoff_until_ms=0;
         if(told_up&&callbacks.link_lost)callbacks.link_lost((int)sta.disconnectReason);
         told_up=false;network_notified=0;
     }
     if(current&&sta.authorized&&!told_up){
+        /* R1-WIFI-07: Anchor post-join DHCP CAM hold on PTK/port-open timestamp, not early assoc. */
+        authorized_at_ms=now?now:1ull;
         bad_key=false;told_up=true;publish_snapshot();
         if(callbacks.connect_done)callbacks.connect_done(NW_RES_OK);
         query_pending=true;notice(801,"WPA2 keys installed; controlled port opened");
@@ -243,9 +247,14 @@ static void key_turn(uint64_t now){
         if(k.cipher==kWmiCipherTkip&&next->key_len==32)for(unsigned i=0;i<8;i++){key[16+i]=next->key[24+i];key[24+i]=next->key[16+i];}
         k.key=key;k.keyBytes=next->key_len;k.rsc=next->rsc&0xffffffffffffull;
         WmiWriter writer;const uint32_t n=assocBuildInstallKey(writer,key_output,sizeof(key_output),k);
+        const uint32_t kidx=next->index;const bool kgrp=next->group!=0;
+        wipe(key,sizeof(key));
+        /* R1-WIFI-06: Release station lock BEFORE WMI/BAR0/MHI-wake send to prevent sleep-under-lock. */
+        unlock();
         const int result=n?linkSendWmi(link,key_output,n):-1;
-        wipe(key,sizeof(key));wipe(key_output,sizeof(key_output));
-        if(result==1){key_sent_index=next->index;netKeysSent(keys,next->group!=0,now);key_wait=now;key_answered=false;}
+        wipe(key_output,sizeof(key_output));
+        lock();
+        if(result==1){key_sent_index=kidx;netKeysSent(keys,kgrp,now);key_wait=now;key_answered=false;}
         else if(result<0){push_reply(seq,PIANO_WIFI_8021X_KEY,5);netKeysReset(keys);}
         unlock();return;
     }
@@ -264,12 +273,14 @@ static void ps_turn(uint64_t now){
     const uint64_t scr_since=ps_screen_off_since;
     const uint32_t deep_dtim=ps_deep_dtim;
     unlock();
-    if(ps_generation!=gen){ps_generation=gen;ps_applied=0;ps_step=0;ps_dtim_applied=1u;}
+    if(ps_generation!=gen){ps_generation=gen;ps_applied=0;ps_step=0;ps_dtim_applied=1u;ps_fail_streak=0;ps_backoff_until_ms=0;}
     if(!ps_dtim_applied)ps_dtim_applied=1u;
+    if(ps_backoff_until_ms&&now<ps_backoff_until_ms)return;
     if(scr&&!scr_since){lock();if(ps_screen_off&&!ps_screen_off_since)ps_screen_off_since=now;unlock();return;}
-    // G11-WIFI-DHCP: Hold CAM active during initial 8s post-assoc DHCP window (and whenever screen is ON
-    // to eliminate BMPS/MHI wake micro-delay on Safari URL Enter & interactive browsing).
-    const bool dhcp_hold=(sta.associatedAt&&now>=sta.associatedAt&&(now-sta.associatedAt)<8000ull);
+    /* G11-WIFI-DHCP / R1-WIFI-07: Hold CAM active during initial 8s post-authorization (PTK/port-open)
+     * DHCP window so slow 4-way handshakes never consume the DHCP window early. */
+    const uint64_t dhcp_anchor=authorized_at_ms?authorized_at_ms:sta.associatedAt;
+    const bool dhcp_hold=(dhcp_anchor&&now>=dhcp_anchor&&(now-dhcp_anchor)<8000ull);
     uint32_t want=0;
     if(!dhcp_hold){
         if(mode==1u){
@@ -285,7 +296,9 @@ static void ps_turn(uint64_t now){
         const uint32_t dn=assocBuildVdevSetParam(dw,ps_output,sizeof(ps_output),link.options.vdevId,kWmiVdevParamListenInterval,1u);
         const int drc=dn?linkSendWmi(link,ps_output,dn):-1;
         if(drc==0)return;
-        ps_dtim_applied=1u;if(drc==1)++ps_dtim_changes;
+        /* R1-WIFI-07: Only update ps_dtim_applied on actual WMI success; back off on error. */
+        if(drc==1){ps_dtim_applied=1u;++ps_dtim_changes;ps_fail_streak=0;ps_backoff_until_ms=0;}
+        else{if(ps_fail_streak<4u)++ps_fail_streak;ps_backoff_until_ms=now+500ull*ps_fail_streak;}
         notice(804,drc==1?"station power save deep DTIM restored to 1":"station power save deep DTIM restore failed");
         return;
     }
@@ -295,7 +308,8 @@ static void ps_turn(uint64_t now){
             const uint32_t dn=assocBuildVdevSetParam(dw,ps_output,sizeof(ps_output),link.options.vdevId,kWmiVdevParamListenInterval,want_dtim);
             const int drc=dn?linkSendWmi(link,ps_output,dn):-1;
             if(drc==0)return;
-            ps_dtim_applied=want_dtim;if(drc==1)++ps_dtim_changes;
+            if(drc==1){ps_dtim_applied=want_dtim;++ps_dtim_changes;ps_fail_streak=0;ps_backoff_until_ms=0;}
+            else{if(ps_fail_streak<4u)++ps_fail_streak;ps_backoff_until_ms=now+500ull*ps_fail_streak;}
             notice(804,drc==1?"station power save deep DTIM enabled":"station power save deep DTIM send failed");
         }
         return;
@@ -309,14 +323,17 @@ static void ps_turn(uint64_t now){
     const int rc=n?linkSendWmi(link,ps_output,n):-1;
     if(rc==0)return;
     if(rc<0){
-        ps_step=0;ps_applied=want;
+        ps_step=0;
+        if(ps_fail_streak<4u)++ps_fail_streak;
+        ps_backoff_until_ms=now+500ull*ps_fail_streak;
         notice(804,want?"station power save BMPS send failed":"station power save CAM send failed");
         return;
     }
     if(want&&ps_step==0){ps_step=1;return;}
-    ps_step=0;ps_applied=want;++ps_changes;
+    ps_step=0;ps_applied=want;++ps_changes;ps_fail_streak=0;ps_backoff_until_ms=0;
     notice(804,want?"station power save BMPS enabled":"station power save CAM active");
 }
+static uint8_t tx_staging[PIANO_WIFI_NET_FRAME_MAX];
 static uint32_t transmit(){
     const bool batch=(wifi_perf_flags&kWifiPerfTxBatch)!=0u;
     const unsigned max_budget=batch?64u:16u;
@@ -326,10 +343,21 @@ static uint32_t transmit(){
         if(!f){unlock();break;}
         if(f->eapol&&live&&!dp.txReady){unlock();break;}
         if(!dp.txReady||(!f->eapol&&!sta.authorized)){netQueuePop(tx_queue,false);unlock();continue;}
-        const bool sent=batch?dpSendQueued(dp,f->bytes,f->length)
-                             :dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},f->bytes,f->length);
-        if(sent){netQueuePop(tx_queue,true);++sent_count;}
+        /* R1-WIFI-06: Copy frame into station-owned staging buffer and release station lock
+         * before dpSend/dpSendQueued so en0 output threads are never blocked on BAR0/TCL I/O. */
+        const uint32_t len=f->length;
+        const uint32_t tail_before=tx_queue.tail;
+        if(len>sizeof(tx_staging)){netQueuePop(tx_queue,false);unlock();continue;}
+        for(uint32_t i=0;i<len;++i)tx_staging[i]=f->bytes[i];
         unlock();
+        const bool sent=batch?dpSendQueued(dp,tx_staging,len)
+                             :dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},tx_staging,len);
+        if(sent){
+            lock();
+            if(tx_queue.tail==tail_before&&tx_queue.head!=tx_queue.tail)netQueuePop(tx_queue,true);
+            unlock();
+            ++sent_count;
+        }
         if(!sent)break;
     }
     if(batch&&sent_count)dpTxFlush(dp,{owner_io.owner,owner_io.read,owner_io.write});
@@ -362,8 +390,9 @@ static void station_turn(uint64_t now){
     lock();const bool cached_scan=scan_pending;scan_pending=false;unlock();
     if(cached_scan&&callbacks.scan_done)callbacks.scan_done();
     if(!station_began)return;
-    lock();const bool leave=leave_pending;const uint32_t seq=leave_seq;leave_pending=false;unlock();
-    if(leave){staStop(sta,now,300);lock();push_reply(seq,PIANO_WIFI_8021X_LEAVE,0);unlock();}
+    lock();const bool leave=leave_pending;const bool pstop=power_stop_pending;const uint32_t seq=leave_seq;
+    leave_pending=false;power_stop_pending=false;unlock();
+    if(leave||pstop){staStop(sta,now,300);if(leave){lock();push_reply(seq,PIANO_WIFI_8021X_LEAVE,0);unlock();}}
     lock();const bool sdone=sae_done_pending;const uint16_t sstat=sae_done_status;
     const bool spmk=sae_done_has_pmkid;const uint32_t sseq=sae_done_seq;
     uint8_t spmkid[16];for(unsigned i=0;i<16;i++)spmkid[i]=sae_done_pmkid[i];
@@ -538,9 +567,13 @@ extern "C" int elden_wifi_station_connect(const uint8_t *ssid,size_t bytes,const
     return elden_wifi_station_connect_ex(ssid,bytes,bssid,psk,key_bytes,sec,key_is_pmk);
 }
 static uint64_t station_now_ms(void){
+#if defined(__aarch64__)
     uint64_t cnt=0,frq=0;
     __asm__ volatile("mrs %0, cntpct_el0\n\tmrs %1, cntfrq_el0":"=r"(cnt),"=r"(frq));
     return (frq>=1000ULL)?(cnt/(frq/1000ULL)):last_snapshot_ms;
+#else
+    return last_snapshot_ms;
+#endif
 }
 extern "C" void elden_wifi_station_disconnect(void){
     if(!port.context)return;
@@ -567,6 +600,9 @@ extern "C" void elden_wifi_station_power(int on){
     }
     lock();
     const bool do_rejoin=rejoin_fix&&power_off_rejoin&&profile_set&&!bad_key;
+    /* R1-WIFI-04: On rapid OFF->ON before station_turn consumed leave_pending, preserve
+     * a forced staStop so the previous association tears down cleanly before rejoining. */
+    if(leave_pending&&station_began&&!staFinished(sta))power_stop_pending=true;
     power_off=false;power_off_rejoin=false;
     leave_pending=false;
     authorize_pending=false;sae_done_pending=false;
@@ -692,4 +728,33 @@ extern "C" int elden_wifi_station_is_idle(void){
     }
     unlock();
     return idle?1:0;
+}
+extern "C" int elden_wifi_station_program_ring_msi(uint64_t msi_addr,uint32_t ce_vector,uint32_t dp_vector){
+    /* Goal 13 Sprint 13A WifiIrq: program WCN7860/QCC2072 per-ring MSI1 registers
+     * (r.r0 + 0x48/0x4c/0x50, enable=1<<8) + ath12k coalescing timers/batches without
+     * modifying SHA-pinned upstream/WifiCe.h or upstream/WifiDp.h. */
+    if(!prepared||stopping||disabled||!msi_addr||!owner_io.write)return -22;
+    static constexpr uint32_t kMsiLo=0x48u,kMsiHi=0x4cu,kMsiData=0x50u,kMsiEn=1u<<8;
+    static constexpr uint32_t kIntTimerShift=16u,kDstTimerShift=3u;
+    auto arm_ring=[&](const CeRing &r,bool host_produces,uint32_t vec,uint32_t batch,uint32_t timer_us){
+        if(!r.entries||!r.r0)return;
+        owner_io.write(owner_io.owner,r.r0+kMsiLo,(uint32_t)(msi_addr&0xffffffffu));
+        owner_io.write(owner_io.owner,r.r0+kMsiHi,(uint32_t)((msi_addr>>32)&0xffu)|kMsiEn);
+        owner_io.write(owner_io.owner,r.r0+kMsiData,vec);
+        const uint32_t timer=host_produces?timer_us:(timer_us>>kDstTimerShift);
+        const uint32_t reg=host_produces?kSrcRingConsumerInt0:kDstRingProducerInt;
+        owner_io.write(owner_io.owner,r.r0+reg,(timer<<kIntTimerShift)|(batch*r.words));
+    };
+    for(unsigned i=0;i<kCeHostPipeCount;++i){
+        const CePipe &p=ce.pipes[i];
+        if(p.hasSrc)arm_ring(p.src,true,ce_vector,1u,0u);
+        if(p.hasDst)arm_ring(p.status,false,ce_vector,1u,4096u);
+    }
+    if(dp.programmed){
+        arm_ring(dp.txComp,false,dp_vector,256u,1000u);
+        arm_ring(dp.reo,false,dp_vector,128u,500u);
+        arm_ring(dp.reoExc,false,dp_vector,1u,256u);
+        arm_ring(dp.rel3,false,dp_vector,1u,256u);
+    }
+    return 0;
 }

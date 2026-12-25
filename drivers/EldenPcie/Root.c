@@ -98,7 +98,9 @@ static int parf(EldenPcieRoot *r){
     for(unsigned i=0;i<sizeof(writes)/sizeof(writes[0]);i++)if((rc=update(r,EldenPcieParf,writes[i][0],UINT32_MAX,writes[i][1])))return rc;
     if((rc=update(r,EldenPcieParf,0x40,1,0))||(rc=update(r,EldenPcieParf,0,1u<<29,0))||
        (rc=update(r,EldenPcieParf,0x174,1u<<4,1u<<4))||(rc=update(r,EldenPcieParf,0x20,1u<<5,0))||
-       (rc=update(r,EldenPcieParf,0x1a8,1u<<31,1u<<31)))return rc;
+       (rc=update(r,EldenPcieParf,0x1a8,1u<<31,1u<<31))||
+       /* Sprint 13A WifiIrq: open PARF_INT_ALL_MASK MSI lines 0..7 (bits 30:23, non-sticky across GCC reset). */
+       (rc=update(r,EldenPcieParf,0x22c,0xffu<<23,0xffu<<23)))return rc;
     return 0;
 }
 static int phy_admit(void *p,uint64_t epoch){EldenPcieRoot *r=p;return !r->clocks_ready||r->perst_high||r->epoch!=epoch?-11:admit(r);}
@@ -159,18 +161,27 @@ static int release_perst(EldenPcieRoot *r){
     return -110;
 }
 static int link_up(EldenPcieRoot *r){
-    int rc=update(r,EldenPcieParf,0x1b0,1u<<8,1u<<8);if(rc)return rc;
-    uint64_t began=r->io.now_us(r->io.context);
-    for(unsigned n=0;n<1000;n++){
-        uint64_t now=r->io.now_us(r->io.context);if(now<began||now-began>=1000000)return -110;
-        uint32_t d0=0,d1=0;
-        if((rc=rd(r,EldenPcieDbi,0x728,&d0,false))||(rc=rd(r,EldenPcieDbi,0x72c,&d1,false)))return rc;
-        if((d0&63u)==0x11&&(d1&16u)){
-            if((rc=rd(r,EldenPcieDbi,r->root_pcie_cap+0x10,&r->link_status,false)))return rc;
-            unsigned speed=(r->link_status>>16)&15u,width=(r->link_status>>20)&63u;
-            if(speed&&speed<=r->max_gen&&width&&width<=2){now=r->io.now_us(r->io.context);return now<began||now-began>=1000000?-110:0;}
+    /* Sprint 13A (9d3d6d3 abnormal-reboot recovery): up to 3 LTSSM link-train attempts
+     * with clean LTSSM enable toggle between retries; happy path on attempt 0 is unchanged. */
+    for(unsigned attempt=0;attempt<3u;attempt++){
+        int rc=0;
+        if(attempt>0u){
+            if((rc=update(r,EldenPcieParf,0x1b0,1u<<8,0)))return rc;
+            r->io.delay_us(r->io.context,10000);
         }
-        r->io.delay_us(r->io.context,1000);
+        if((rc=update(r,EldenPcieParf,0x1b0,1u<<8,1u<<8)))return rc;
+        uint64_t began=r->io.now_us(r->io.context);
+        for(unsigned n=0;n<1000;n++){
+            uint64_t now=r->io.now_us(r->io.context);if(now<began||now-began>=1000000)break;
+            uint32_t d0=0,d1=0;
+            if((rc=rd(r,EldenPcieDbi,0x728,&d0,false))||(rc=rd(r,EldenPcieDbi,0x72c,&d1,false)))return rc;
+            if((d0&63u)==0x11&&(d1&16u)){
+                if((rc=rd(r,EldenPcieDbi,r->root_pcie_cap+0x10,&r->link_status,false)))return rc;
+                unsigned speed=(r->link_status>>16)&15u,width=(r->link_status>>20)&63u;
+                if(speed&&speed<=r->max_gen&&width&&width<=2){now=r->io.now_us(r->io.context);return now<began||now-began>=1000000?-110:0;}
+            }
+            r->io.delay_us(r->io.context,1000);
+        }
     }
     return -110;
 }

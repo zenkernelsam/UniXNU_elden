@@ -46,7 +46,7 @@ struct Host{
     uint32_t gate_enters=0,gate_exits=0,gated_sleeps=0;
     uint32_t consec_drops=0,last_packets_out=0,last_frames_in=0;
 };
-constexpr uint32_t kEldenBtClkGateDefault=1u; /* Wave 47-P38 default-off (+0 B boot-args); elden-bt-clk-gate=1 opt-in */
+constexpr uint32_t kEldenBtClkGateDefault=1u; /* Wave 47-Sprint 11 default-on (-79mA standby); elden-bt-clk-gate=0 disables */
 constexpr uint64_t kEldenBtClkGateHoldMs=1000ULL;
 constexpr unsigned kEldenBtClkGateSleepMs=250u;
 static uint32_t bt_read_screen_off(void){
@@ -262,10 +262,10 @@ extern "C" void elden_bt_host_run(void){
         int ms=pb_bridge_step(&h->bridge);if(ms<0)break;
         uint64_t now=now_ms(h);
         if(now>=report_at){
-            report_at=now+60000;char b[192];
-            snprintf(b,sizeof(b),"\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u acl=%u/%u sco=%u/%u ibs=%u slp=%u wk=%u fail=%u\n",
+            report_at=now+60000;char b[224];
+            snprintf(b,sizeof(b),"\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u paused=%u acl=%u/%u sco=%u/%u ibs=%u slp=%u wk=%u fail=%u\n",
                 h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending,
-                h->bridge.acl_out,h->bridge.acl_in,h->bridge.sco_out,h->bridge.sco_in,
+                (unsigned)h->bridge.rx_paused,h->bridge.acl_out,h->bridge.acl_in,h->bridge.sco_out,h->bridge.sco_in,
                 (unsigned)h->bridge.ibs.sleep_enabled,h->bridge.ibs.sleeps_sent,h->bridge.ibs.wakes_sent,h->bridge.ibs.failures);log(b);
         }
         unsigned sleep_ms=(unsigned)ms;
@@ -319,5 +319,13 @@ extern "C" void elden_bt_host_run(void){
     }
     if(h->clk_gated)bt_clk_gate_exit(h);
     finish(h);
+}
+extern "C" void elden_bt_host_kick(void){
+    Host *h=__atomic_load_n(&gEldenBtHost,__ATOMIC_ACQUIRE);
+    if(!h||!h->lock)return;
+    IOLockLock(h->lock);
+    h->kick=1u;
+    IOLockWakeup(h->lock,&h->kick,true);
+    IOLockUnlock(h->lock);
 }
 extern "C" unsigned elden_bt_host_state(void){return __atomic_load_n(&host_public_state,__ATOMIC_ACQUIRE);}

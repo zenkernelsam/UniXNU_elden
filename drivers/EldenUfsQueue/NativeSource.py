@@ -43,6 +43,36 @@ def commands():
     hostWaitDone (port.started);
   }'''
     text=replace(text,done,'  hostWaitDone(port.started);')
+    text=text.replace('if (hostBuildPrdsToTable (buffer, dataBytes, table) != prds) return kIOReturnBadArgument;','return kIOReturnBadArgument;')
+    text=replace(text,'  if (!gListUncached) cacheCivac (slot.utrd, 32);\n  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));\n  if (dataBytes) cacheCivac (prds ? buffer : slot.data, dataBytes);',
+                 '''  /* R2-UFS-03 & Coherent SMMU: on HW-coherent Stage-1 DMA only an outer-shareable
+   * store barrier is needed; on non-coherent bypass, aligned device-to-CPU reads
+   * (direction == 2) use dc ivac (cacheInvalidate) instead of dc civac to avoid dirty
+   * writeback racing with DMA and halve cache traffic. */
+  if (gUfsCoherent) {
+    __asm__ volatile ("dsb oshst" ::: "memory");
+  } else {
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+    cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+    if (dataBytes && !gUfsProbing) {
+      const void *dmaBuf = prds ? buffer : slot.data;
+      const uintptr_t dmaVa = reinterpret_cast<uintptr_t>(dmaBuf);
+      if (direction == 2U && (dmaVa & 63U) == 0U && (dataBytes & 63U) == 0U)
+        cacheInvalidate (dmaBuf, dataBytes);
+      else
+        cacheCivac (dmaBuf, dataBytes);
+    } else if (dataBytes) {
+      __asm__ volatile ("dsb oshst" ::: "memory");
+    }
+  }''')
+    text=replace(text,'  cacheInvalidate (slot.ucd, kPrdtOffset);\n  if (dataBytes && direction != 1) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);',
+                 '''  if (gUfsCoherent) {
+    __asm__ volatile ("dmb oshld" ::: "memory");
+  } else {
+    cacheInvalidate (slot.ucd, kPrdtOffset);
+    if (dataBytes && direction != 1 && !gUfsProbing) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+    else __asm__ volatile ("dmb oshld" ::: "memory");
+  }''')
     text=replace(text,'  *ocs = state.ocs;','''  *ocs = state.ocs;
   if(end==UfsTransferEnd::Completed&&!nativeCompleteSlot(slot,port.lastDoorbell,state.ocs,state.interruptSeen)){
     queueSignalFault();return recordTransport(kIOReturnIOError,*ocs);
@@ -94,7 +124,8 @@ def completion():
         unsigned entry=static_cast<unsigned>(__builtin_ctz(done));done&=done-1;
         int slot=gEntrySlot[entry];if(slot<0||static_cast<unsigned>(slot)>=gSlotCount)continue;
         const UfsSlot &s=gSlotGeom[slot];
-        if(!gListUncached)cacheInvalidate(s.utrd,64);
+        if(!gListUncached&&!gUfsCoherent)cacheInvalidate(s.utrd,64);
+        else __asm__ volatile("dmb oshld":::"memory");
         // A peer IRQ can land between publishing Outstanding and ringing DB.
         // OCS15 keeps that not-yet-accepted command registered for its real IRQ.
         if((*reinterpret_cast<volatile uint32_t*>(s.utrd+8)&255)==15)continue;
@@ -168,7 +199,7 @@ def recovery():
 
 def source():
     text=wait_source().decode()
-    text=replace(text,'#include <kern/thread.h>','#include <kern/thread.h>\n#include "QueueCore.h"\n#include "DmaPlan.h"\n#include "QueueCore.cpp"\n#include "DmaPlan.cpp"')
+    text=replace(text,'#include <kern/thread.h>','#include <kern/thread.h>\n#include "QueueCore.h"\n#include "DmaPlan.h"\n#include "QueueCore.cpp"\n#include "DmaPlan.cpp"\n#include "EldenUfsCoherentSmmu.h"\nextern "C" void elden_smmu_ufs_route_write_lock(void) __attribute__((weak_import));\nextern "C" void elden_smmu_ufs_route_write_unlock(void) __attribute__((weak_import));\nextern "C" int elden_smmu_ufs_route_set_bank(uint32_t,uint32_t,uint32_t) __attribute__((weak_import));\nextern "C" int elden_smmu_ufs_route_set_slot(uint32_t,uint32_t,uint32_t) __attribute__((weak_import));')
     text=replace(text,'  uintptr_t smmu = 0, cb = 0;','  uintptr_t smmu = 0, cb = 0;\n  uint32_t dmaBytes = 0;')
     text=replace(text,'#include "RootQueue.h"','#include "EldenQueuePrelude.inc"\n#include "RootQueue.h"')
     start=text.index('  gRootDiagnostic.stage = "DMA allocation";',text.index('static bool hostBringUp'))
@@ -177,8 +208,86 @@ def source():
   if(!eldenAllocateQueue(why))return false;
 '''+text[end:]
     text=replace(text,'smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes);',
-                 'smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);')
+                 '''smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  {
+    /* Sprint 13A: Opt-in UFS 4.1 HW-coherent Stage-1 SMMU (elden-ufs-coherent=1, default 0).
+     * Registers claimed bank in [60..63] and slot 0 in BootRoute.c under the shared rwlock. */
+    uint32_t coherentOpt = 0u;
+    (void)PE_parse_boot_argn("elden-ufs-coherent", &coherentOpt, sizeof(coherentOpt));
+    if (coherentOpt != 0u && gHost.smmu) {
+      uint8_t *tblVa = nullptr;
+      uint64_t tblPa = 0;
+      auto *tblDma = nativeContiguous(8192u, &tblVa, &tblPa);
+      if (tblDma && eldenufs::eldenUfsBuildIdentityTable(reinterpret_cast<uint64_t *>(tblVa), tblPa)) {
+        cacheCivac(tblVa, 8192u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        eldenufs::UfsCoherentSmmuIo cio = {};
+        cio.ctx = reinterpret_cast<void *>(gHost.smmu);
+        cio.read32 = [](void *c, uint32_t off) -> uint32_t { return read32(reinterpret_cast<uintptr_t>(c), off); };
+        cio.write32 = [](void *c, uint32_t off, uint32_t val) { write32(reinterpret_cast<uintptr_t>(c), off, val); __asm__ volatile("dsb sy" ::: "memory"); };
+        cio.delay_us = [](void *, uint32_t us) { IODelay(us); };
+        cio.route_write_lock = [](void *) { if (&elden_smmu_ufs_route_write_lock) elden_smmu_ufs_route_write_lock(); };
+        cio.route_write_unlock = [](void *) { if (&elden_smmu_ufs_route_write_unlock) elden_smmu_ufs_route_write_unlock(); };
+        cio.route_set_bank = [](void *, uint32_t b, uint32_t cb, uint32_t c2) -> int { return (&elden_smmu_ufs_route_set_bank) ? elden_smmu_ufs_route_set_bank(b, cb, c2) : 0; };
+        cio.route_set_slot = [](void *, uint32_t s, uint32_t smr, uint32_t s2cr) -> int { return (&elden_smmu_ufs_route_set_slot) ? elden_smmu_ufs_route_set_slot(s, smr, s2cr) : 0; };
+        eldenufs::UfsCoherentSmmuResult cres = {};
+        int crc = eldenufs::eldenUfsProgramCoherentSmmu(cio, tblPa, &cres);
+        if (crc == 0 && cres.active) {
+          gUfsCoherentBank = cres.bank; /* Retains tblDma; snoop-verified after hostStartQueue */
+          gUfsCoherentPages = cres.pages;
+          IOLog("ELDEN_UFS_COHERENT staged=1 bank=%u asid=%u cbar=%08x sctlr=%08x s2cr=%08x\\n",
+                cres.bank, cres.asid, cres.cbar, cres.sctlr, cres.s2cr);
+        } else {
+          tblDma->release();
+          IOLog("ELDEN_UFS_COHERENT active=0 rc=%d err=%s (kept CB0 bypass)\\n",
+                crc, cres.error ? cres.error : "unknown");
+        }
+      } else if (tblDma) {
+        tblDma->release();
+      }
+    }
+  }''')
     text=replace(text,'  if (!hostStartQueue (why)) return false;','  if(!eldenUpgradeQueue(why))return false;\n  if (!hostStartQueue (why)) return false;')
+    text=replace(text,'      gHost.ready = true;\n      eldenUfsIrqStart();\n      return true;',
+                 '''      gHost.ready = true;
+      eldenUfsIrqStart();
+      /* ShengUfs@e4bff38 snoop verification gate: prove controller snoops dirty CPU
+       * cache lines on zero-copy DMA before omitting cache maintenance (gUfsCoherent). */
+      if (gUfsCoherentBank != 0xffffffffu && gHost.smmu && !queueFailed()) {
+        uint8_t *ref = static_cast<uint8_t *>(IOMalloc(4096u));
+        uint8_t *probe = eldenAllocateSnapshot(4096u);
+        bool snoopOk = false;
+        if (ref && probe && hostRead4k(0, 1, 1, ref) == kIOReturnSuccess && memcmp(ref, "EFI PART", 8) == 0) {
+          memset(probe, 0x5a, 4096u); /* dirty CPU cache lines; NOT cleaned under gUfsProbing */
+          gUfsProbing = true;
+          const IOReturn prc = hostRead4k(0, 1, 1, probe);
+          gUfsProbing = false;
+          const uint32_t cbFsr = read32(gHost.smmu, (gUfsCoherentPages + gUfsCoherentBank) * 4096u + 0x58u);
+          snoopOk = (prc == kIOReturnSuccess && cbFsr == 0u && memcmp(probe, ref, 4096u) == 0);
+        }
+        if (ref) IOFree(ref, 4096u);
+        if (snoopOk) {
+          gUfsCoherent = true;
+          IOLog("ELDEN_UFS_COHERENT active=1 snoop=PASS bank=%u\\n", gUfsCoherentBank);
+        } else {
+          gUfsCoherent = false;
+          if (!queueFailed() && !read32(gHost.hc, 0x58u)) {
+            eldenufs::UfsCoherentSmmuIo rio = {};
+            rio.ctx = reinterpret_cast<void *>(gHost.smmu);
+            rio.read32 = [](void *c, uint32_t off) -> uint32_t { return read32(reinterpret_cast<uintptr_t>(c), off); };
+            rio.write32 = [](void *c, uint32_t off, uint32_t val) { write32(reinterpret_cast<uintptr_t>(c), off, val); __asm__ volatile("dsb sy" ::: "memory"); };
+            rio.delay_us = [](void *, uint32_t us) { IODelay(us); };
+            rio.route_write_lock = [](void *) { if (&elden_smmu_ufs_route_write_lock) elden_smmu_ufs_route_write_lock(); };
+            rio.route_write_unlock = [](void *) { if (&elden_smmu_ufs_route_write_unlock) elden_smmu_ufs_route_write_unlock(); };
+            rio.route_set_bank = [](void *, uint32_t b, uint32_t cb, uint32_t c2) -> int { return (&elden_smmu_ufs_route_set_bank) ? elden_smmu_ufs_route_set_bank(b, cb, c2) : 0; };
+            rio.route_set_slot = [](void *, uint32_t s, uint32_t smr, uint32_t s2cr) -> int { return (&elden_smmu_ufs_route_set_slot) ? elden_smmu_ufs_route_set_slot(s, smr, s2cr) : 0; };
+            eldenufs::eldenUfsRollbackCoherentSmmu(rio, gUfsCoherentPages, gUfsCoherentBank);
+          }
+          gUfsCoherentBank = 0xffffffffu;
+          IOLog("ELDEN_UFS_COHERENT active=0 snoop=FAIL fallback=bypass\\n");
+        }
+      }
+      return true;''')
     text=replace(text,'''  uint8_t *bounce = nullptr;
   IOLock *windowLock = nullptr;
   bool online = false;''',(HERE/'NativeWindow.inc').read_text())

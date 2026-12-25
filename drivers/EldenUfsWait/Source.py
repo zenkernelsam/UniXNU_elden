@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'drivers/EldenCpuActivation'))
 from EarlyStorageSource import source as guarded_source,recovery as guarded_recovery
 CPU=ROOT/'profiles/v91/sources/cpu/ArmCpu.cpp'
-CPU_SHA='f48f1b313b2a5034a461f685a4fd0d4c40eace4268389a318c12c8fa7a98ff9a'
+CPU_SHA='b61640b0aec68f47aa177ae43cd15deb594786cf65da62f0c6d65c0225934b76'
 COMMANDS=ROOT/'profiles/v91/native-build/extra/05dd92a331a2/RootCommands.h'
 COMMANDS_SHA='05dd92a331a20657b3773278011a913b74cf8c220b98fd3e96aebeea3190d8df'
 def replace(text,old,new):
@@ -28,6 +28,9 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t id,bool edge,void(*handler)(void*
   }
   IOLockLock(lock);IOReturn result=eldenSpiAttachUnlocked(id,edge,handler,context,readback,router);IOLockUnlock(lock);return result;
 }
+'''
+    if 'armcpu_spi_mask' not in text:
+        text+='''
 extern "C" IOReturn armcpu_spi_mask(uint32_t id,bool masked){
   if(!gDist||!armcpu_gic_ready||id<32||id>=1020)return kIOReturnNotReady;
   uint32_t used=__atomic_load_n(&gSpiUsed,__ATOMIC_ACQUIRE);bool found=false;

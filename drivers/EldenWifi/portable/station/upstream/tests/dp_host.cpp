@@ -381,20 +381,22 @@ int main()
   }
   // a frame not acknowledged (reason 2), one released by the firmware, one with a cookie that is not in flight
   {
-    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));   // buffer 0 again, slot 1
+    const uint32_t nextIdx = dp.txNextHint % kDpTxBuffers;
+    CHECK(dpSend(dp, io, out.data(), uint32_t(out.size())));
     uint8_t *e = dp.txComp.va + 8 * 4;
-    put32(e, uint32_t(dp.tx[0].bus));
-    put32(e + 4, (uint32_t(dp.tx[0].bus >> 32) & 0xffu) | 5u << 8);
+    put32(e, uint32_t(dp.tx[nextIdx].bus));
+    put32(e + 4, (uint32_t(dp.tx[nextIdx].bus >> 32) & 0xffu) | 5u << 8 | nextIdx << 12);
     put32(e + 8, kDpRelSrcTqm | 2u << kDpTqmReasonShift);
     e += 32;
-    put32(e, uint32_t(dp.tx[3].bus));
-    put32(e + 4, (uint32_t(dp.tx[3].bus >> 32) & 0xffu) | 5u << 8 | 3u << 12);
+    const uint32_t badIdx = (nextIdx + 2u) % kDpTxBuffers;
+    put32(e, uint32_t(dp.tx[badIdx].bus));
+    put32(e + 4, (uint32_t(dp.tx[badIdx].bus >> 32) & 0xffu) | 5u << 8 | badIdx << 12);
     put32(e + 8, kDpRelSrcFw);
     *dp.txComp.theirs = 3 * dp.txComp.words;
     CHECK(dpPoll(dp, io, deliver) == 2);
     CHECK(dp.st.txNotAcked == 1 && dp.st.txFwReleased == 1 && dp.st.txBadCookie == 1);
     CHECK(dp.st.lastTxSource == kDpRelSrcFw);   // the last one seen
-    CHECK(!dp.tx[0].busy);
+    CHECK(!dp.tx[nextIdx].busy);
   }
   // the limits: too short, too long, every buffer in flight
   CHECK(!dpSend(dp, io, out.data(), 10) && dp.st.txTooLong == 1);

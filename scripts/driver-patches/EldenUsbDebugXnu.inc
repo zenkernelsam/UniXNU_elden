@@ -251,6 +251,9 @@ static inline bool eldenUsbLinkUnpluggedOrSusp(uint32_t link) {
 static void eldenUsbPhyWake(const char *reason) {
   if(!__atomic_load_n(&gEldenUsbPhy.suspended,__ATOMIC_ACQUIRE))return;
   if(!gEldenUsb.active||gEldenUsb.failed||!gEldenUsb.regs)return;
+  const bool inPanic = panic_active() ||
+      (reason && reason[0]=='p' && reason[1]=='a' && reason[2]=='n' &&
+       reason[3]=='i' && reason[4]=='c' && reason[5]=='\0');
   if(gEldenUsbPhy.savedValid) {
     eldenDwcWrite(nullptr,kEldenDwc3Gusb2PhyCfg0,gEldenUsbPhy.savedG2);
     eldenDwcWrite(nullptr,kEldenDwc3Gusb3PipeCtl0,gEldenUsbPhy.savedG3);
@@ -264,7 +267,8 @@ static void eldenUsbPhyWake(const char *reason) {
   __atomic_store_n(&gEldenUsbPhy.suspended,0u,__ATOMIC_RELEASE);
   ++gEldenUsbPhy.exitCount;
   gEldenUsbIdle.lastActivityMs=eldenUsbNowMs();
-  if(gEldenUsbPhy.exitCount<=4u)
+  /* R9-GAP-04: Never call IOLog inside panic hook (re-entrancy deadlock). */
+  if(!inPanic && gEldenUsbPhy.exitCount<=4u)
     IOLog("ELDEN_USB_PHY_SLEEP state=wake reason=%s exits=%u\n",reason?reason:"?",gEldenUsbPhy.exitCount);
 }
 static bool eldenUsbPhyCanSuspend(uint64_t nowMs,bool hadIo,const struct dwc3_snapshot *snap) {
@@ -838,11 +842,27 @@ static void eldenUsbCheckAppleXdci() {
   }
   __atomic_store_n(&gEldenUsbApplePending,0u,__ATOMIC_RELEASE);
   __atomic_store_n(&gEldenUsbAppleResumeCdc,0u,__ATOMIC_RELEASE);
-  if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)) {
-    gEldenUsb.active=false;
-    __atomic_store_n(&gEldenUsbBudgetUa,0u,__ATOMIC_RELEASE);
-    dwc3_stop(eldenDwc());
-    __sync_lock_release(&gEldenUsb.busy);
+  int stopRc=-16;
+  for(unsigned tries=0;tries<2u;++tries) {
+    if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)) {
+      gEldenUsb.active=false;
+      __atomic_store_n(&gEldenUsbBudgetUa,0u,__ATOMIC_RELEASE);
+      eldenUsbPhyWake("handoff");
+      stopRc=dwc3_stop(eldenDwc());
+      __sync_lock_release(&gEldenUsb.busy);
+      if(stopRc==0)break;
+    }
+    IOSleep(5);
+  }
+  /* R3-USB-08/09: Refuse AppleUSBXDCI handoff if DWC3 failed to halt (DEVCTRLHLT). */
+  if(stopRc!=0) {
+    IOLog("ELDEN_USB: eusb=apple refused; dwc3_stop failed rc=%d (DSTS=%08x); restoring COM13 CDC\n",
+          stopRc,gEldenUsb.regs?eldenDwcRead(nullptr,0xc70c):0u);
+    if(eldenUsbInitialize()) {
+      gEldenUsb.readyReported=false;
+      gEldenUsbIdle.lastActivityMs=eldenUsbNowMs();
+    }
+    return;
   }
   const uint32_t timeoutSec=__atomic_load_n(&gEldenUsbAppleTimeoutSec,__ATOMIC_ACQUIRE);
   const int rc=elden_usb_xdci_handoff?elden_usb_xdci_handoff(timeoutSec):-1;
@@ -914,8 +934,9 @@ static void eldenUsbWorker(void *,wait_result_t) {
     IOSleep(sleepMs);
   }
   __atomic_store_n(&gEldenUsbBudgetUa,0,__ATOMIC_RELEASE);
-  if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)){eldenUsbPhyWake("stop");dwc3_stop(eldenDwc());__sync_lock_release(&gEldenUsb.busy);}
-  IOLog("ELDEN_USB: stopped trace=%u a=%x b=%x; DMA retained\n",gEldenUsb.traceEvent,gEldenUsb.traceA,gEldenUsb.traceB);
+  int exitStopRc=0;
+  if(__sync_bool_compare_and_swap(&gEldenUsb.busy,0,1)){eldenUsbPhyWake("stop");exitStopRc=dwc3_stop(eldenDwc());__sync_lock_release(&gEldenUsb.busy);}
+  IOLog("ELDEN_USB: stopped stop_rc=%d trace=%u a=%x b=%x; DMA retained\n",exitStopRc,gEldenUsb.traceEvent,gEldenUsb.traceA,gEldenUsb.traceB);
   thread_terminate(current_thread());
 }
 static void eldenStartUsbDebug() {

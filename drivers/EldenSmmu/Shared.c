@@ -212,7 +212,7 @@ int elden_smmu_shared_observe_prepared(EldenSmmuShared *storage,uint64_t owner,u
     if(identity(s,owner,epoch)||!enabled_group(s,group)||!(s->status.installed&bit(group))||s->status.route_committed)return leave(s,-116);
     rc=prepared_observe(s,group);return leave(s,rc?failed(s,rc):0);
 }
-static int routes_observe(struct shared *s){
+static int routes_observe_locked(struct shared *s){
     int rc=equal(s,0,Cr0);if(!rc)rc=equal(s,0x20,Id0);if(!rc)rc=equal(s,0x24,Id1);if(!rc)rc=equal(s,0x28,Id2);if(!rc)rc=equal(s,0x48,0);if(rc)return rc;
     const uint32_t active[]={0x80000060u,0x80000540u,0x80020800u,0x80000040u,0x80000480u,0x80000540u,0x80000480u};
     for(unsigned i=0;i<132;i++)for(unsigned kind=0;kind<2;kind++){
@@ -229,22 +229,36 @@ static int routes_observe(struct shared *s){
     }
     return equal(s,0x80000,s->cb0);
 }
+static int routes_observe(struct shared *s){
+    elden_smmu_route_read_lock();
+    int rc=routes_observe_locked(s);
+    elden_smmu_route_read_unlock();
+    return rc;
+}
 /* Track only writes whose actual callbacks succeeded. This full fresh
  * snapshot precedes every write, including the original programmer's writes.
  * Applied-error uncertainty never authorizes a guessed rollback image. */
-static int layout_observe(struct shared *s,int touch){
+static int layout_observe_locked(struct shared *s,int touch){
     int rc=equal(s,0,Cr0);if(!rc)rc=equal(s,0x20,Id0);if(!rc)rc=equal(s,0x24,Id1);if(!rc)rc=equal(s,0x28,Id2);if(!rc)rc=equal(s,0x48,0);if(rc)return rc;
     const uint32_t active[]={0x80000060u,0x80000540u,0x80020800u,0x80000040u,0x80000480u,0x80000540u,0x80000480u};
     for(unsigned slot=0;slot<132;slot++)for(unsigned kind=0;kind<2;kind++){
         uint32_t off=(kind?0xc00:0x800)+4*slot,base=kind?(slot<7?slot:InvalidS2cr):(slot<7?active[slot]:0),expected=base;
         for(unsigned i=0;i<s->status.route_count;i++)if(s->routes[i].slot==slot)expected=kind?s->route_s2cr[i]:s->route_smr[i];
+        if(touch){
+            uint32_t dyn=expected;
+            if(!elden_smmu_boot_routes_peek(s->ops.context,s->config.epoch,off,base,&dyn)&&dyn!=base)expected=dyn;
+        }
         if(touch&&slot==7){rc=result(s->ops.peer_route(s->ops.context,s->config.owner,s->config.epoch,off,base,&expected));if(rc)return rc;
             if(expected!=base&&expected!=(kind?0u:0x800000a3u))return -116;}
         if((rc=equal(s,off,expected)))return rc;
     }
     for(unsigned bank=0;bank<83;bank++)for(unsigned kind=0;kind<2;kind++){
-        uint32_t off=(kind?0x1800:0x1000)+4*bank,expected=bank<7?(kind?1u:0x1f000u):0;
+        uint32_t off=(kind?0x1800:0x1000)+4*bank,base=bank<7?(kind?1u:0x1f000u):0,expected=base;
         for(unsigned group=0;group<3;group++)if(enabled_group(s,group)&&s->leases[group].bank==bank)expected=kind?s->bank_cba2r[group]:s->bank_cbar[group];
+        if(touch){
+            uint32_t dyn=expected;
+            if(!elden_smmu_boot_routes_peek(s->ops.context,s->config.epoch,off,base,&dyn)&&dyn!=base)expected=dyn;
+        }
         if((rc=equal(s,off,expected)))return rc;
     }
     if((rc=equal(s,0x80000,s->cb0)))return rc;
@@ -262,6 +276,12 @@ static int layout_observe(struct shared *s,int touch){
             for(unsigned group=0;group<3;group++)if(enabled_group(s,group)&&(s->leases[group].asid==low>>16||s->leases[group].asid==high>>16))return -16;
         }
     }return 0;
+}
+static int layout_observe(struct shared *s,int touch){
+    if(touch)elden_smmu_route_read_lock();
+    int rc=layout_observe_locked(s,touch);
+    if(touch)elden_smmu_route_read_unlock();
+    return rc;
 }
 static int write_guard(struct shared *s){
     unsigned group=s->write_group;if(!enabled_group(s,group)||!s->write_mode)return -13;

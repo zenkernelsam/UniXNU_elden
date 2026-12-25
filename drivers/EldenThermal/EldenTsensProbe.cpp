@@ -17,6 +17,8 @@ volatile int32_t elden_thermal_mc[ELDEN_TSENS_CONTROLLERS][ELDEN_TSENS_SENSORS];
 volatile uint32_t elden_thermal_over[ELDEN_TSENS_CONTROLLERS];
 volatile int32_t elden_thermal_now[ELDEN_THERMAL_GROUPS];
 volatile int32_t elden_thermal_peak[ELDEN_THERMAL_GROUPS];
+/* R2-THM-03: Seqlock around elden_thermal_now[0..6] so cross-group reads never tear. */
+volatile uint32_t elden_thermal_seq;
 void elden_tsens_probe(void);
 void elden_tsens_sample(void);
 }
@@ -79,6 +81,9 @@ void sampleTemperatures() {
     }
     int32_t now[ELDEN_THERMAL_GROUPS];
     elden_tsens_groups(mc, now);
+    const uint32_t seq = __atomic_load_n(&elden_thermal_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&elden_thermal_seq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) {
         elden_thermal_now[g] = now[g];
         if (now[g] != ELDEN_THERMAL_NONE &&
@@ -86,6 +91,7 @@ void sampleTemperatures() {
             elden_thermal_peak[g] = now[g];
         }
     }
+    __atomic_store_n(&elden_thermal_seq, seq + 2u, __ATOMIC_RELEASE);
 }
 } // namespace
 
@@ -123,7 +129,12 @@ extern "C" void elden_tsens_probe(void) {
 
 extern "C" void elden_tsens_sample(void) {
     if (!gReady) return;
-    if (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL)) return;
+    /* R2-THM-03: Bounded short spin-wait (<= 2 ms) instead of dropping samples on gBusy contention. */
+    unsigned waited = 0u;
+    while (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL)) {
+        if (++waited > 200u) return;
+        IODelay(10);
+    }
     sampleTemperatures();
     elden_thermal_info[0] = 2u;
     elden_thermal_info[1] = elden_thermal_info[1] + 1u;

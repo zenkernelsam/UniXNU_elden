@@ -15,7 +15,14 @@ static int eldenAh8Change(bool start){
 }
 extern "C" int elden_ufs_idle_stop(){
     int result=-1;
-    for(unsigned n=0;n<300&&result==-1;n++){result=eldenAh8Change(false);if(result==-1)IOSleep(10);}
+    for(unsigned n=0;n<300&&result==-1;n++){
+        result=eldenAh8Change(false);
+        if(result==-1){
+            if(!queueReady()||!eldenUfsIrqRunning()||panic_active()||
+               (gEldenAh8.phase==EldenAh8Control::Held&&gEldenAh8.error>=8))break;
+            IOSleep(10);
+        }
+    }
     IOLog("ELDEN_UFS_IDLE stop=%d phase=%u error=%u active=%u\n",result,static_cast<unsigned>(gEldenAh8.phase),gEldenAh8.error,__atomic_load_n(&gEldenAh8Active,__ATOMIC_ACQUIRE));
     return result;
 }

@@ -6,13 +6,17 @@ static const void *owner;
 static EldenSmmuBootRoute intended,published;
 static EldenSmmuBootRoute planned_set[EldenSmmuBootMaxRoutes],published_set[EldenSmmuBootMaxRoutes];
 static uint64_t set_epoch;static unsigned set_count,set_mode,reservation_ready;
-/* G9-01: Strictly scoped Iris VPU 3.5 dynamic SMMU route state + atomic rwlock. */
+/* G9-01 + G13A: Strictly scoped dynamic SMMU route state + writer-priority atomic rwlock. */
 static volatile uint32_t video_rwlock;
+static volatile uint32_t video_rwlock_writers_waiting;
 static uint32_t video_bank_active,video_bank,video_cbar,video_cba2r;
 static uint32_t video_slot_active[2],video_slot[2],video_smr[2],video_s2cr[2];
 /* G11-USB-COEX: Strictly scoped Apple USB xDCI (eusb=apple) high-bank lease. */
 static uint32_t usb_bank_active,usb_bank,usb_cbar,usb_cba2r;
 static uint32_t usb_slot_active,usb_slot,usb_smr,usb_s2cr;
+/* G13A-UFS-COEX: Strictly scoped UFS 4.1 HW-coherent S1 bank [60..63] on slot 0 (SID 0x60). */
+static uint32_t ufs_bank_active,ufs_bank,ufs_cbar,ufs_cba2r;
+static uint32_t ufs_slot_active,ufs_slot,ufs_smr,ufs_s2cr;
 
 static inline void smmu_cpu_pause(void){
 #if defined(__aarch64__)
@@ -23,8 +27,56 @@ static inline void smmu_cpu_pause(void){
     __asm__ volatile("":::"memory");
 #endif
 }
+static int boot_owns_bank(uint32_t bank){
+    unsigned current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if(current!=EldenSmmuBootReady&&current!=EldenSmmuBootSealedReady)return 0;
+    if(set_mode){
+        for(unsigned i=0;i<set_count;i++)if(published_set[i].bank>=7u&&published_set[i].bank==bank)return 1;
+        return 0;
+    }
+    return published.bank>=7u&&published.bank==bank;
+}
+static int boot_owns_slot(uint32_t slot){
+    unsigned current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if(current!=EldenSmmuBootReady&&current!=EldenSmmuBootSealedReady)return 0;
+    if(set_mode){
+        for(unsigned i=0;i<set_count;i++)if(published_set[i].slot==slot)return 1;
+        return 0;
+    }
+    return published.slot==slot;
+}
+static uint32_t apply_dynamic_routes(uint32_t offset,uint32_t value){
+    if(__atomic_load_n(&video_bank_active,__ATOMIC_ACQUIRE)){
+        if(offset==0x1000u+4u*video_bank)value=video_cbar;
+        else if(offset==0x1800u+4u*video_bank)value=video_cba2r;
+    }
+    for(unsigned k=0;k<2u;k++){
+        if(__atomic_load_n(&video_slot_active[k],__ATOMIC_ACQUIRE)){
+            if(offset==0x800u+4u*video_slot[k])value=video_smr[k];
+            else if(offset==0xc00u+4u*video_slot[k])value=video_s2cr[k];
+        }
+    }
+    if(__atomic_load_n(&usb_bank_active,__ATOMIC_ACQUIRE)){
+        if(offset==0x1000u+4u*usb_bank)value=usb_cbar;
+        else if(offset==0x1800u+4u*usb_bank)value=usb_cba2r;
+    }
+    if(__atomic_load_n(&usb_slot_active,__ATOMIC_ACQUIRE)){
+        if(offset==0x800u+4u*usb_slot)value=usb_smr;
+        else if(offset==0xc00u+4u*usb_slot)value=usb_s2cr;
+    }
+    if(__atomic_load_n(&ufs_bank_active,__ATOMIC_ACQUIRE)){
+        if(offset==0x1000u+4u*ufs_bank)value=ufs_cbar;
+        else if(offset==0x1800u+4u*ufs_bank)value=ufs_cba2r;
+    }
+    if(__atomic_load_n(&ufs_slot_active,__ATOMIC_ACQUIRE)){
+        if(offset==0x800u+4u*ufs_slot)value=ufs_smr;
+        else if(offset==0xc00u+4u*ufs_slot)value=ufs_s2cr;
+    }
+    return value;
+}
 void elden_smmu_route_read_lock(void){
     for(;;){
+        if(__atomic_load_n(&video_rwlock_writers_waiting,__ATOMIC_ACQUIRE)!=0u){smmu_cpu_pause();continue;}
         uint32_t v=__atomic_load_n(&video_rwlock,__ATOMIC_ACQUIRE);
         if((v&0x80000000u)!=0u){smmu_cpu_pause();continue;}
         if(__atomic_compare_exchange_n(&video_rwlock,&v,v+1u,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
@@ -34,9 +86,13 @@ void elden_smmu_route_read_unlock(void){
     __atomic_sub_fetch(&video_rwlock,1u,__ATOMIC_RELEASE);
 }
 void elden_smmu_video_route_write_lock(void){
+    __atomic_add_fetch(&video_rwlock_writers_waiting,1u,__ATOMIC_ACQ_REL);
     for(;;){
         uint32_t expected=0u;
-        if(__atomic_compare_exchange_n(&video_rwlock,&expected,0x80000000u,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
+        if(__atomic_compare_exchange_n(&video_rwlock,&expected,0x80000000u,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
+            __atomic_sub_fetch(&video_rwlock_writers_waiting,1u,__ATOMIC_RELEASE);
+            return;
+        }
         smmu_cpu_pause();
     }
 }
@@ -46,8 +102,13 @@ void elden_smmu_video_route_write_unlock(void){
 int elden_smmu_video_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r){
     if(bank<64u||bank>=83u)return -22;
     if((cbar!=0u&&cbar!=0x0001f300u)||(cba2r!=0u&&cba2r!=1u))return -22;
+    const uint32_t active=(cbar||cba2r)?1u:0u;
+    if(active){
+        if(boot_owns_bank(bank))return -16;
+        if(__atomic_load_n(&usb_bank_active,__ATOMIC_ACQUIRE)&&usb_bank==bank)return -16;
+    }
     video_bank=bank;video_cbar=cbar;video_cba2r=cba2r;
-    __atomic_store_n(&video_bank_active,(cbar||cba2r)?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&video_bank_active,active,__ATOMIC_RELEASE);
     return 0;
 }
 int elden_smmu_video_route_set_slot(unsigned idx,uint32_t slot,uint32_t smr,uint32_t s2cr){
@@ -55,8 +116,15 @@ int elden_smmu_video_route_set_slot(unsigned idx,uint32_t slot,uint32_t smr,uint
     if(smr!=0u&&smr!=0x80001940u&&smr!=0x80001947u)return -22;
     const int legal_s2cr=(s2cr==0x0300006eu||s2cr==0x00020000u||(s2cr>=64u&&s2cr<83u));
     if(!legal_s2cr)return -22;
+    const uint32_t active=(smr!=0u||s2cr!=0x0300006eu)?1u:0u;
+    if(active){
+        if(boot_owns_slot(slot))return -16;
+        if(__atomic_load_n(&video_slot_active[1u-idx],__ATOMIC_ACQUIRE)&&video_slot[1u-idx]==slot)return -16;
+        if(__atomic_load_n(&usb_slot_active,__ATOMIC_ACQUIRE)&&usb_slot==slot)return -16;
+        if(s2cr>=64u&&s2cr<83u&&__atomic_load_n(&usb_bank_active,__ATOMIC_ACQUIRE)&&usb_bank==s2cr)return -16;
+    }
     video_slot[idx]=slot;video_smr[idx]=smr;video_s2cr[idx]=s2cr;
-    __atomic_store_n(&video_slot_active[idx],(smr!=0u||s2cr!=0x0300006eu)?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&video_slot_active[idx],active,__ATOMIC_RELEASE);
     return 0;
 }
 void elden_smmu_usb_route_write_lock(void){elden_smmu_video_route_write_lock();}
@@ -64,18 +132,58 @@ void elden_smmu_usb_route_write_unlock(void){elden_smmu_video_route_write_unlock
 int elden_smmu_usb_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r){
     if(bank<64u||bank>=83u)return -22;
     if((cbar!=0u&&cbar!=0x0001f300u)||(cba2r!=0u&&cba2r!=1u))return -22;
+    const uint32_t active=(cbar||cba2r)?1u:0u;
+    if(active){
+        if(boot_owns_bank(bank))return -16;
+        if(__atomic_load_n(&video_bank_active,__ATOMIC_ACQUIRE)&&video_bank==bank)return -16;
+    }
     usb_bank=bank;usb_cbar=cbar;usb_cba2r=cba2r;
-    __atomic_store_n(&usb_bank_active,(cbar||cba2r)?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&usb_bank_active,active,__ATOMIC_RELEASE);
     return 0;
 }
 int elden_smmu_usb_route_set_slot(uint32_t slot,uint32_t smr,uint32_t s2cr){
-    /* G12-DISP-SMMU: Protect Apps SMMU boot slots 0..6 and touch slot 7, plus boot banks 0..6. */
-    if(slot<8u||slot>=128u)return -22;
+    /* G13A-SMMU: Protect boot slots 0,1,2,4,5,6 and touch slot 7; allow exact ABL
+     * USB slot 3 (SID 0x40) or free dynamic slot [8..127]. Protect boot banks 0..6
+     * (except restoring ABL slot 3 to baseline s2cr=3u) and early banks 7..63. */
+    if((slot!=3u&&slot<8u)||slot>=128u)return -22;
     if(smr!=0u&&smr!=0x80000040u)return -22;
-    const int legal_s2cr=(s2cr==0x0300006eu||s2cr==0x00020000u||(s2cr>=7u&&s2cr<83u));
+    const int restore_abl_slot3=(slot==3u&&smr==0x80000040u&&s2cr==3u);
+    const int clear_slot=(smr==0u&&s2cr==0x0300006eu);
+    const int legal_s2cr=(restore_abl_slot3||s2cr==0x0300006eu||s2cr==0x00020000u||(s2cr>=64u&&s2cr<83u));
     if(!legal_s2cr)return -22;
+    const uint32_t active=(clear_slot||restore_abl_slot3)?0u:1u;
+    if(active){
+        if(slot>=8u&&boot_owns_slot(slot))return -16;
+        for(unsigned k=0;k<2u;k++){
+            if(__atomic_load_n(&video_slot_active[k],__ATOMIC_ACQUIRE)&&video_slot[k]==slot)return -16;
+        }
+        if(s2cr>=64u&&s2cr<83u&&__atomic_load_n(&video_bank_active,__ATOMIC_ACQUIRE)&&video_bank==s2cr)return -16;
+    }
     usb_slot=slot;usb_smr=smr;usb_s2cr=s2cr;
-    __atomic_store_n(&usb_slot_active,(smr!=0u||s2cr!=0x0300006eu)?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&usb_slot_active,active,__ATOMIC_RELEASE);
+    return 0;
+}
+void elden_smmu_ufs_route_write_lock(void){elden_smmu_video_route_write_lock();}
+void elden_smmu_ufs_route_write_unlock(void){elden_smmu_video_route_write_unlock();}
+int elden_smmu_ufs_route_set_bank(uint32_t bank,uint32_t cbar,uint32_t cba2r){
+    if(bank<60u||bank>=64u)return -22;
+    if((cbar!=0u&&cbar!=0x0001f300u)||(cba2r!=0u&&cba2r!=1u))return -22;
+    const uint32_t active=(cbar||cba2r)?1u:0u;
+    if(active&&boot_owns_bank(bank))return -16;
+    ufs_bank=bank;ufs_cbar=cbar;ufs_cba2r=cba2r;
+    __atomic_store_n(&ufs_bank_active,active,__ATOMIC_RELEASE);
+    return 0;
+}
+int elden_smmu_ufs_route_set_slot(uint32_t slot,uint32_t smr,uint32_t s2cr){
+    if(slot!=0u)return -22;
+    const int restore_cb0=(smr==0x80000060u&&s2cr==0u);
+    const int clear_slot=(smr==0u&&s2cr==0x0300006eu);
+    if(!clear_slot&&smr!=0x80000060u)return -22;
+    if(!restore_cb0&&!clear_slot&&(s2cr<60u||s2cr>=64u))return -22;
+    const uint32_t active=(restore_cb0||clear_slot)?0u:1u;
+    if(active&&boot_owns_bank(s2cr))return -16;
+    ufs_slot=slot;ufs_smr=smr;ufs_s2cr=s2cr;
+    __atomic_store_n(&ufs_slot_active,active,__ATOMIC_RELEASE);
     return 0;
 }
 
@@ -156,7 +264,9 @@ static uint32_t route_value(const EldenSmmuBootRoute *r,uint32_t offset,uint32_t
 int elden_smmu_boot_routes_peek(const void *provider,uint64_t epoch,uint32_t offset,uint32_t baseline,uint32_t *expected){
     if(!expected)return -22;unsigned current=elden_smmu_boot_route_state();
     if((current!=EldenSmmuBootReady&&current!=EldenSmmuBootSealedReady)||!__atomic_load_n(&reservation_ready,__ATOMIC_ACQUIRE)||!set_mode||provider!=owner||!provider||epoch!=set_epoch)return -16;
-    uint32_t value=baseline;for(unsigned i=0;i<set_count;i++)value=route_value(&published_set[i],offset,value);*expected=value;return 0;
+    uint32_t value=baseline;for(unsigned i=0;i<set_count;i++)value=route_value(&published_set[i],offset,value);
+    value=apply_dynamic_routes(offset,value);
+    *expected=value;return 0;
 }
 int elden_smmu_boot_route_commit(const void *provider,const EldenSmmuBootRoute *observed){
     if(elden_smmu_boot_route_state()!=EldenSmmuBootPreparing||!__atomic_load_n(&reservation_ready,__ATOMIC_ACQUIRE)||set_mode)return -16;
@@ -193,23 +303,6 @@ int elden_smmu_boot_route_expected(uint32_t offset,uint32_t baseline,uint32_t *e
         if(set_mode)for(unsigned i=0;i<set_count;i++)value=route_value(&published_set[i],offset,value);
         else value=route_value(&published,offset,value);
     }
-    if(__atomic_load_n(&video_bank_active,__ATOMIC_ACQUIRE)){
-        if(offset==0x1000u+4u*video_bank)value=video_cbar;
-        else if(offset==0x1800u+4u*video_bank)value=video_cba2r;
-    }
-    for(unsigned k=0;k<2u;k++){
-        if(__atomic_load_n(&video_slot_active[k],__ATOMIC_ACQUIRE)){
-            if(offset==0x800u+4u*video_slot[k])value=video_smr[k];
-            else if(offset==0xc00u+4u*video_slot[k])value=video_s2cr[k];
-        }
-    }
-    if(__atomic_load_n(&usb_bank_active,__ATOMIC_ACQUIRE)){
-        if(offset==0x1000u+4u*usb_bank)value=usb_cbar;
-        else if(offset==0x1800u+4u*usb_bank)value=usb_cba2r;
-    }
-    if(__atomic_load_n(&usb_slot_active,__ATOMIC_ACQUIRE)){
-        if(offset==0x800u+4u*usb_slot)value=usb_smr;
-        else if(offset==0xc00u+4u*usb_slot)value=usb_s2cr;
-    }
+    value=apply_dynamic_routes(offset,value);
     *expected=value;return 0;
 }

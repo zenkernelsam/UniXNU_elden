@@ -17,6 +17,10 @@ static volatile uint32_t gOutstanding,gSlotGen[kSlots];
 static volatile uint64_t gSlotIssuedAt[kSlots];
 static volatile uint8_t gSlotOpcode[kSlots];
 static bool gListUncached;
+static bool gUfsCoherent;
+static bool gUfsProbing;
+static uint32_t gUfsCoherentBank = 0xffffffffu;
+static uint32_t gUfsCoherentPages = 0u;
 static uint64_t gUtrlPhys,gDmaLimit;
 static unsigned gSlotCount=1;
 static EldenUfsPool gQueuePool={};
@@ -86,6 +90,7 @@ static bool nativeSlotTake(UfsSlot &out){
     IOLockUnlock(gHost.lock);return good;
 }
 static void nativeSlotGive(const UfsSlot &slot){
+    if(panic_active())return; /* R2-UFS-05: never block on IOLock during panic */
     IOLockLock(gHost.lock);queueApplyStopLocked();
     (void)elden_ufs_pool_release(&gQueuePool,&slot.lease);
     IOLockUnlock(gHost.lock);thread_wakeup((event_t)&gQueuePool);
@@ -96,18 +101,21 @@ struct NativeSlotGuard {
     ~NativeSlotGuard(){if(valid)nativeSlotGive(slot);}
 };
 static IOReturn nativeRingSlot(const UfsSlot &slot){
+    if(panic_active())return kIOReturnNotReady; /* R2-UFS-05 */
     IOLockLock(gHost.lock);queueApplyStopLocked();
     auto state=elden_ufs_pool_issue(&gQueuePool,&slot.lease);
     if(state==EldenUfsGranted){
         __atomic_or_fetch(&gOutstanding,slot.bit,__ATOMIC_RELEASE);
         gSlotOpcode[slot.index]=slot.ucd[slot.ucd[0]==1?16:0];
         __atomic_store_n(&gSlotIssuedAt[slot.index],mach_absolute_time(),__ATOMIC_RELAXED);
+        __asm__ volatile("dsb oshst":::"memory"); /* R2-UFS-01: order descriptor/data writes before DB */
         hostWrite(0x58,slot.bit);
     }
     IOLockUnlock(gHost.lock);
     return state==EldenUfsGranted?kIOReturnSuccess:kIOReturnNotReady;
 }
 static bool nativeCompleteSlot(const UfsSlot &slot,uint32_t db,uint32_t ocs,uint32_t status){
+    if(panic_active())return false; /* R2-UFS-05 */
     IOLockLock(gHost.lock);queueApplyStopLocked();
     auto result=elden_ufs_pool_complete(&gQueuePool,&slot.lease,db,ocs,status);
     IOLockUnlock(gHost.lock);

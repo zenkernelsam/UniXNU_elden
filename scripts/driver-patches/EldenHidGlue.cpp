@@ -684,13 +684,14 @@ extern "C" int elden_hid_request_wake_only(uint32_t off_gen){
     if(prevNs!=0ULL && nowNs>=prevNs && (nowNs-prevNs)<kWakeCooldownNs)return -11;
     const uint32_t lastGen=__atomic_load_n(&wakeLastGen,__ATOMIC_ACQUIRE);
     static volatile uint32_t wakeGenRetries=0u;
+    uint32_t prevRetries=0u;
     if(lastGen==cur){
         // G10-04: If an earlier wake_only on this off_gen did not wake the display, allow
         // bounded retries (up to 6) after a 2.5s cooldown instead of permanently locking DT2W (-16).
         const uint64_t retryCooldownNs=2500000000ULL;
-        const uint32_t retries=__atomic_load_n(&wakeGenRetries,__ATOMIC_ACQUIRE);
-        if(prevNs==0ULL || nowNs<prevNs || (nowNs-prevNs)<retryCooldownNs || retries>=6u)return -16;
-        if(!__sync_bool_compare_and_swap(&wakeGenRetries,retries,retries+1u))return -16;
+        prevRetries=__atomic_load_n(&wakeGenRetries,__ATOMIC_ACQUIRE);
+        if(prevNs==0ULL || nowNs<prevNs || (nowNs-prevNs)<retryCooldownNs || prevRetries>=6u)return -16;
+        if(!__sync_bool_compare_and_swap(&wakeGenRetries,prevRetries,prevRetries+1u))return -16;
     }else{
         if(!__sync_bool_compare_and_swap(&wakeLastGen,lastGen,cur))return -16;
         __atomic_store_n(&wakeGenRetries,0u,__ATOMIC_RELEASE);
@@ -698,6 +699,8 @@ extern "C" int elden_hid_request_wake_only(uint32_t off_gen){
     const int rc=eldenHidRequestPowerInternal(cur);
     if(rc!=0){
         if(lastGen!=cur)__sync_bool_compare_and_swap(&wakeLastGen,cur,lastGen);
+        /* R1-PM-04: Roll back wakeGenRetries on failed power-key dispatch so retry budget is not burned. */
+        else __sync_bool_compare_and_swap(&wakeGenRetries,prevRetries+1u,prevRetries);
         return rc;
     }
     __atomic_store_n(&wakeLastNs,nowNs?nowNs:1ULL,__ATOMIC_RELEASE);

@@ -43,6 +43,9 @@ void worker(void *,wait_result_t) {
     for(unsigned i=0;i<sizeof(elden_wifi_firmware_inputs)/sizeof(elden_wifi_firmware_inputs[0]);++i) {
         const auto &expected=elden_wifi_firmware_inputs[i];EldenWifiFile file={};
         int rc=elden_wifi_file_open(fs,expected.path,&file);
+        /* Goal 13 redline: explicitly ban OnePlus 6,840,384 B amss.bin; require Lenovo TB322FC 6,959,168 B. */
+        if(!rc && strstr(expected.path,"amss20.bin")!=nullptr &&
+           (file.file.size==6840384u || file.file.size!=6959168u))rc=-22;
         if(!rc && file.file.size!=expected.bytes)rc=-20;
         SHA256_CTX hash;SHA256_Init(&hash);
         for(uint64_t offset=0;!rc && offset<expected.bytes;) {

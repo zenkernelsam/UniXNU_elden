@@ -120,15 +120,17 @@ extern "C" int native_ufs_store_write_cached(uint64_t rel,uint32_t blocks,const 
 }
 static int eldenDataStoreSync(void){
     if(storeMode()!=2||!gEldenDataValidated)return 0;
-    bool locked=gEldenDataWriteLock&&!panic_active();
-    if(locked)IOLockLock(gEldenDataWriteLock);
+    /* R2-UFS-05: Panic context must NEVER bypass gEldenDataWriteLock or invoke hostSyncCache();
+     * panic teardown uses elden_data_panic_reset_ready() exclusively. */
+    if(panic_active()||!gEldenDataWriteLock)return 0;
+    IOLockLock(gEldenDataWriteLock);
     bool ok=elden_data_command_sync(&gEldenDataCommand,false);
     if(ok){
         ok=hostSyncCache()==kIOReturnSuccess;
         if(ok)__atomic_store_n(&gEldenDataWriteBackDirty,0U,__ATOMIC_RELEASE);
         elden_data_command_end(&gEldenDataCommand,ok);
     }
-    if(locked)IOLockUnlock(gEldenDataWriteLock);
+    IOLockUnlock(gEldenDataWriteLock);
     return ok;
 }
 extern "C" int native_ufs_store_initialize_allowed(void){

@@ -284,15 +284,19 @@ ke_src = rep_once(
     '\t\t\tproc_t ap = current_proc();\n'
     '\t\t\tprintf("ELDEN_APPREGD_LAUNCH pid=%d\\n", ap ? proc_pid(ap) : -1);\n'
     '\t\t}\n'
-    '\t\t/* H30 (G8-04): Prevent bluetoothd cold-boot race ahead of ELDEN_BT_HOST H4 publish\n'
-    '\t\t * (eliminates client=0 ready=0 + 50% CPU spin on 120Hz/165Hz; 0ms when already ready). */\n'
+    '\t\t/* H30 (G8-04) + R1-BT-05: Prevent bluetoothd cold-boot race ahead of ELDEN_BT_HOST H4 publish;\n'
+    '\t\t * short-circuit immediately if elden-wcn-power != 4 or stop already requested. */\n'
     '\t\tif (strcmp(exec_path, "/usr/sbin/bluetoothd") == 0) {\n'
     '\t\t\textern unsigned elden_bt_host_state(void) __attribute__((weak_import));\n'
+    '\t\t\textern int elden_wcn_stop_requested(void) __attribute__((weak_import));\n'
     '\t\t\textern void delay_for_interval(uint32_t interval, uint32_t scale_factor);\n'
-    '\t\t\tif (&elden_bt_host_state != NULL) {\n'
+    '\t\t\tunsigned wcn_mode = 0u;\n'
+    '\t\t\t(void)PE_parse_boot_argn("elden-wcn-power", &wcn_mode, sizeof(wcn_mode));\n'
+    '\t\t\tif (wcn_mode == 4u && &elden_bt_host_state != NULL) {\n'
     '\t\t\t\tunsigned bt_st = elden_bt_host_state();\n'
     '\t\t\t\tunsigned waited_ms = 0u;\n'
     '\t\t\t\twhile (bt_st == 0u && waited_ms < 6000u) {\n'
+    '\t\t\t\t\tif (&elden_wcn_stop_requested != NULL && elden_wcn_stop_requested()) break;\n'
     '\t\t\t\t\tdelay_for_interval(50u, 1000000u);\n'
     '\t\t\t\t\twaited_ms += 50u;\n'
     '\t\t\t\t\tbt_st = elden_bt_host_state();\n'
@@ -1652,6 +1656,15 @@ bl_src = rep_once(
 )
 bl_src = rep_once(
     bl_src,
+    '            __atomic_store_n(&self->running,false,__ATOMIC_RELEASE);\n'
+    '            self->setProperty("EldenBacklightError",(uint32_t)rc,32);',
+    '            __atomic_store_n(&self->running,false,__ATOMIC_RELEASE);\n'
+    '            (void)self->publish(self->context->chip.level);\n'
+    '            self->setProperty("EldenBacklightError",(uint32_t)rc,32);',
+    'BacklightRuntime R1-PM-02 republish confirmed level on applyLevel error',
+)
+bl_src = rep_once(
+    bl_src,
     'extern "C" int elden_backlight_request_stop(void){',
     'extern "C" void elden_backlight_power_off_for_halt(void){\n'
     '    __atomic_store_n(&gHaltBlank,1u,__ATOMIC_RELEASE);\n'
@@ -2901,11 +2914,33 @@ shutil.copy2(ep_obj, pcie_ar_dir / 'Endpoint.o')
 #       + screen-ON CAM + instant OFF->ON rejoin + G8-09/G10-07 EAPOL_M1_HOLD/REPLAY)
 sta_build_dir = WORK / 'wifi_station'
 shutil.copytree(H28_WORK / 'wifi_station', sta_build_dir)
-# Sync updated WifiSta.h (StaEnv::reoqBa + baReoqBank ping-pong, eliminates 120Hz rec=2 exc=1 REO stall!)
+# Sync updated WifiSta.h (StaEnv::reoqBa + baReoqBank ping-pong + R1-WIFI-02 baActiveSsn)
 shutil.copy2(
     MAIN_REPO / 'drivers/EldenWifi/portable/station/upstream/WifiSta.h',
     sta_build_dir / 'portable/station/upstream/WifiSta.h',
 )
+# R1-WIFI-03: Deliver valid MSDUs unpacked from REO link descriptors in H28 staged WifiDp.h
+dp_h_p = sta_build_dir / 'portable/station/upstream/WifiDp.h'
+dp_h_src = dp_h_p.read_text('utf-8')
+dp_h_src = rep_once(
+    dp_h_src,
+    '            const uint32_t c = cookieOf(info);\n'
+    '            if (c + 1 < kRxRefillEntries && bus == rx->refillBus[c]) {\n'
+    '              if (httRefillPostDeferred(*rx, c)) ++dp.st.rxRecycled;\n'
+    '              else ++dp.st.rxRecycleFull;\n'
+    '            }',
+    '            const uint32_t c = cookieOf(info);\n'
+    '            if (c + 1 < kRxRefillEntries && bus == rx->refillBus[c]) {\n'
+    '              if (const uint8_t *va = rx->refillVa[c]) {\n'
+    '                const uint32_t info5 = get16(va + kRxDescInfo5);\n'
+    '                (void)deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver);\n'
+    '              }\n'
+    '              if (httRefillPostDeferred(*rx, c)) ++dp.st.rxRecycled;\n'
+    '              else ++dp.st.rxRecycleFull;\n'
+    '            }',
+    'WifiDp.h R1-WIFI-03 deliver MSDU from REO link descriptor before recycling',
+)
+dp_h_p.write_text(dp_h_src, encoding='utf-8')
 sta_cpp = sta_build_dir / 'portable/station/Station.cpp'
 sta_src = sta_cpp.read_text('utf-8')
 # G11-WIFI-DHCP: Allocate distinct alternate REO descriptor slab (reoqBa) per join
@@ -3067,6 +3102,7 @@ run(ap_cmd, 'armdt-compile-h33c', WORK, cwd=ap_cwd, env=env)
 assert mod_init_size(new_ap_obj) == 8, f'Expected mod_init=8 in ArmDTPlatform.o, got {mod_init_size(new_ap_obj)}'
 assert_zero_fp_simd_obj(new_ap_obj, 'ArmDTPlatform.o')
 assert 'U _elden_backlight_power_off_for_halt' in subprocess.check_output([str(LLVM_NM), str(new_ap_obj)], text=True)
+assert 'U _elden_wake_stop_for_reboot' in subprocess.check_output([str(LLVM_NM), str(new_ap_obj)], text=True)
 plat_ar_dir = WORK / 'platform_ar'
 plat_ar_dir.mkdir()
 shutil.copy2(new_ap_obj, plat_ar_dir / 'ArmDTPlatform.o')
@@ -3162,8 +3198,8 @@ run(ts_cmd, 'tsens-probe-compile-h33c', WORK, cwd=disp_cwd, env=env)
 assert mod_init_size(new_ts_obj) == 0
 assert_zero_fp_simd_obj(new_ts_obj, 'EldenTsensProbe.o')
 ts_nm = subprocess.check_output([str(LLVM_NM), str(new_ts_obj)], text=True)
-for ts_sym in ('_elden_thermal_now', '_elden_thermal_info', '_elden_tsens_sample'):
-    assert ts_sym in ts_nm, f'R2-THM-02 FATAL: {ts_sym} missing from EldenTsensProbe.o'
+for ts_sym in ('_elden_thermal_now', '_elden_thermal_info', '_elden_thermal_seq', '_elden_tsens_sample'):
+    assert ts_sym in ts_nm, f'R2-THM-02/03 FATAL: {ts_sym} missing from EldenTsensProbe.o'
 shutil.copy2(new_ts_obj, pmic_ar_dir / 'EldenTsensProbe.o')
 
 pmic_members = sorted(p.name for p in pmic_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
@@ -3251,6 +3287,31 @@ nh_txt = rep_once(
             }
         }""",
     'h18e NativeHost.cpp R1-BT-04 2ms/16ms idle backoff',
+)
+nh_txt = rep_once(
+    nh_txt,
+    '            report_at=now+60000;char b[192];\n'
+    '            snprintf(b,sizeof(b),"\\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u acl=%u/%u sco=%u/%u ibs=%u slp=%u wk=%u fail=%u\\n",\n'
+    '                h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending,\n'
+    '                h->bridge.acl_out,h->bridge.acl_in,h->bridge.sco_out,h->bridge.sco_in,\n'
+    '                (unsigned)h->bridge.ibs.sleep_enabled,h->bridge.ibs.sleeps_sent,h->bridge.ibs.wakes_sent,h->bridge.ibs.failures);log(b);discovery_report(h);',
+    '            report_at=now+60000;char b[224];\n'
+    '            snprintf(b,sizeof(b),"\\nELDEN_BT_HOST live client=%u ready=%u out=%u up=%u bad=%u pending=%u paused=%u acl=%u/%u sco=%u/%u ibs=%u slp=%u wk=%u fail=%u\\n",\n'
+    '                h->bridge.client,h->bridge.ready,h->bridge.packets_out,h->bridge.frames_up,h->bridge.frames_bad,h->bridge.pending,\n'
+    '                (unsigned)h->bridge.rx_paused,h->bridge.acl_out,h->bridge.acl_in,h->bridge.sco_out,h->bridge.sco_in,\n'
+    '                (unsigned)h->bridge.ibs.sleep_enabled,h->bridge.ibs.sleeps_sent,h->bridge.ibs.wakes_sent,h->bridge.ibs.failures);log(b);discovery_report(h);',
+    'h18e NativeHost.cpp R1-BT-07 log rx_paused in live status',
+)
+nh_txt = rep_once(
+    nh_txt,
+    'extern "C" unsigned elden_bt_host_state(void){return __atomic_load_n(&host_public_state,__ATOMIC_ACQUIRE);}',
+    'extern "C" void elden_bt_host_kick(void){\n'
+    '    Host *h=__atomic_load_n(&gEldenBtHost,__ATOMIC_ACQUIRE);\n'
+    '    if(!h||!h->lock)return;\n'
+    '    IOLockLock(h->lock);h->kick=1u;IOLockWakeup(h->lock,&h->kick,true);IOLockUnlock(h->lock);\n'
+    '}\n'
+    'extern "C" unsigned elden_bt_host_state(void){return __atomic_load_n(&host_public_state,__ATOMIC_ACQUIRE);}',
+    'h18e NativeHost.cpp R1-BT-06 export elden_bt_host_kick',
 )
 nh_p.write_text(nh_txt, encoding='utf-8')
 btb_p = bt_src_dir / 'BtBridge.c'
@@ -3677,6 +3738,7 @@ def make_img(name: str, new_args: str, tc_blob: bytes, gpu_blob: bytes, is_daily
     assert 'elden-early-wdt=1' in vtoml, f'R6-BLD-01 READBACK FAIL: elden-early-wdt=1 missing in {name}'
     assert 'elden-gop-console' in vtoml, f'R6-BLD-01 READBACK FAIL: elden-gop-console missing in {name}'
     assert 'elden-tear-wait=1' in vtoml, f'R6-BLD-01 READBACK FAIL: elden-tear-wait=1 missing in {name}'
+    assert 'elden-cs-skip=1' not in vtoml, f'R4-AUD-05 READBACK FAIL: elden-cs-skip=1 must never be enabled in {name}'
     if is_daily:
         assert 'sh=' not in vtoml and 'smp-hold=' not in vtoml and 'elden-deadline' not in vtoml, f'R6-BLD-01 DAILY READBACK FAIL in {name}'
 

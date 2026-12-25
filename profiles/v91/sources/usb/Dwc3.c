@@ -276,6 +276,25 @@ static int end_transfer(struct dwc3 *d, unsigned ep)
     d->active[ep] = 0;
     return 0;
 }
+static void abort_in_ring(struct dwc3 *d)
+{
+    /* R3-USB-07: Account in-flight ring bytes on abort/unplug/stop and clear
+     * stale HWO bits so a subsequent session never transmits stale descriptors. */
+    unsigned i;
+    for (i = 0; i < d->in_ring_inflight && i < IN_RING_SLOTS; i++) {
+        unsigned slot = (d->in_ring_cons + i) % IN_RING_SLOTS;
+        d->dropped += d->in_ring_len[slot];
+        d->in_ring_len[slot] = 0;
+    }
+    if (d->dma_cpu && (d->in_ring_started || d->in_ring_inflight)) {
+        for (i = 0; i < IN_RING_TRBS; i++) {
+            struct dwc3_trb *t = in_ring_trb(d, i);
+            t->ctrl = 0;
+            sync(d, t, 16u, DWC3_TO_DEVICE);
+        }
+    }
+    d->in_ring_started = d->in_ring_prod = d->in_ring_cons = d->in_ring_inflight = 0;
+}
 static int end_noncontrol(struct dwc3 *d)
 {
     unsigned ep;
@@ -284,7 +303,7 @@ static int end_noncontrol(struct dwc3 *d)
         if (end_transfer(d, ep)) return -4;
     }
     d->zlp_pending = d->zlp_p1 = 0;
-    d->in_ring_started = d->in_ring_prod = d->in_ring_cons = d->in_ring_inflight = 0;
+    abort_in_ring(d);
     return 0;
 }
 static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
@@ -889,6 +908,8 @@ int dwc3_stop(struct dwc3 *d)
             continue;
         if (end_transfer(d, ep)) return -4;
     }
+    d->zlp_pending = d->zlp_p1 = 0;
+    abort_in_ring(d);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;

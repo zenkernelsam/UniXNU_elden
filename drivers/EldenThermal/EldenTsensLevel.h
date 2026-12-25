@@ -47,10 +47,10 @@ static const uint8_t elden_level_input_group[ELDEN_LEVEL_INPUTS] = {
 };
 
 static const struct elden_thermal_trip elden_cpu_trips[ELDEN_LEVEL_TRIPS] = {
-    {90000, 2000}, {95000, 2000}, {110000, 1000}
+    {90000, 2000}, {95000, 2000}, {105000, 1000}
 };
 static const struct elden_thermal_trip elden_gpu_trips[ELDEN_LEVEL_TRIPS] = {
-    {85000, 1000}, {90000, 1000}, {110000, 1000}
+    {85000, 1000}, {90000, 1000}, {105000, 1000}
 };
 static const struct elden_thermal_trip elden_cpuss_trips[ELDEN_LEVEL_TRIPS] = {
     {85000, 2000}, {92000, 2000}, {105000, 1000}
@@ -153,9 +153,15 @@ static inline unsigned elden_level_step(struct elden_thermal_level_state *s,
     const int usable = sampled && s->same_samples < ELDEN_LEVEL_STALE_ROUNDS;
     unsigned level = 0;
     for (unsigned i = 0; i < ELDEN_LEVEL_INPUTS; ++i) {
-        const int32_t mc = usable ? groups[elden_level_input_group[i]] : ELDEN_THERMAL_NONE;
-        s->mc[i] = mc;
-        s->crossed[i] = (uint8_t)elden_level_input(s->crossed[i], mc, elden_level_trips_of(i));
+        if (usable) {
+            const int32_t mc = groups[elden_level_input_group[i]];
+            s->mc[i] = mc;
+            s->crossed[i] = (uint8_t)elden_level_input(s->crossed[i], mc, elden_level_trips_of(i));
+        } else {
+            /* R8-PWR-01: Fail-closed on TSENS stall — preserve active thermal trips instead of clearing to NOMINAL. */
+            s->mc[i] = ELDEN_THERMAL_NONE;
+            if (s->rounds == 0u) s->crossed[i] = 0u;
+        }
         if (s->crossed[i] > level) level = s->crossed[i];
     }
     if (!usable) s->stale++;
@@ -180,8 +186,13 @@ static inline unsigned elden_level_step_ext(struct elden_thermal_level_state *s,
     const int32_t other_mc = tsens_usable ? groups[ELDEN_THERMAL_GROUP_OTHER] : ELDEN_THERMAL_NONE;
     ext->cpuss_mc = cpuss_mc;
     ext->other_mc = other_mc;
-    ext->cpuss_crossed = (uint8_t)elden_level_input(ext->cpuss_crossed, cpuss_mc, elden_cpuss_trips);
-    ext->other_crossed = (uint8_t)elden_level_input(ext->other_crossed, other_mc, elden_other_trips);
+    if (tsens_usable) {
+        ext->cpuss_crossed = (uint8_t)elden_level_input(ext->cpuss_crossed, cpuss_mc, elden_cpuss_trips);
+        ext->other_crossed = (uint8_t)elden_level_input(ext->other_crossed, other_mc, elden_other_trips);
+    } else if (s->rounds <= 1u) {
+        ext->cpuss_crossed = 0u;
+        ext->other_crossed = 0u;
+    }
     if (ext->cpuss_crossed > level) level = ext->cpuss_crossed;
     if (ext->other_crossed > level) level = ext->other_crossed;
 
@@ -190,7 +201,11 @@ static inline unsigned elden_level_step_ext(struct elden_thermal_level_state *s,
         batt_mc = in->batt_centi_c * 10;
     }
     ext->batt_mc = batt_mc;
-    ext->batt_crossed = (uint8_t)elden_level_input(ext->batt_crossed, batt_mc, elden_batt_trips);
+    if (batt_mc != ELDEN_THERMAL_NONE) {
+        ext->batt_crossed = (uint8_t)elden_level_input(ext->batt_crossed, batt_mc, elden_batt_trips);
+    } else if (s->rounds <= 1u) {
+        ext->batt_crossed = 0u;
+    }
     if (ext->batt_crossed > level) level = ext->batt_crossed;
 
     if (in && in->chg_valid && in->chg_thermal_level >= 0 && in->chg_thermal_level <= 10) {
@@ -222,8 +237,11 @@ static inline unsigned elden_level_step_ext(struct elden_thermal_level_state *s,
 
     const int soc_crit = soc_max_mc != ELDEN_THERMAL_NONE && soc_max_mc >= ELDEN_LEVEL_SOC_CRIT_MC;
     const int batt_crit = batt_mc != ELDEN_THERMAL_NONE && batt_mc >= ELDEN_LEVEL_BATT_CRIT_MC;
-    const int soc_safe = soc_max_mc == ELDEN_THERMAL_NONE || soc_max_mc < ELDEN_LEVEL_SOC_CRIT_RESUME_MC;
-    const int batt_safe = batt_mc == ELDEN_THERMAL_NONE || batt_mc < ELDEN_LEVEL_BATT_CRIT_RESUME_MC;
+    /* R8-PWR-01: Never treat stalled/missing TSENS or missing hot battery telemetry as safe to exit SLEEPING. */
+    const int soc_safe = tsens_usable && soc_max_mc != ELDEN_THERMAL_NONE && soc_max_mc < ELDEN_LEVEL_SOC_CRIT_RESUME_MC;
+    const int batt_safe = (batt_mc != ELDEN_THERMAL_NONE)
+        ? (batt_mc < ELDEN_LEVEL_BATT_CRIT_RESUME_MC)
+        : (ext->batt_crossed == 0u);
     const uint64_t now_ns = in ? in->now_ns : 0ull;
 
     if (soc_crit || batt_crit) {

@@ -188,8 +188,8 @@ static inline void elden_pen_put_stylus_report3(uint8_t dst[EldenPenSingleStylus
     const unsigned x = (unsigned)(v & 0x7fffU);
     const unsigned y = (unsigned)((v >> 15) & 0x7fffU);
     const unsigned p = (unsigned)((v >> 30) & 0x1fffU);
-    const int tx = ((int)((v >> 43) & 0x7fU) << 25) >> 25;
-    const int ty = ((int)((v >> 50) & 0x7fU) << 25) >> 25;
+    const int tx = (int)(((v >> 43) & 0x7fU) ^ 0x40U) - 64;
+    const int ty = (int)(((v >> 50) & 0x7fU) ^ 0x40U) - 64;
     dst[0] = elden_pen_unpack_flags(v);
     dst[1] = (uint8_t)EldenPenSingleContactId;
     dst[2] = (uint8_t)x;
@@ -209,8 +209,8 @@ static inline void elden_pen_put_pose_report3(uint8_t dst[EldenPenSinglePoseByte
     }
     const unsigned x = (unsigned)(v & 0x7fffU);
     const unsigned y = (unsigned)((v >> 15) & 0x7fffU);
-    const int tx = ((int)((v >> 43) & 0x7fU) << 25) >> 25;
-    const int ty = ((int)((v >> 50) & 0x7fU) << 25) >> 25;
+    const int tx = (int)(((v >> 43) & 0x7fU) ^ 0x40U) - 64;
+    const int ty = (int)(((v >> 50) & 0x7fU) ^ 0x40U) - 64;
     dst[0] = 0xe7U;
     dst[1] = 0x01U;
     dst[2] = (uint8_t)(int8_t)tx;

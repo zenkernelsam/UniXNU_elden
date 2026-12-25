@@ -15,8 +15,9 @@ static Model m;
 static EldenSmmuBootRoute route={8,7,0x80001401,7,0x1f300,1};
 static void reset(void){
     cases++;state=EldenSmmuBootOpen;owner=NULL;intended=(EldenSmmuBootRoute){0};published=(EldenSmmuBootRoute){0};set_epoch=0;set_count=0;set_mode=0;reservation_ready=0;memset(planned_set,0,sizeof(planned_set));memset(published_set,0,sizeof(published_set));
-    video_rwlock=0;video_bank_active=0;video_bank=0;video_cbar=0;video_cba2r=0;memset(video_slot_active,0,sizeof(video_slot_active));memset(video_slot,0,sizeof(video_slot));memset(video_smr,0,sizeof(video_smr));memset(video_s2cr,0,sizeof(video_s2cr));
+    video_rwlock=0;video_rwlock_writers_waiting=0;video_bank_active=0;video_bank=0;video_cbar=0;video_cba2r=0;memset(video_slot_active,0,sizeof(video_slot_active));memset(video_slot,0,sizeof(video_slot));memset(video_smr,0,sizeof(video_smr));memset(video_s2cr,0,sizeof(video_s2cr));
     usb_bank_active=0;usb_bank=0;usb_cbar=0;usb_cba2r=0;usb_slot_active=0;usb_slot=0;usb_smr=0;usb_s2cr=0;
+    ufs_bank_active=0;ufs_bank=0;ufs_cbar=0;ufs_cba2r=0;ufs_slot_active=0;ufs_slot=0;ufs_smr=0;ufs_s2cr=0;
     memset(&m,0,sizeof(m));m.cb0=0xe0;
     m.regs[0]=ELDEN_TOUCH_DMA_CR0;m.regs[0x20/4]=ELDEN_TOUCH_DMA_ID0;
     m.regs[0x24/4]=ELDEN_TOUCH_DMA_ID1;m.regs[0x28/4]=ELDEN_TOUCH_DMA_ID2;
@@ -180,27 +181,58 @@ int main(void){
     CHECK(!elden_smmu_boot_route_expected(0x800u+4u*127u,0u,&v_smr0)&&v_smr0==0u);
     CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*127u,ELDEN_TOUCH_DMA_UNUSED_S2CR,&v_s2cr0)&&v_s2cr0==0x00020000u);
     CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*126u,ELDEN_TOUCH_DMA_UNUSED_S2CR,&v_s2cr1)&&v_s2cr1==81u);
-    /* G11-USB-COEX: Dynamic Apple USB xDCI (eusb=apple) high-bank lease + restore to 0 */
+    /* G11-USB-COEX + G13A-SMMU: Dynamic Apple USB xDCI high-bank lease + mutual exclusion */
     CHECK(elden_smmu_usb_route_set_bank(0,0x1f300u,1u)==-22);
     CHECK(elden_smmu_usb_route_set_bank(63,0x1f300u,1u)==-22);
+    CHECK(elden_smmu_usb_route_set_bank(81,0x1f300u,1u)==-16); /* Bank 81 held by active Video */
+    CHECK(elden_smmu_usb_route_set_slot(0,0x80000040u,82u)==-22);
+    CHECK(elden_smmu_usb_route_set_slot(4,0x80000040u,82u)==-22);
     CHECK(elden_smmu_usb_route_set_slot(7,0x80000040u,82u)==-22);
-    CHECK(elden_smmu_usb_route_set_slot(0,0x80001401u,82u)==-22);
+    CHECK(elden_smmu_usb_route_set_slot(8,0x80000040u,82u)==-16); /* Slot 8 held by Wi-Fi boot route */
+    CHECK(elden_smmu_usb_route_set_slot(127,0x80000040u,82u)==-16); /* Slot 127 held by Video */
+    CHECK(elden_smmu_usb_route_set_slot(3,0x80001401u,82u)==-22);
+    CHECK(elden_smmu_usb_route_set_slot(3,0x80000040u,81u)==-16); /* S2CR bank 81 held by Video */
     elden_smmu_usb_route_write_lock();
     CHECK(!elden_smmu_usb_route_set_bank(82u,0x0001f300u,1u));
-    CHECK(!elden_smmu_usb_route_set_slot(4u,0x80000040u,82u));
+    CHECK(!elden_smmu_usb_route_set_slot(3u,0x80000040u,82u));
     elden_smmu_usb_route_write_unlock();
     uint32_t u_cbar=0,u_cba2r=0,u_smr=0,u_s2cr=0;
     CHECK(!elden_smmu_boot_route_expected(0x1000u+4u*82u,0u,&u_cbar)&&u_cbar==0x0001f300u);
     CHECK(!elden_smmu_boot_route_expected(0x1800u+4u*82u,0u,&u_cba2r)&&u_cba2r==1u);
-    CHECK(!elden_smmu_boot_route_expected(0x800u+4u*4u,0u,&u_smr)&&u_smr==0x80000040u);
-    CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*4u,ELDEN_TOUCH_DMA_UNUSED_S2CR,&u_s2cr)&&u_s2cr==82u);
-    /* Restore for CDC: high bank CBAR/CBA2R zeroed + slot restored to baseline */
+    CHECK(!elden_smmu_boot_route_expected(0x800u+4u*3u,0x80000040u,&u_smr)&&u_smr==0x80000040u);
+    CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*3u,3u,&u_s2cr)&&u_s2cr==82u);
+    /* Video cannot steal USB's bank 82 */
+    CHECK(elden_smmu_video_route_set_bank(82u,0x0001f300u,1u)==-16);
+    /* Restore for CDC: high bank CBAR/CBA2R zeroed + slot 3 restored to ABL baseline 3 */
     elden_smmu_usb_route_write_lock();
-    CHECK(!elden_smmu_usb_route_set_slot(4u,0u,ELDEN_TOUCH_DMA_UNUSED_S2CR));
+    CHECK(!elden_smmu_usb_route_set_slot(3u,0x80000040u,3u));
     CHECK(!elden_smmu_usb_route_set_bank(82u,0u,0u));
     elden_smmu_usb_route_write_unlock();
     CHECK(!elden_smmu_boot_route_expected(0x1000u+4u*82u,0u,&u_cbar)&&u_cbar==0u);
     CHECK(!elden_smmu_boot_route_expected(0x1800u+4u*82u,0u,&u_cba2r)&&u_cba2r==0u);
+    CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*3u,3u,&u_s2cr)&&u_s2cr==3u);
+    /* G13A-UFS-COEX: UFS 4.1 HW-coherent S1 bank [60..63] + ABL slot 0 (SID 0x60) */
+    CHECK(elden_smmu_ufs_route_set_bank(59u,0x0001f300u,1u)==-22);
+    CHECK(elden_smmu_ufs_route_set_bank(64u,0x0001f300u,1u)==-22);
+    CHECK(elden_smmu_ufs_route_set_slot(1u,0x80000060u,63u)==-22);
+    CHECK(elden_smmu_ufs_route_set_slot(0u,0x80000040u,63u)==-22);
+    CHECK(elden_smmu_ufs_route_set_slot(0u,0x80000060u,64u)==-22);
+    elden_smmu_ufs_route_write_lock();
+    CHECK(!elden_smmu_ufs_route_set_bank(63u,0x0001f300u,1u));
+    CHECK(!elden_smmu_ufs_route_set_slot(0u,0x80000060u,63u));
+    elden_smmu_ufs_route_write_unlock();
+    uint32_t f_cbar=0,f_cba2r=0,f_s2cr=0,p_f_s2cr=0;
+    CHECK(!elden_smmu_boot_route_expected(0x1000u+4u*63u,0u,&f_cbar)&&f_cbar==0x0001f300u);
+    CHECK(!elden_smmu_boot_route_expected(0x1800u+4u*63u,0u,&f_cba2r)&&f_cba2r==1u);
+    CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*0u,0u,&f_s2cr)&&f_s2cr==63u);
+    CHECK(!elden_smmu_boot_routes_peek(&m,1u,0xc00u,0u,&p_f_s2cr)&&p_f_s2cr==63u);
+    /* Restore UFS slot 0 -> CB0 baseline + bank 63 zeroed */
+    elden_smmu_ufs_route_write_lock();
+    CHECK(!elden_smmu_ufs_route_set_slot(0u,0x80000060u,0u));
+    CHECK(!elden_smmu_ufs_route_set_bank(63u,0u,0u));
+    elden_smmu_ufs_route_write_unlock();
+    CHECK(!elden_smmu_boot_route_expected(0xc00u+4u*0u,0u,&f_s2cr)&&f_s2cr==0u);
+    CHECK(!elden_smmu_boot_route_expected(0x1000u+4u*63u,0u,&f_cbar)&&f_cbar==0u);
     printf("%u boot/route scenarios / %u checks passed; original rejection reproduced; MMIO modeled\n",cases,checks);
     return 0;
 }
