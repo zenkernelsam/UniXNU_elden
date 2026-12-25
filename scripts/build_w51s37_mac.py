@@ -787,26 +787,26 @@ def apply_s37_patches() -> None:
     rep_once(
         AIR_CABI,
         'air-to-nir-v33s36l-a830-ldga1-uclz-varinf-aliasrt-preimm-t2clamp',
-        'air-to-nir-v33s37-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-preimm-t2clamp',
-        "air_to_nir_cabi.cpp bump kRevisionAliasRtPre -> v33s37",
+        'air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-preimm-t2clamp',
+        "air_to_nir_cabi.cpp bump kRevisionAliasRtPre -> v33s37b",
     )
     rep_once(
         AIR_CABI,
         'air-to-nir-v33s36l-a830-ldga1-uclz-varinf-noaliasrt-preimm-t2clamp',
-        'air-to-nir-v33s37-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-preimm-t2clamp',
-        "air_to_nir_cabi.cpp bump kRevisionNoAliasRtPre -> v33s37",
+        'air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-preimm-t2clamp',
+        "air_to_nir_cabi.cpp bump kRevisionNoAliasRtPre -> v33s37b",
     )
     rep_once(
         AIR_CABI,
         'air-to-nir-v33s36l-a830-ldga1-uclz-varinf-aliasrt-nopreimm-t2clamp',
-        'air-to-nir-v33s37-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-nopreimm-t2clamp',
-        "air_to_nir_cabi.cpp bump kRevisionAliasRtNoPre -> v33s37",
+        'air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-nopreimm-t2clamp',
+        "air_to_nir_cabi.cpp bump kRevisionAliasRtNoPre -> v33s37b",
     )
     rep_once(
         AIR_CABI,
         'air-to-nir-v33s36l-a830-ldga1-uclz-varinf-noaliasrt-nopreimm-t2clamp',
-        'air-to-nir-v33s37-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-nopreimm-t2clamp',
-        "air_to_nir_cabi.cpp bump kRevisionNoAliasRtNoPre -> v33s37",
+        'air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-nopreimm-t2clamp',
+        "air_to_nir_cabi.cpp bump kRevisionNoAliasRtNoPre -> v33s37b",
     )
     rep_once(
         AIR_CABI,
@@ -1032,18 +1032,18 @@ def apply_s37_patches() -> None:
     #    G14-R2 + G14-R5 + PR #108 threadExecutionWidth + PR #107 BinaryArchive
     #    + G14-E13 clean PVRTC1 + G14-E12 default-OFF GPU diag + W51-S37 tag
     # =========================================================================
-    rep_once(MM, '#define NM_V2_BUILD_TAG "W51-S36l"', '#define NM_V2_BUILD_TAG "W51-S37"', "MM build tag -> W51-S37")
+    rep_once(MM, '#define NM_V2_BUILD_TAG "W51-S36l"', '#define NM_V2_BUILD_TAG "W51-S37b"', "MM build tag -> W51-S37b")
     rep_once(
         MM,
         'nm_v2_oslog_err("W51S36L-ROT unaligned_shadow_ok r=%u log=%ux%u phys=%ux%u bpr=%zu->%u->%u",',
-        'nm_v2_oslog_err("W51S37-ROT unaligned_shadow_ok r=%u log=%ux%u phys=%ux%u bpr=%zu->%u->%u",',
-        "MM W51S37-ROT unaligned log",
+        'nm_v2_oslog_err("W51S37B-ROT unaligned_shadow_ok r=%u log=%ux%u phys=%ux%u bpr=%zu->%u->%u",',
+        "MM W51S37B-ROT unaligned log",
     )
     rep_once(
         MM,
         'nm_v2_oslog_err("W51S36L-ROT newTex r=%u log=%ux%u phys=%ux%u bpr=%zu->%u",',
-        'nm_v2_oslog_err("W51S37-ROT newTex r=%u log=%ux%u phys=%ux%u bpr=%zu->%u",',
-        "MM W51S37-ROT direct log",
+        'nm_v2_oslog_err("W51S37B-ROT newTex r=%u log=%ux%u phys=%ux%u bpr=%zu->%u",',
+        "MM W51S37B-ROT direct log",
     )
 
     # G14-R2: Exclude adrenoprobed from single_sample AND allow adrenoprobed in useTiled63MsaaColor
@@ -1391,6 +1391,910 @@ def apply_s37_patches() -> None:
         "MM G14-E13 PVRTC1 heapTextureSizeAndAlignWithDescriptor carrier",
     )
 
+    # =========================================================================
+    # G14-R3 Three-Cut Fix (W51-S37b):
+    #   Cut 1: Unified NMV2ResolvedBlitPlane BEFORE mixed-layout dispatch
+    #   Cut 2: CB/segment-scoped _rotReadSyncEncodedGen + retire-deferred _completedGen
+    #   Cut 3: reqW <= visiblePlaneWidth + lightweight EDGE_TEX/EDGE_BLIT/EDGE_DRAW probes
+    #   Redline: NEVER touch normal A2D emitter.cpp, GMEM 16x4, or DPU 7680 stride.
+    # =========================================================================
+
+    # --- Cut 2a: NMV2Texture & NMV2CommandBuffer ivars + decls ---
+    rep_once(
+        MM,
+        """    uint64_t _rotReadSyncEncodedGen;        // W51-S32 Fix D: backing gen encoded for fwdRot read-sync
+    uint32_t _rotReadSyncEncodedSeed;       // W51-S32 Fix D: IOSurface seed encoded for fwdRot read-sync
+    BOOL     _rotReadSyncEncodedValid;      // W51-S34 G10-02: explicit valid flag so targetGen==0 coalesces cleanly""",
+        """    uint64_t _rotReadSyncEncodedGen;        // W51-S32 Fix D: backing gen encoded for fwdRot read-sync
+    uint64_t _rotReadSyncEncodedCbId;       // G14-R3 Cut 2: CB identity for encoded read-sync coalescing
+    uint32_t _rotReadSyncEncodedSeg;        // G14-R3 Cut 2: segment identity for encoded read-sync coalescing
+    uint32_t _rotReadSyncEncodedSeed;       // W51-S32 Fix D: IOSurface seed encoded for fwdRot read-sync
+    BOOL     _rotReadSyncEncodedValid;      // W51-S34 G10-02: explicit valid flag so targetGen==0 coalesces cleanly""",
+        "MM G14-R3 Cut2 NMV2Texture cbId/seg ivars",
+    )
+    rep_once(
+        MM,
+        """- (BOOL)_nmv2NeedsRotationReadSync;""",
+        """- (BOOL)_nmv2NeedsRotationReadSync;
+- (BOOL)_nmv2NeedsRotationReadSyncForCb:(uint64_t)cbId seg:(uint32_t)seg;""",
+        "MM G14-R3 Cut2 decl _nmv2NeedsRotationReadSyncForCb:seg:",
+    )
+    rep_once(
+        MM,
+        """    uint32_t _rotSegSeq;                                            // W51-S32 Fix B: segment counter""",
+        """    uint64_t _cbId;                                                 // G14-R3 Cut 2: unique CB identity
+    uint32_t _rotSegSeq;                                            // W51-S32 Fix B: segment counter""",
+        "MM G14-R3 Cut2 NMV2CommandBuffer _cbId ivar",
+    )
+    rep_once(
+        MM,
+        """- (void)_nmv2InvalidateRotationShadowAfterDirectPhysWrite:(NMV2Texture *)tex;""",
+        """- (uint64_t)_nmv2RecordDirectPhysWriteEncoded:(NMV2Texture *)tex deferToGpuRetire:(BOOL)deferToGpuRetire;
+static void nm_v2_complete_direct_phys_write(NMV2Texture *tex, uint64_t gen);""",
+        "MM G14-R3 Cut2 decl _nmv2RecordDirectPhysWriteEncoded",
+    )
+    rep_once(
+        MM,
+        """    NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    cb->_device = _device;""",
+        """    NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    static std::atomic<uint64_t> sNextCbId{1ULL};
+    cb->_cbId = sNextCbId.fetch_add(1ULL, std::memory_order_relaxed);
+    cb->_device = _device;""",
+        "MM G14-R3 Cut2 assign _cbId on commandBuffer alloc",
+    )
+
+    # --- Cut 2b: Scope read-sync coalescing to (cbId, seg) ---
+    rep_once(
+        MM,
+        """- (BOOL)_nmv2NeedsRotationReadSync {
+    if (_iosRotation == 0u || !_iosurface) return NO;
+    const uint32_t curSeed = IOSurfaceGetSeed(_iosurface);
+    uint64_t bComp = 0ULL;
+    if (_rotBacking) {
+        os_unfair_lock_lock(&_rotBacking->_lock);
+        bComp = _rotBacking->_completedGen;
+        os_unfair_lock_unlock(&_rotBacking->_lock);
+        // W51-S32 Fix A/D + W51-S34 G10-02: If another wrapper retired a newer physical write than what this
+        // wrapper already synced (or already encoded in-flight), we MUST read-sync!
+        if (bComp > _rotImportedPhysGen && (!_rotReadSyncEncodedValid || bComp > _rotReadSyncEncodedGen)) {
+            return YES;
+        }
+    }
+    if (!_rotSeedValid) {
+        // W51-S34 G10-02: Coalesce within the same CB even when bComp == 0 (targetGen == 0)
+        // so initial landscape frames NEVER double-emit fwdRot mid-frame!
+        if (_rotReadSyncEncodedValid && _rotReadSyncEncodedGen >= bComp && _rotReadSyncEncodedSeed == curSeed) {
+            return NO;
+        }
+        return YES;
+    }
+    if (curSeed != _rotLastSyncedSeed && (!_rotReadSyncEncodedValid || curSeed != _rotReadSyncEncodedSeed)) {
+        return YES;
+    }
+    return NO;
+}""",
+        """- (BOOL)_nmv2NeedsRotationReadSync {
+    return [self _nmv2NeedsRotationReadSyncForCb:0ULL seg:0u];
+}
+- (BOOL)_nmv2NeedsRotationReadSyncForCb:(uint64_t)cbId seg:(uint32_t)seg {
+    if (_iosRotation == 0u || !_iosurface) return NO;
+    const uint32_t curSeed = IOSurfaceGetSeed(_iosurface);
+    const BOOL sameCbSeg =
+        (_rotReadSyncEncodedValid && cbId != 0ULL &&
+         _rotReadSyncEncodedCbId == cbId && _rotReadSyncEncodedSeg == seg);
+    uint64_t bComp = 0ULL;
+    if (_rotBacking) {
+        os_unfair_lock_lock(&_rotBacking->_lock);
+        bComp = _rotBacking->_completedGen;
+        os_unfair_lock_unlock(&_rotBacking->_lock);
+        // G14-R3 Cut 2: Coalesce encoded read-sync ONLY within the same (cbId, seg).
+        if (bComp > _rotImportedPhysGen && (!sameCbSeg || bComp > _rotReadSyncEncodedGen)) {
+            return YES;
+        }
+    }
+    if (!_rotSeedValid) {
+        if (sameCbSeg && _rotReadSyncEncodedGen >= bComp && _rotReadSyncEncodedSeed == curSeed) {
+            return NO;
+        }
+        return YES;
+    }
+    if (curSeed != _rotLastSyncedSeed && (!sameCbSeg || curSeed != _rotReadSyncEncodedSeed)) {
+        return YES;
+    }
+    return NO;
+}""",
+        "MM G14-R3 Cut2 _nmv2NeedsRotationReadSyncForCb:seg:",
+    )
+    rep_once(
+        MM,
+        """    if (![canon _nmv2NeedsRotationReadSync]) return;""",
+        """    if (![canon _nmv2NeedsRotationReadSyncForCb:_cbId seg:_rotSegSeq]) return;""",
+        "MM G14-R3 Cut2 _nmv2EnsureRotationReadSync pass cbId/seg",
+    )
+    rep_once(
+        MM,
+        """        canon->_rotReadSyncEncodedGen = targetGen;
+        canon->_rotReadSyncEncodedSeed = curSeed;
+        canon->_rotReadSyncEncodedValid = YES;""",
+        """        canon->_rotReadSyncEncodedGen = targetGen;
+        canon->_rotReadSyncEncodedCbId = _cbId;
+        canon->_rotReadSyncEncodedSeg = _rotSegSeq;
+        canon->_rotReadSyncEncodedSeed = curSeed;
+        canon->_rotReadSyncEncodedValid = YES;""",
+        "MM G14-R3 Cut2 stamp encoded cbId/seg",
+    )
+
+    # --- Cut 2c: Defer _completedGen until real GPU retire / CPU blit completion ---
+    rep_once(
+        MM,
+        """- (void)_nmv2InvalidateRotationShadowAfterDirectPhysWrite:(NMV2Texture *)tex {
+    if (!tex || tex->_iosRotation == 0u) return;
+    NMV2Texture *canon = tex;
+    while (canon->_parentTexture) canon = canon->_parentTexture;
+    canon->_rotShadowDirty = NO;
+    if (_rotDirtyTextures && _rotDirtyTextures.count > 0) {
+        [_rotDirtyTextures removeObject:canon];
+    }
+    canon->_rotReadSyncEncodedValid = NO;
+    canon->_rotSeedValid = NO;
+    canon->_rotLocalWriteGen = canon->_rotCompletedGen;
+    NMV2RotationBackingState *bs = canon->_rotBacking;
+    if (bs) {
+        os_unfair_lock_lock(&bs->_lock);
+        uint64_t nextGen = bs->_writeGen;
+        if (bs->_encodedGen > nextGen) nextGen = bs->_encodedGen;
+        if (bs->_completedGen > nextGen) nextGen = bs->_completedGen;
+        nextGen += 1ULL;
+        bs->_writeGen = nextGen;
+        bs->_encodedGen = nextGen;
+        bs->_completedGen = nextGen;
+        os_unfair_lock_unlock(&bs->_lock);
+    }
+}""",
+        """static void nm_v2_complete_direct_phys_write(NMV2Texture *tex, uint64_t gen) {
+    if (!tex || gen == 0ULL) return;
+    NMV2Texture *canon = tex;
+    while (canon->_parentTexture) canon = canon->_parentTexture;
+    NMV2RotationBackingState *bs = canon->_rotBacking;
+    if (bs) {
+        os_unfair_lock_lock(&bs->_lock);
+        if (canon->_rotCompletedGen < gen) canon->_rotCompletedGen = gen;
+        if (bs->_completedGen < gen) bs->_completedGen = gen;
+        os_unfair_lock_unlock(&bs->_lock);
+    } else if (canon->_rotCompletedGen < gen) {
+        canon->_rotCompletedGen = gen;
+    }
+}
+- (uint64_t)_nmv2RecordDirectPhysWriteEncoded:(NMV2Texture *)tex deferToGpuRetire:(BOOL)deferToGpuRetire {
+    // G14-R3 Cut 2: Advance writeGen & encodedGen ONLY; NEVER advance _completedGen
+    // until GPU retire (deferToGpuRetire=YES) or deferred CPU blit completion (NO).
+    if (!tex || tex->_iosRotation == 0u) return 0ULL;
+    NMV2Texture *canon = tex;
+    while (canon->_parentTexture) canon = canon->_parentTexture;
+    canon->_rotShadowDirty = NO;
+    if (_rotDirtyTextures && _rotDirtyTextures.count > 0) {
+        [_rotDirtyTextures removeObject:canon];
+    }
+    canon->_rotReadSyncEncodedValid = NO;
+    canon->_rotReadSyncEncodedCbId = 0ULL;
+    canon->_rotReadSyncEncodedSeg = 0u;
+    canon->_rotSeedValid = NO;
+    canon->_rotLocalWriteGen = canon->_rotCompletedGen;
+    NMV2RotationBackingState *bs = canon->_rotBacking;
+    uint64_t nextGen = 0ULL;
+    uint32_t recEpoch = 0u;
+    if (bs) {
+        os_unfair_lock_lock(&bs->_lock);
+        nextGen = bs->_writeGen;
+        if (bs->_encodedGen > nextGen) nextGen = bs->_encodedGen;
+        if (bs->_completedGen > nextGen) nextGen = bs->_completedGen;
+        nextGen += 1ULL;
+        bs->_writeGen = nextGen;
+        bs->_encodedGen = nextGen;
+        recEpoch = bs->_recoveryEpoch;
+        os_unfair_lock_unlock(&bs->_lock);
+    } else {
+        nextGen = canon->_rotWriteGen + 1ULL;
+    }
+    canon->_rotWriteGen = nextGen;
+    canon->_rotEncodedGen = nextGen;
+    if (deferToGpuRetire) {
+        _hasRotatedWrite = YES;
+        const uint32_t sid = canon->_iosurface ? IOSurfaceGetID(canon->_iosurface) : 0u;
+        NMV2RotationFlushRecord *rec = [[NMV2RotationFlushRecord alloc] init];
+        rec->_tex = canon;
+        rec->_backing = bs;
+        rec->_allocationId = canon->_rotAllocId;
+        rec->_iosurfaceId = sid;
+        rec->_writeGeneration = nextGen;
+        rec->_encodedGeneration = nextGen;
+        rec->_producerFence = 0ULL;
+        rec->_physicalToken = canon->_rotPhysRes.token_id;
+        rec->_physicalTokenGeneration = canon->_rotPhysRes.token_generation;
+        rec->_segmentIndex = _rotSegSeq;
+        rec->_rotation = canon->_iosRotation;
+        rec->_recoveryEpoch = recEpoch;
+        if (!_rotFlushedRecords) _rotFlushedRecords = [[NSMutableArray alloc] init];
+        [_rotFlushedRecords addObject:rec];
+        [_retainedObjects addObject:canon];
+    }
+    return nextGen;
+}""",
+        "MM G14-R3 Cut2 defer _completedGen on direct phys write",
+    )
+    rep_once(
+        MM,
+        """                t->_rotReadSyncEncodedGen = t->_rotImportedPhysGen;
+                t->_rotReadSyncEncodedValid = NO;
+                t->_rotSeedValid = NO;""",
+        """                t->_rotReadSyncEncodedGen = t->_rotImportedPhysGen;
+                t->_rotReadSyncEncodedCbId = 0ULL;
+                t->_rotReadSyncEncodedSeg = 0u;
+                t->_rotReadSyncEncodedValid = NO;
+                t->_rotSeedValid = NO;""",
+        "MM G14-R3 Cut2 clear cbId/seg on retire failure",
+    )
+    rep_once(
+        MM,
+        """        tex->_rotReadSyncEncodedGen = 0ULL;
+        tex->_rotReadSyncEncodedSeed = 0u;
+        tex->_rotReadSyncEncodedValid = NO;""",
+        """        tex->_rotReadSyncEncodedGen = 0ULL;
+        tex->_rotReadSyncEncodedCbId = 0ULL;
+        tex->_rotReadSyncEncodedSeg = 0u;
+        tex->_rotReadSyncEncodedSeed = 0u;
+        tex->_rotReadSyncEncodedValid = NO;""",
+        "MM G14-R3 Cut2 init cbId/seg on rotated bind",
+    )
+
+    # --- Cut 1a: Add NMV2ResolvedBlitPlane helper & update _stagedTiledCopyFromTexture: ---
+    rep_once(
+        MM,
+        """- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+                        sourceSlice:(NSUInteger)sourceSlice
+                        sourceLevel:(NSUInteger)sourceLevel
+                       sourceOrigin:(MTLOrigin)sourceOrigin
+                         sourceSize:(MTLSize)sourceSize
+                          toTexture:(NMV2Texture *)d
+                   destinationSlice:(NSUInteger)destinationSlice
+                   destinationLevel:(NSUInteger)destinationLevel
+                  destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (d->_gpuReadOnly || sourceSize.depth != 1 || sourceOrigin.z != 0 || destinationOrigin.z != 0 ||
+        (s->_desc && (s->_desc.sampleCount > 1 || s->_desc.textureType == MTLTextureType3D)) ||
+        (d->_desc && (d->_desc.sampleCount > 1 || d->_desc.textureType == MTLTextureType3D))) {
+        return NO;
+    }
+    const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
+    if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
+        sFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        return NO;
+    }
+    uint64_t srcOff = 0, dstOff = 0;
+    NSUInteger srcPitch = 0, sw = 0, sh = 0, dstPitch = 0, dw = 0, dh = 0;
+    if (!nm_v2_blit_level_geometry(s, sourceLevel, sourceSlice, NO, &srcOff, &srcPitch, &sw, &sh) ||
+        !nm_v2_blit_level_geometry(d, destinationLevel, destinationSlice, YES, &dstOff, &dstPitch, &dw, &dh)) {
+        return NO;
+    }
+    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
+        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        return YES;
+    }
+    if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
+    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    if (stagePitch == 0 || stagePitch > UINT32_MAX ||
+        (uint64_t)sourceSize.height > (UINT64_MAX - 4095ULL) / stagePitch) {
+        return NO;
+    }
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
+                                                           nullptr, 0, (size_t)stageBytes, NO);
+    if (!stage || stage->_res.token_id == 0) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        return YES;
+    }
+    {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, s, NO);
+        nm_v2_append_texture_accesses(acc, d, YES);
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
+    }
+    if (s->_iosRotation != 0u) [_cmdBuf _nmv2EnsureRotationReadSync:s];
+    const BOOL isPartialDst = !(destinationSlice == 0 && destinationLevel == 0 &&
+                                destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
+                                sourceSize.width == dw && sourceSize.height == dh);
+    if (d->_iosRotation != 0u && isPartialDst) [_cmdBuf _nmv2EnsureRotationReadSync:d];
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];
+    [_cmdBuf->_retainedObjects addObject:stage];
+    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+        _cmdBuf->_batch,
+        s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+        srcOff, (uint32_t)sw, (uint32_t)sh, (uint32_t)srcPitch,
+        (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+        0ULL, (uint32_t)stagePitch);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _cmdBuf->_batch,
+            stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+            0ULL, (uint32_t)stagePitch,
+            d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+            dstOff, (uint32_t)dw, (uint32_t)dh, (uint32_t)dstPitch,
+            (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"staged tiled copyFromTexture blit failed"); }
+        return YES;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+    if (d->_iosRotation != 0u || d->_iosurface != nullptr) [_cmdBuf _nmv2MarkTextureWritten:d];
+    return YES;
+}""",
+        """struct NMV2ResolvedBlitPlane {
+    NmV2ResourceInfo res;
+    uint64_t off;
+    NSUInteger pitch;
+    NSUInteger w;
+    NSUInteger h;
+    BOOL usesPhys;
+};
+// G14-R3 Cut 1: Resolve physical vs logical plane (res, off, pitch, w, h) BEFORE mixed-layout dispatch
+// so r=3 physical sub-rects such as (0,0,16,3040) are never rejected against logical 3040x1904 bounds.
+static BOOL nm_v2_resolve_blit_plane(NMV2Texture *t, NSUInteger level, NSUInteger slice,
+                                     BOOL isDestination, BOOL usePhys,
+                                     NMV2ResolvedBlitPlane *out) {
+    if (!t || !t->_desc || !out) return NO;
+    if (usePhys) {
+        if (level != 0 || slice != 0 || t->_rotPhysRes.token_id == 0 ||
+            t->_rotPhysW == 0u || t->_rotPhysH == 0u || t->_rotPhysBpr == 0u ||
+            (((uint64_t)t->_rotPhysBpr & 63ULL) != 0ULL) ||
+            ((t->_rotPhysRes.gpu_va & 63ULL) != 0ULL)) {
+            return NO;
+        }
+        out->res = t->_rotPhysRes;
+        out->off = 0ULL;
+        out->pitch = (NSUInteger)t->_rotPhysBpr;
+        out->w = (NSUInteger)t->_rotPhysW;
+        out->h = (NSUInteger)t->_rotPhysH;
+        out->usesPhys = YES;
+        return YES;
+    }
+    out->res = t->_res;
+    out->usesPhys = NO;
+    return nm_v2_blit_level_geometry(t, level, slice, isDestination,
+                                     &out->off, &out->pitch, &out->w, &out->h);
+}
+- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+                        sourceSlice:(NSUInteger)sourceSlice
+                        sourceLevel:(NSUInteger)sourceLevel
+                       sourceOrigin:(MTLOrigin)sourceOrigin
+                         sourceSize:(MTLSize)sourceSize
+                      sourceUsePhys:(BOOL)sUsePhys
+                          toTexture:(NMV2Texture *)d
+                   destinationSlice:(NSUInteger)destinationSlice
+                   destinationLevel:(NSUInteger)destinationLevel
+                  destinationOrigin:(MTLOrigin)destinationOrigin
+                        destUsePhys:(BOOL)dUsePhys {
+    if (d->_gpuReadOnly || sourceSize.depth != 1 || sourceOrigin.z != 0 || destinationOrigin.z != 0 ||
+        (s->_desc && (s->_desc.sampleCount > 1 || s->_desc.textureType == MTLTextureType3D)) ||
+        (d->_desc && (d->_desc.sampleCount > 1 || d->_desc.textureType == MTLTextureType3D))) {
+        return NO;
+    }
+    const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+    const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+    const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
+    if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
+        sFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+        return NO;
+    }
+    NMV2ResolvedBlitPlane srcP{}, dstP{};
+    if (!nm_v2_resolve_blit_plane(s, sourceLevel, sourceSlice, NO, sUsePhys, &srcP) ||
+        !nm_v2_resolve_blit_plane(d, destinationLevel, destinationSlice, YES, dUsePhys, &dstP)) {
+        return NO;
+    }
+    if (sourceOrigin.x > srcP.w || sourceSize.width > srcP.w - sourceOrigin.x ||
+        sourceOrigin.y > srcP.h || sourceSize.height > srcP.h - sourceOrigin.y ||
+        destinationOrigin.x > dstP.w || sourceSize.width > dstP.w - destinationOrigin.x ||
+        destinationOrigin.y > dstP.h || sourceSize.height > dstP.h - destinationOrigin.y) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+        return YES;
+    }
+    if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
+    const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+    const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+    if (stagePitch == 0 || stagePitch > UINT32_MAX ||
+        (uint64_t)sourceSize.height > (UINT64_MAX - 4095ULL) / stagePitch) {
+        return NO;
+    }
+    const uint64_t stageBytes = ((stagePitch * (uint64_t)sourceSize.height) + 4095ULL) & ~4095ULL;
+    NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
+                                                           nullptr, 0, (size_t)stageBytes, NO);
+    if (!stage || stage->_res.token_id == 0) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate staging BO for tiled texture copy"); }
+        return YES;
+    }
+    {
+        std::vector<NMV2CmdPhysAccess> acc;
+        nm_v2_append_texture_accesses(acc, s, NO);
+        if (dstP.usesPhys) {
+            if (d->_iosurfaceShadowRoot) {
+                acc.push_back(NMV2CmdPhysAccess{
+                    d->_iosurfaceShadowRoot, d->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, YES});
+            } else {
+                NMV2PhysRange dPrPhys{};
+                if (nm_v2_texture_effective_phys_range(d, &dPrPhys)) {
+                    acc.push_back(NMV2CmdPhysAccess{nil, dPrPhys, d->_rotPhysRes, YES});
+                }
+            }
+        } else {
+            nm_v2_append_texture_accesses(acc, d, YES);
+        }
+        if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
+    }
+    if (srcP.usesPhys) {
+        NMV2Texture *canonS = s;
+        while (canonS->_parentTexture) canonS = canonS->_parentTexture;
+        if (canonS->_rotShadowDirty) [_cmdBuf _nmv2FlushRotationDirtyTextures];
+    } else if (s->_iosRotation != 0u) {
+        [_cmdBuf _nmv2EnsureRotationReadSync:s];
+    }
+    const BOOL isPartialDst = !(destinationSlice == 0 && destinationLevel == 0 &&
+                                destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
+                                sourceSize.width == dstP.w && sourceSize.height == dstP.h);
+    if (!dstP.usesPhys && d->_iosRotation != 0u && isPartialDst) {
+        [_cmdBuf _nmv2EnsureRotationReadSync:d];
+    }
+    [_cmdBuf->_retainedObjects addObject:s];
+    [_cmdBuf->_retainedObjects addObject:d];
+    [_cmdBuf->_retainedObjects addObject:stage];
+    int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+        _cmdBuf->_batch,
+        srcP.res.token_id, srcP.res.token_generation, srcP.res.token_kind, srcP.res.token_flags,
+        srcP.off, (uint32_t)srcP.w, (uint32_t)srcP.h, (uint32_t)srcP.pitch,
+        (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+        0ULL, (uint32_t)stagePitch);
+    if (rc == NM_V2_OK) {
+        rc = nm_v2_batch_blit_copy_buffer_to_texture(
+            _cmdBuf->_batch,
+            stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+            0ULL, (uint32_t)stagePitch,
+            dstP.res.token_id, dstP.res.token_generation, dstP.res.token_kind, dstP.res.token_flags,
+            dstP.off, (uint32_t)dstP.w, (uint32_t)dstP.h, (uint32_t)dstP.pitch,
+            (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+            (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+    }
+    if (rc != NM_V2_OK) {
+        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(rc, @"staged tiled copyFromTexture blit failed"); }
+        return YES;
+    }
+    _cmdBuf->_hasGpuCommands = YES;
+    if (dstP.usesPhys) {
+        [_cmdBuf _nmv2RecordDirectPhysWriteEncoded:d deferToGpuRetire:YES];
+    } else if (d->_iosRotation != 0u || d->_iosurface != nullptr) {
+        [_cmdBuf _nmv2MarkTextureWritten:d];
+    }
+    return YES;
+}""",
+        "MM G14-R3 Cut1 NMV2ResolvedBlitPlane + _stagedTiledCopyFromTexture",
+    )
+
+    # --- Cut 1b: Move sUsesPhys/dUsesPhys/subRectFitsPhys UPFRONT before mixed-layout dispatch + EDGE_BLIT ---
+    rep_once(
+        MM,
+        """    const BOOL sUsesPhys =
+        (s->_iosRotation != 0u && s->_rotPhysRes.token_id != 0 &&
+         s->_rotPhysW > 0u && s->_rotPhysH > 0u && s->_rotPhysBpr > 0u &&
+         s->_baseMipLevel == 0u && s->_baseArrayLayer == 0u && s->_plane1Res.token_id == 0);
+    const BOOL dUsesPhys =
+        (d->_iosRotation != 0u && d->_rotPhysRes.token_id != 0 &&
+         d->_rotPhysW > 0u && d->_rotPhysH > 0u && d->_rotPhysBpr > 0u &&
+         d->_baseMipLevel == 0u && d->_baseArrayLayer == 0u && d->_plane1Res.token_id == 0);
+    const uint32_t sPhysW = sUsesPhys ? s->_rotPhysW : (uint32_t)s->_desc.width;
+    const uint32_t sPhysH = sUsesPhys ? s->_rotPhysH : (uint32_t)s->_desc.height;
+    const uint32_t dPhysW = dUsesPhys ? d->_rotPhysW : (uint32_t)d->_desc.width;
+    const uint32_t dPhysH = dUsesPhys ? d->_rotPhysH : (uint32_t)d->_desc.height;""",
+        """    const BOOL sUsesPhys =
+        (s->_iosRotation != 0u && s->_rotPhysRes.token_id != 0 &&
+         s->_rotPhysW > 0u && s->_rotPhysH > 0u && s->_rotPhysBpr > 0u &&
+         s->_baseMipLevel == 0u && s->_baseArrayLayer == 0u && s->_plane1Res.token_id == 0);
+    const BOOL dUsesPhys =
+        (d->_iosRotation != 0u && d->_rotPhysRes.token_id != 0 &&
+         d->_rotPhysW > 0u && d->_rotPhysH > 0u && d->_rotPhysBpr > 0u &&
+         d->_baseMipLevel == 0u && d->_baseArrayLayer == 0u && d->_plane1Res.token_id == 0);
+    const uint32_t sPhysW = sUsesPhys ? s->_rotPhysW : (uint32_t)s->_desc.width;
+    const uint32_t sPhysH = sUsesPhys ? s->_rotPhysH : (uint32_t)s->_desc.height;
+    const uint32_t dPhysW = dUsesPhys ? d->_rotPhysW : (uint32_t)d->_desc.width;
+    const uint32_t dPhysH = dUsesPhys ? d->_rotPhysH : (uint32_t)d->_desc.height;
+    // G14-R3 Cut 1: Compute subRectFitsPhys BEFORE mixed-layout dispatch!
+    const BOOL subRectFitsPhys =
+        (sUsesPhys || dUsesPhys) &&
+        sourceLevel == 0 && sourceSlice == 0 && destinationLevel == 0 && destinationSlice == 0 &&
+        sourceOrigin.z == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1 &&
+        sourceOrigin.x <= sPhysW && sourceSize.width <= sPhysW - sourceOrigin.x &&
+        sourceOrigin.y <= sPhysH && sourceSize.height <= sPhysH - sourceOrigin.y &&
+        destinationOrigin.x <= dPhysW && sourceSize.width <= dPhysW - destinationOrigin.x &&
+        destinationOrigin.y <= dPhysH && sourceSize.height <= dPhysH - destinationOrigin.y;
+    const BOOL sSubPhys = subRectFitsPhys && sUsesPhys;
+    const BOOL dSubPhys = subRectFitsPhys && dUsesPhys;
+    if ((sUsesPhys || dUsesPhys) && (sourceSize.width <= 32u || sourceSize.height <= 32u)) {
+        static std::atomic<uint32_t> sEdgeBlitLog{0u};
+        if (sEdgeBlitLog.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            nm_v2_oslog_err("EDGE_BLIT sr=%u dr=%u sOrig=%lu,%lu dOrig=%lu,%lu sz=%lux%lu sPhys=%u/%ux%u dPhys=%u/%ux%u fit=%d",
+                            (unsigned)s->_iosRotation, (unsigned)d->_iosRotation,
+                            (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y,
+                            (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y,
+                            (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
+                            sSubPhys ? 1u : 0u, (unsigned)sPhysW, (unsigned)sPhysH,
+                            dSubPhys ? 1u : 0u, (unsigned)dPhysW, (unsigned)dPhysH,
+                            subRectFitsPhys ? 1 : 0);
+        }
+    }""",
+        "MM G14-R3 Cut1 upfront subRectFitsPhys + Cut3 EDGE_BLIT",
+    )
+    rep_once(
+        MM,
+        """        if (dUsesPhys) {
+            [_cmdBuf _nmv2InvalidateRotationShadowAfterDirectPhysWrite:d];
+        } else if (d->_iosurface != nullptr) {""",
+        """        if (dUsesPhys) {
+            [_cmdBuf _nmv2RecordDirectPhysWriteEncoded:d deferToGpuRetire:YES];
+        } else if (d->_iosurface != nullptr) {""",
+        "MM G14-R3 Cut2 isFullPhysRotCopy defer retire",
+    )
+    rep_once(
+        MM,
+        """    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                                toTexture:d destinationSlice:destinationSlice
+                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+        return;
+    }""",
+        """    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+                            sourceUsePhys:sSubPhys
+                                toTexture:d destinationSlice:destinationSlice
+                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin
+                              destUsePhys:dSubPhys]) {
+        return;
+    }""",
+        "MM G14-R3 Cut1 pass sSubPhys/dSubPhys to _stagedTiledCopyFromTexture:",
+    )
+    rep_once(
+        MM,
+        """        uint64_t srcOff = 0, dstOff = 0;
+        NSUInteger sPitch = s->_bytesPerRow, sw = s->_desc.width, sh = s->_desc.height;
+        NSUInteger dPitch = d->_bytesPerRow, dw = d->_desc.width, dh = d->_desc.height;
+        BOOL srcOk = YES, dstOk = YES;
+        if (s->_layout == NM_LAYOUT_LINEAR) {
+            srcOk = [s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&srcOff outPitch:&sPitch outWidth:&sw outHeight:&sh];
+        } else {
+            srcOff = (uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes;
+            if (sourceSlice > 0 && s->_layerSizeBytes == 0u) srcOk = NO;
+        }
+        if (d->_layout == NM_LAYOUT_LINEAR) {
+            dstOk = [d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstOff outPitch:&dPitch outWidth:&dw outHeight:&dh];
+        } else {
+            dstOff = (uint64_t)destinationSlice * (uint64_t)d->_layerSizeBytes;
+            if (destinationSlice > 0 && d->_layerSizeBytes == 0u) dstOk = NO;
+        }
+        const uint32_t bpp = nm_v2_block_size_bytes(sFmtFast);
+        const uint32_t bw = nm_v2_block_width(sFmtFast);
+        const uint32_t bh = nm_v2_block_height(sFmtFast);
+        if (srcOk && dstOk && bpp > 0 && bpp == nm_v2_block_size_bytes(dFmtFast) &&
+            srcOff < s->_res.size_bytes && dstOff < d->_res.size_bytes) {
+            const uint64_t copyBx = ((uint64_t)sourceSize.width + bw - 1u) / bw;
+            const uint64_t copyBy = ((uint64_t)sourceSize.height + bh - 1u) / bh;
+            const uint64_t rowBytes = copyBx * (uint64_t)bpp;
+            const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+            const uint64_t stageBytes = ((stagePitch * copyBy) + 4095ULL) & ~4095ULL;
+            NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
+                                                                   nullptr, 0, (size_t)stageBytes, NO);
+            if (stage && stage->_res.token_id != 0) {
+                std::vector<NMV2CmdPhysAccess> acc;
+                nm_v2_append_texture_accesses(acc, s, NO);
+                nm_v2_append_texture_accesses(acc, d, YES);
+                if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+                if (s->_iosRotation != 0u) [_cmdBuf _nmv2EnsureRotationReadSync:s];
+                if (d->_iosRotation != 0u && isPartialDstRot) [_cmdBuf _nmv2EnsureRotationReadSync:d];
+                [_cmdBuf->_retainedObjects addObject:s];
+                [_cmdBuf->_retainedObjects addObject:d];
+                [_cmdBuf->_retainedObjects addObject:stage];
+                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(
+                    _cmdBuf->_batch,
+                    s->_res.token_id, s->_res.token_generation, s->_res.token_kind, s->_res.token_flags,
+                    srcOff, (uint32_t)sw, (uint32_t)sh, (uint32_t)sPitch,
+                    (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+                    (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                    stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+                    0ULL, (uint32_t)stagePitch);
+                if (rc1 == NM_V2_OK) {
+                    const int32_t rc2 = nm_v2_batch_blit_copy_buffer_to_texture(
+                        _cmdBuf->_batch,
+                        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+                        0ULL, (uint32_t)stagePitch,
+                        d->_res.token_id, d->_res.token_generation, d->_res.token_kind, d->_res.token_flags,
+                        dstOff, (uint32_t)dw, (uint32_t)dh, (uint32_t)dPitch,
+                        (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+                        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+                    if (rc2 == NM_V2_OK) {
+                        _cmdBuf->_hasGpuCommands = YES;
+                        if (d->_iosRotation != 0u || d->_iosurface != nullptr) [_cmdBuf _nmv2MarkTextureWritten:d];
+                        return;
+                    }
+                }
+            }
+        }""",
+        """        NmV2ResourceInfo sBlitRes = sSubPhys ? s->_rotPhysRes : s->_res;
+        NmV2ResourceInfo dBlitRes = dSubPhys ? d->_rotPhysRes : d->_res;
+        uint64_t srcOff = 0, dstOff = 0;
+        NSUInteger sPitch = sSubPhys ? (NSUInteger)s->_rotPhysBpr : s->_bytesPerRow;
+        NSUInteger sw = sSubPhys ? (NSUInteger)sPhysW : s->_desc.width;
+        NSUInteger sh = sSubPhys ? (NSUInteger)sPhysH : s->_desc.height;
+        NSUInteger dPitch = dSubPhys ? (NSUInteger)d->_rotPhysBpr : d->_bytesPerRow;
+        NSUInteger dw = dSubPhys ? (NSUInteger)dPhysW : d->_desc.width;
+        NSUInteger dh = dSubPhys ? (NSUInteger)dPhysH : d->_desc.height;
+        BOOL srcOk = YES, dstOk = YES;
+        if (!sSubPhys) {
+            if (s->_layout == NM_LAYOUT_LINEAR) {
+                srcOk = [s _resolveMipLevel:sourceLevel slice:sourceSlice outOffset:&srcOff outPitch:&sPitch outWidth:&sw outHeight:&sh];
+            } else {
+                srcOff = (uint64_t)sourceSlice * (uint64_t)s->_layerSizeBytes;
+                if (sourceSlice > 0 && s->_layerSizeBytes == 0u) srcOk = NO;
+            }
+        }
+        if (!dSubPhys) {
+            if (d->_layout == NM_LAYOUT_LINEAR) {
+                dstOk = [d _resolveMipLevel:destinationLevel slice:destinationSlice outOffset:&dstOff outPitch:&dPitch outWidth:&dw outHeight:&dh];
+            } else {
+                dstOff = (uint64_t)destinationSlice * (uint64_t)d->_layerSizeBytes;
+                if (destinationSlice > 0 && d->_layerSizeBytes == 0u) dstOk = NO;
+            }
+        }
+        const uint32_t bpp = nm_v2_block_size_bytes(sFmtFast);
+        const uint32_t bw = nm_v2_block_width(sFmtFast);
+        const uint32_t bh = nm_v2_block_height(sFmtFast);
+        if (srcOk && dstOk && bpp > 0 && bpp == nm_v2_block_size_bytes(dFmtFast) &&
+            srcOff < sBlitRes.size_bytes && dstOff < dBlitRes.size_bytes) {
+            const uint64_t copyBx = ((uint64_t)sourceSize.width + bw - 1u) / bw;
+            const uint64_t copyBy = ((uint64_t)sourceSize.height + bh - 1u) / bh;
+            const uint64_t rowBytes = copyBx * (uint64_t)bpp;
+            const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+            const uint64_t stageBytes = ((stagePitch * copyBy) + 4095ULL) & ~4095ULL;
+            NMV2TransientBO *stage = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device,
+                                                                   nullptr, 0, (size_t)stageBytes, NO);
+            if (stage && stage->_res.token_id != 0) {
+                std::vector<NMV2CmdPhysAccess> acc;
+                nm_v2_append_texture_accesses(acc, s, NO);
+                if (dSubPhys) {
+                    if (d->_iosurfaceShadowRoot) {
+                        acc.push_back(NMV2CmdPhysAccess{
+                            d->_iosurfaceShadowRoot, d->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, YES});
+                    } else {
+                        NMV2PhysRange dPrPhys{};
+                        if (nm_v2_texture_effective_phys_range(d, &dPrPhys)) {
+                            acc.push_back(NMV2CmdPhysAccess{nil, dPrPhys, d->_rotPhysRes, YES});
+                        }
+                    }
+                } else {
+                    nm_v2_append_texture_accesses(acc, d, YES);
+                }
+                if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+                if (sSubPhys) {
+                    NMV2Texture *canonS = s;
+                    while (canonS->_parentTexture) canonS = canonS->_parentTexture;
+                    if (canonS->_rotShadowDirty) [_cmdBuf _nmv2FlushRotationDirtyTextures];
+                } else if (s->_iosRotation != 0u) {
+                    [_cmdBuf _nmv2EnsureRotationReadSync:s];
+                }
+                if (!dSubPhys && d->_iosRotation != 0u && isPartialDstRot) {
+                    [_cmdBuf _nmv2EnsureRotationReadSync:d];
+                }
+                [_cmdBuf->_retainedObjects addObject:s];
+                [_cmdBuf->_retainedObjects addObject:d];
+                [_cmdBuf->_retainedObjects addObject:stage];
+                const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(
+                    _cmdBuf->_batch,
+                    sBlitRes.token_id, sBlitRes.token_generation, sBlitRes.token_kind, sBlitRes.token_flags,
+                    srcOff, (uint32_t)sw, (uint32_t)sh, (uint32_t)sPitch,
+                    (uint32_t)sourceOrigin.x, (uint32_t)sourceOrigin.y,
+                    (uint32_t)sourceSize.width, (uint32_t)sourceSize.height,
+                    stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+                    0ULL, (uint32_t)stagePitch);
+                if (rc1 == NM_V2_OK) {
+                    const int32_t rc2 = nm_v2_batch_blit_copy_buffer_to_texture(
+                        _cmdBuf->_batch,
+                        stage->_res.token_id, stage->_res.token_generation, stage->_res.token_kind, stage->_res.token_flags,
+                        0ULL, (uint32_t)stagePitch,
+                        dBlitRes.token_id, dBlitRes.token_generation, dBlitRes.token_kind, dBlitRes.token_flags,
+                        dstOff, (uint32_t)dw, (uint32_t)dh, (uint32_t)dPitch,
+                        (uint32_t)destinationOrigin.x, (uint32_t)destinationOrigin.y,
+                        (uint32_t)sourceSize.width, (uint32_t)sourceSize.height);
+                    if (rc2 == NM_V2_OK) {
+                        _cmdBuf->_hasGpuCommands = YES;
+                        if (dSubPhys) {
+                            [_cmdBuf _nmv2RecordDirectPhysWriteEncoded:d deferToGpuRetire:YES];
+                        } else if (d->_iosRotation != 0u || d->_iosurface != nullptr) {
+                            [_cmdBuf _nmv2MarkTextureWritten:d];
+                        }
+                        return;
+                    }
+                }
+            }
+        }""",
+        "MM G14-R3 Cut1 D2-P0.5 staged tiled copy physical plane",
+    )
+    rep_once(
+        MM,
+        """    // W51-S36k Fix 6b: Sub-rect copies involving rotated IOSurfaces use physical coordinates
+    // when the rect fits physical backing bounds (`qc_copy_surface.asm` damage-rect copies).
+    const BOOL subRectFitsPhys =
+        (sUsesPhys || dUsesPhys) &&
+        sourceLevel == 0 && sourceSlice == 0 && destinationLevel == 0 && destinationSlice == 0 &&
+        sourceOrigin.z == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1 &&
+        sourceOrigin.x <= sPhysW && sourceSize.width <= sPhysW - sourceOrigin.x &&
+        sourceOrigin.y <= sPhysH && sourceSize.height <= sPhysH - sourceOrigin.y &&
+        destinationOrigin.x <= dPhysW && sourceSize.width <= dPhysW - destinationOrigin.x &&
+        destinationOrigin.y <= dPhysH && sourceSize.height <= dPhysH - destinationOrigin.y;
+    const BOOL sSubPhys = subRectFitsPhys && sUsesPhys;
+    const BOOL dSubPhys = subRectFitsPhys && dUsesPhys;""",
+        """    // G14-R3 Cut 1: subRectFitsPhys / sSubPhys / dSubPhys already resolved upfront before mixed-layout dispatch.""",
+        "MM G14-R3 Cut1 remove duplicate subRectFitsPhys",
+    )
+
+    # --- Cut 2d: Deferred CPU blit advances _completedGen ONLY after copyOk == YES ---
+    rep_once(
+        MM,
+        """    const BOOL deferredCpuOk = [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)""",
+        """    const uint64_t dPhysGen = dSubPhys
+        ? [_cmdBuf _nmv2RecordDirectPhysWriteEncoded:d deferToGpuRetire:NO]
+        : 0ULL;
+    const BOOL deferredCpuOk = [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)""",
+        "MM G14-R3 Cut2 record deferred CPU phys write encoded gen",
+    )
+    rep_once(
+        MM,
+        """        [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
+        return YES;
+    }];
+    if (deferredCpuOk) {
+        if (dSubPhys) {
+            [_cmdBuf _nmv2InvalidateRotationShadowAfterDirectPhysWrite:d];
+        } else if (d->_iosRotation != 0u || d->_iosurface != nullptr) {
+            [_cmdBuf _nmv2MarkTextureWritten:d];
+        }
+    }""",
+        """        [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
+        if (dSubPhys && dPhysGen != 0ULL) {
+            nm_v2_complete_direct_phys_write(d, dPhysGen);
+        }
+        return YES;
+    }];
+    if (deferredCpuOk) {
+        if (!dSubPhys && (d->_iosRotation != 0u || d->_iosurface != nullptr)) {
+            [_cmdBuf _nmv2MarkTextureWritten:d];
+        }
+    }""",
+        "MM G14-R3 Cut2 complete deferred CPU phys write strictly after copyOk",
+    )
+
+    # --- Cut 3: reqW <= visiblePlaneWidth + lightweight EDGE_TEX / EDGE_DRAW probes ---
+    rep_once(
+        MM,
+        """static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                                                       size_t pH,
+                                                       uint64_t pAccessible,
+                                                       NSUInteger reqW,
+                                                       NSUInteger reqH,
+                                                       uint32_t elemBpp,
+                                                       BOOL requireFullPlaneHeight,
+                                                       size_t *outLastRowBytes) {
+    if (pBpr == 0 || pH == 0 || elemBpp == 0 || reqH == 0 || reqW == 0) return NO;
+    if (reqH > pH || reqW > (NSUInteger)(UINT64_MAX / elemBpp)) return NO;""",
+        """static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                                                       size_t pH,
+                                                       uint64_t pAccessible,
+                                                       NSUInteger reqW,
+                                                       NSUInteger reqH,
+                                                       uint32_t elemBpp,
+                                                       BOOL requireFullPlaneHeight,
+                                                       size_t *outLastRowBytes,
+                                                       size_t visiblePlaneWidth = 0) {
+    if (pBpr == 0 || pH == 0 || elemBpp == 0 || reqH == 0 || reqW == 0) return NO;
+    if (visiblePlaneWidth > 0 && reqW > visiblePlaneWidth) return NO;
+    if (reqH > pH || reqW > (NSUInteger)(UINT64_MAX / elemBpp)) return NO;""",
+        "MM G14-R3 Cut3 visiblePlaneWidth check in nm_v2_validate_iosurface_plane_rows",
+    )
+    rep_once(
+        MM,
+        """    size_t planeHeight = (planeCount > 0)
+        ? IOSurfaceGetHeightOfPlane(iosurface, plane)
+        : IOSurfaceGetHeight(iosurface);
+    void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
+    size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
+    size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;""",
+        """    size_t planeWidth = (planeCount > 0)
+        ? IOSurfaceGetWidthOfPlane(iosurface, plane)
+        : IOSurfaceGetWidth(iosurface);
+    size_t planeHeight = (planeCount > 0)
+        ? IOSurfaceGetHeightOfPlane(iosurface, plane)
+        : IOSurfaceGetHeight(iosurface);
+    void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
+    size_t plane1Width = bindBiPlanarYCbCr ? IOSurfaceGetWidthOfPlane(iosurface, 1) : 0;
+    size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
+    size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;""",
+        "MM G14-R3 Cut3 query IOSurface planeWidth / plane1Width",
+    )
+    rep_once(
+        MM,
+        """            bpr = (plane == 0) ? row0 : row1;
+            planeHeight = sh;""",
+        """            bpr = (plane == 0) ? row0 : row1;
+            planeWidth = sw;
+            planeHeight = sh;""",
+        "MM G14-R3 Cut3 set planeWidth for b3a8",
+    )
+    rep_once(
+        MM,
+        """        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, p0PhysReqW, p0PhysReqH,
+                                                 p0BppVal, p0NeedsShadow, &p0LastRowBytes)) {""",
+        """        if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, p0PhysReqW, p0PhysReqH,
+                                                 p0BppVal, p0NeedsShadow, &p0LastRowBytes, planeWidth)) {""",
+        "MM G14-R3 Cut3 pass planeWidth for p0",
+    )
+    rep_once(
+        MM,
+        """        if (!nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, reqUvH,
+                                                 p1Bpp, p1NeedsShadow, &p1LastRowBytes)) {""",
+        """        if (!nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, reqUvH,
+                                                 p1Bpp, p1NeedsShadow, &p1LastRowBytes, plane1Width)) {""",
+        "MM G14-R3 Cut3 pass plane1Width for p1",
+    )
+    rep_once(
+        MM,
+        """        if (rotShadowRoot) {
+            static std::atomic<uint32_t> sUnalignedRotOkLog{0u};""",
+        """        if ((p0PhysReqW & 63u) != 0u || p0PhysReqW <= 32u || p0PhysReqH <= 32u) {
+            static std::atomic<uint32_t> sEdgeTexLog{0u};
+            if (sEdgeTexLog.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                nm_v2_oslog_err("EDGE_TEX r=%u log=%lux%lu phys=%lux%lu vis=%zux%zu bpr=%zu->%u shadow=%d",
+                                (unsigned)reqRot, (unsigned long)desc.width, (unsigned long)desc.height,
+                                (unsigned long)p0PhysReqW, (unsigned long)p0PhysReqH,
+                                planeWidth, planeHeight, bpr, (unsigned)physBpr, rotShadowRoot ? 1 : 0);
+            }
+        }
+        if (rotShadowRoot) {
+            static std::atomic<uint32_t> sUnalignedRotOkLog{0u};""",
+        "MM G14-R3 Cut3 EDGE_TEX probe",
+    )
+    rep_once(
+        MM,
+        """        if (tex->_descPodValid && tex->_cachedStorageMode == MTLStorageModeMemoryless) {""",
+        """        if (tex->_iosRotation != 0u && tex->_desc && (tex->_desc.width <= 32u || tex->_desc.height <= 32u)) {
+            static std::atomic<uint32_t> sEdgeDrawLog{0u};
+            if (sEdgeDrawLog.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                nm_v2_oslog_err("EDGE_DRAW slot=%u r=%u fmt=%u %lux%lu load=%lu store=%lu",
+                                (unsigned)i, (unsigned)tex->_iosRotation, (unsigned)tex->_nmPixelFormat,
+                                (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                                (unsigned long)att.loadAction, (unsigned long)attStore);
+            }
+        }
+        if (tex->_descPodValid && tex->_cachedStorageMode == MTLStorageModeMemoryless) {""",
+        "MM G14-R3 Cut3 EDGE_DRAW probe",
+    )
+
 
 def build_ios_bundle() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
@@ -1531,7 +2435,7 @@ def build_ios_bundle() -> None:
     for ml in mesa_libs:
         assert pathlib.Path(ml).is_file(), f"Missing Mesa lib: {ml}"
 
-    bundle_dir = OUT / "NativeAdrenoMetalV2_w51s37.bundle"
+    bundle_dir = OUT / "NativeAdrenoMetalV2_w51s37b.bundle"
     if bundle_dir.exists():
         shutil.rmtree(bundle_dir)
     bundle_dir.mkdir(parents=True)
@@ -1560,21 +2464,23 @@ def build_ios_bundle() -> None:
     sha = hashlib.sha256(raw_bin).hexdigest()
 
     assert b"/usr/lib/libLLVM.dylib" in raw_bin, "Missing /usr/lib/libLLVM.dylib!"
-    assert b"W51S37-ROT" in raw_bin, "Missing W51S37-ROT build tag anchor!"
-    assert b"air-to-nir-v33s37-a830-fatom-simd32" in raw_bin, "Missing v33s37 revision tag!"
+    assert b"W51S37B-ROT" in raw_bin, "Missing W51S37B-ROT build tag anchor!"
+    assert b"W51S36L-MEMLESS" in raw_bin, "Missing W51S36L-MEMLESS anchor!"
+    assert b"EDGE_TEX" in raw_bin and b"EDGE_BLIT" in raw_bin and b"EDGE_DRAW" in raw_bin, "Missing G14-R3 EDGE_* probes!"
+    assert b"air-to-nir-v33s37b-a830-fatom-simd32" in raw_bin, "Missing v33s37b revision tag!"
     assert b"NMBARCH1" in raw_bin, "Missing PR #107 NMV2BinaryArchive magic!"
     assert b"adrenoprobed" in raw_bin, "Missing G14-R2 adrenoprobed exclusion!"
     for forbidden in [b"smoba", b"NEW_TEX#", b"W51S36F-ROTVIEW", b"W51S36H-SURFDIM", b"W51S36J-"]:
         assert forbidden not in raw_bin, f"Forbidden debug spam survived in binary: {forbidden!r}"
 
     summary = {
-        "stage": "W51-S37-Goal14-R2Adrenoprobed-R5DontCare-GB1AtomicFloatSimd32-PR95-PR107-E13PvrtcAstc-E12Diag",
+        "stage": "W51-S37b-Goal14-R3ThreeCut-R2Adrenoprobed-R5DontCare-GB1AtomicFloatSimd32-PR95-PR107-E13PvrtcAstc-E12Diag",
         "size": len(raw_bin),
         "sha256": sha,
         "cdhash": cdhash,
     }
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print("W51S37_SUMMARY:", json.dumps(summary), flush=True)
+    print("W51S37B_SUMMARY:", json.dumps(summary), flush=True)
 
 
 def main() -> None:

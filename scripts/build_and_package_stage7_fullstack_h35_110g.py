@@ -67,8 +67,8 @@ INPUTS = pathlib.Path('/root/elden-r86-inputs')
 REPO_WSL = pathlib.Path('/root/elden-r86-work/UniXNU_elden')
 RESEARCH_PIANO = pathlib.Path('/mnt/d/Desktop/Git/Patch/Y700-Elden/research/UniXNU-xiaomipad8pro-lenzhang')
 
-W51S35_BIN = OUT / 'metal/NativeAdrenoMetalV2_w51s37.bundle/NativeAdrenoMetalV2'
-W51S35_CR = OUT / 'metal/NativeAdrenoMetalV2_w51s37.bundle/_CodeSignature/CodeResources'
+W51S35_BIN = OUT / 'metal/NativeAdrenoMetalV2_w51s37b.bundle/NativeAdrenoMetalV2'
+W51S35_CR = OUT / 'metal/NativeAdrenoMetalV2_w51s37b.bundle/_CodeSignature/CodeResources'
 W51S35_SUMMARY = OUT / 'metal/summary.json'
 APPREGD_BIN = OUT / 'appregd/elden-appregd'
 APPREGD_EXPECTED_SHA256 = 'b7967082beb38678bcddc9825b5ef432089bd7619c579bfe567b2021e7a7598e'
@@ -94,9 +94,13 @@ NEW_LANINSTALLD_CDHASH = bytes.fromhex(LANINSTALLD_EXPECTED_CDHASH_HEX)
 OLD_BENCH_CDHASH = bytes.fromhex(H28B_MANIFEST['bench_cdhash'])
 NEW_BENCH_CDHASH = bytes.fromhex(BENCH_EXPECTED_CDHASH_HEX)
 assert len(OLD_METAL_CDHASH) == 20 and len(NEW_METAL_CDHASH) == 20 and OLD_METAL_CDHASH != NEW_METAL_CDHASH
-assert S35_META['sha256'] == 'e54d019432b3a8ca5bfc0616caec7c3c512221f62aca40a47b9d3c44d08b8f49', 'W51-S37 SHA256 mismatch!'
-assert S35_META['cdhash'] == '3ee449f91d2f52957d995aa7afcfc03cecc2118d', 'W51-S37 CDHash mismatch!'
+assert S35_META['sha256'] == '320f3fcea686b752f33f7a4f18e601a9189b0b09cda4f1a6862ab7d6420998a8', 'W51-S37b SHA256 mismatch!'
+assert S35_META['cdhash'] == 'c9f29b159862ed3d6020f2b5d1921ddc68f8172b', 'W51-S37b CDHash mismatch!'
 assert hashlib.sha256(W51S35_BIN.read_bytes()).hexdigest() == S35_META['sha256']
+_w51s37b_b = W51S35_BIN.read_bytes()
+for _tok in (b'W51S37B-ROT', b'W51S36L-MEMLESS', b'EDGE_TEX', b'EDGE_BLIT', b'EDGE_DRAW'):
+    assert _tok in _w51s37b_b, f'G14-R3 FATAL: {_tok!r} missing in W51-S37b!'
+assert b'smoba' not in _w51s37b_b, 'G14-E13 FATAL: smoba leaked into W51-S37b!'
 assert len(OLD_APPREGD_CDHASH) == 20 and len(NEW_APPREGD_CDHASH) == 20 and OLD_APPREGD_CDHASH != NEW_APPREGD_CDHASH
 assert len(NEW_LANINSTALLD_CDHASH) == 20 and len(OLD_BENCH_CDHASH) == 20 and len(NEW_BENCH_CDHASH) == 20
 assert APPREGD_EXPECTED_CDHASH_HEX in (MAIN_REPO / 'patches/xnu/EldenAppregdCdhash.h').read_text('utf-8'), 'G14-R1 SSOT header mismatch!'
@@ -4283,8 +4287,8 @@ args_bench = (
 manifest = {
     'wave': 'H35-110g',
     'hardware_qualified': False,
-    'kernel_source': 'H35-110g (Goal 14 Extreme Wave 14.0-14.2: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S37 Metal V2 [G14-R2 adrenoprobed PIXREG, G14-R5 PencilKit/MobileNotes fix, G14-GB1 PR#103 atomic_float + PR#108 SIMD32, G14-GB3 PR#95 coherence + 1x clear skip, PR#107 BinaryArchive, G14-E13 EAC/ETC2/ASTC/PVRTC1, G14-E12 GPU diag] + G14-R1 no-sandbox appregd + G14-R6/E12 clean mainline elden-laninstalld + G14-GB2/M6 CPU DVFS 3.53/4.32GHz 8ms & 85C TSENS cap + G14-R4 Daily Mode watchdog decouple + DCVS/DPU skipCoherentClean + G14-R3 UBWC SRC_XY/edge-diag + G14-E5/A2/A4/M1/M5 XNU 4K + G14-E10 45.0C batt + G14-E11 Wi-Fi TX epoch/reclaim + G14-F1 4-layer DPU opt-in + G14-UX opt-in model/stage-manager)',
-    'metal_bundle': 'W51-S37',
+    'kernel_source': 'H35-110g (Goal 14 Extreme Wave 14.0-14.2: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S37b Metal V2 [G14-R3 three-cut ResolvedBlitPlane + CB/seg read-sync + retire-deferred completedGen + visiblePlaneWidth + EDGE_TEX/BLIT/DRAW, G14-R2 adrenoprobed PIXREG, G14-R5 PencilKit/MobileNotes fix, G14-GB1 PR#103 atomic_float + PR#108 SIMD32, G14-GB3 PR#95 coherence + 1x clear skip, PR#107 BinaryArchive, G14-E13 EAC/ETC2/ASTC/PVRTC1, G14-E12 GPU diag] + G14-R1 no-sandbox appregd + G14-R6/E12 clean mainline elden-laninstalld + G14-GB2/M6 CPU DVFS 3.53/4.32GHz 8ms & 85C TSENS cap + G14-R4 Daily Mode watchdog decouple + DCVS/DPU skipCoherentClean + G14-E5/A2/A4/M1/M5 XNU 4K + G14-E10 45.0C batt + G14-E11 Wi-Fi TX epoch/reclaim + G14-F1 4-layer DPU opt-in + G14-UX opt-in model/stage-manager)',
+    'metal_bundle': 'W51-S37b',
     'metal_cdhash': NEW_METAL_CDHASH.hex(),
     'metal_sha256': S35_META['sha256'],
     'vpu35_fw_path': 'EFI/UniXNU/firmware/EldenVideo/vpu35_4v.mbn',
@@ -4310,4 +4314,4 @@ manifest = {
     ],
 }
 (OUT / 'manifest-h35-110g.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-print('[ALL PASS] H35-110g (Goal 14 Extreme Wave 14.0-14.2) build, Prelink 30/30, NGPUADD2 (W51-S37 + G14-R1 appregd + G14-R6 laninstalld + G14-R2 bench-s29 + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)
+print('[ALL PASS] H35-110g (Goal 14 Extreme Wave 14.0-14.2) build, Prelink 30/30, NGPUADD2 (W51-S37b + G14-R1 appregd + G14-R6 laninstalld + G14-R2 bench-s29 + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)
