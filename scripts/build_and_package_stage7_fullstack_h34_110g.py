@@ -2246,18 +2246,124 @@ def compile_gpu_cpp(src_cpp: pathlib.Path, out_obj: pathlib.Path, log_name: str)
     assert_zero_fp_simd_obj(out_obj, out_obj.name)
 
 
+# 4f2. NativeAdrenoRing.o (UniXNU/Adreno740 PR #43 7bc4d61ca4: emit CP_SET_MARKER 0x101 IFPC disable
+#      at the VERY START of emitPrologue, strictly BEFORE CP_RESET_CONTEXT_STATE and CP_SMMU_TABLE_UPDATE!)
+ring_txt = (gpu_raw_dir / 'NativeAdrenoRing.cpp').read_text('utf-8')
+ring_txt = rep_once(
+    ring_txt,
+    '    size_t n=packet(words,0,RingThreadControl,&br,1);\n'
+    '    if(reset) {',
+    '    // UniXNU/Adreno740 PR #43 (7bc4d61ca4): Disable IFPC (CP_SET_MARKER 0x101) at the very\n'
+    '    // start of emitPrologue — strictly BEFORE context reset and CP_SMMU_TABLE_UPDATE —\n'
+    '    // so GX cannot collapse into IFPC mid page-table switch and hard-hang Adreno 830!\n'
+    '    size_t n=packet(words,0,RingSetMarker,&marker,1);\n'
+    '    if(n)n=packet(words,n,RingThreadControl,&br,1);\n'
+    '    if(reset) {',
+    'NativeAdrenoRing.cpp PR #43 emit CP_SET_MARKER 0x101 at emitPrologue start',
+)
+ring_txt = rep_once(
+    ring_txt,
+    '    if(n)n=packet(words,n,RingThreadControl,&both,1);\n'
+    '    if(n)n=packet(words,n,RingSetMarker,&marker,1);\n'
+    '    if(n!=count)return poison();',
+    '    if(n)n=packet(words,n,RingThreadControl,&both,1);\n'
+    '    if(n!=count)return poison();',
+    'NativeAdrenoRing.cpp PR #43 remove late CP_SET_MARKER 0x101 at emitPrologue end',
+)
+ring_cpp = WORK / 'NativeAdrenoRing.cpp'
+ring_cpp.write_text(ring_txt, encoding='utf-8')
+
+# Host ASan/UBSan functional verification of NativeAdrenoRing::emitPrologue (PR #43) on A830:
+ring_test_inc = WORK / 'ring_test_inc'
+(ring_test_inc / 'IOKit').mkdir(parents=True, exist_ok=True)
+(ring_test_inc / 'IOKit/IOLib.h').write_text(
+    '#pragma once\n#include <stdint.h>\n#include <stddef.h>\n'
+    'typedef int IOReturn;\n'
+    'enum { kIOReturnSuccess=0, kIOReturnBadArgument=-1, kIOReturnNotReady=-2, kIOReturnBusy=-3, '
+    'kIOReturnIOError=-4, kIOReturnUnsupported=-5, kIOReturnNoSpace=-6, kIOReturnNoResources=-7, kIOReturnTimeout=-8 };\n'
+    'static inline void IODelay(unsigned) {}\n',
+    encoding='utf-8',
+)
+(ring_test_inc / 'IOKit/IOReturn.h').write_text('#pragma once\n#include <IOKit/IOLib.h>\n', encoding='utf-8')
+(ring_test_inc / 'IOKit/IOTypes.h').write_text('#pragma once\n#include <IOKit/IOLib.h>\n', encoding='utf-8')
+ring_test_cpp = WORK / 'test_ring_pr43_ifpc.cpp'
+ring_test_cpp.write_text(
+    '#include <cassert>\n#include <cstdio>\n#include <cstdint>\n'
+    '#include "NativeAdrenoRing.h"\n'
+    'static uint32_t g_regs[4096];\n'
+    'static IOReturn rd32(void *, uint32_t r, uint32_t *v) { *v = (r < 4096) ? g_regs[r] : 0u; return 0; }\n'
+    'static IOReturn wr32(void *, uint32_t r, uint32_t v) { if (r < 4096) g_regs[r] = v; return 0; }\n'
+    'static IOReturn bar(void *) { return 0; }\n'
+    'static IOReturn cpub(void *, const volatile uint32_t *, size_t) { return 0; }\n'
+    'static IOReturn cacq(void *, volatile uint32_t *, size_t) { return 0; }\n'
+    'int main() {\n'
+    '    alignas(4096) uint32_t ring[2048] = {};\n'
+    '    alignas(64) uint32_t fence[256] = {};\n'
+    '    NativeAdrenoRingIo io{nullptr, wr32, rd32, bar, nullptr, nullptr};\n'
+    '    NativeAdrenoRingCache ca{nullptr, cpub, cacq};\n'
+    '    NativeAdrenoRing r;\n'
+    '    assert(r.attach(&io, &ca, ring, sizeof(ring), 0x10000000ULL, fence, sizeof(fence), 0x20000000ULL, NativeAdrenoChipA830) == 0);\n'
+    '    r.requestContextReset();\n'
+    '    r.useTable(0x30000000ULL | (1ULL << 48));\n'
+    '    uint32_t ib[4] = {0x703f0003u, 0x40000000u, 0u, 16u};\n'
+    '    uint32_t seq = 0;\n'
+    '    assert(r.submitFramed(ib, 4, &seq) == 0);\n'
+    '    // Verify packet 0 is CP_SET_MARKER (0x65, count=1) with payload 0x101 (IFPC disable)\n'
+    '    assert((ring[0] >> 28) == 7u && ((ring[0] >> 16) & 0x7Fu) == 0x65u && (ring[0] & 0x7FFFu) == 1u);\n'
+    '    assert(ring[1] == 0x101u);\n'
+    '    int pos_marker = -1, pos_reset = -1, pos_smmu = -1;\n'
+    '    for (uint32_t i = 0; i < r.writePointer(); ) {\n'
+    '        uint32_t h = ring[i], ty = h >> 28;\n'
+    '        if (ty == 7u) {\n'
+    '            uint32_t op = (h >> 16) & 0x7Fu, cnt = h & 0x7FFFu;\n'
+    '            if (op == 0x65u && cnt == 1u && ring[i + 1] == 0x101u && pos_marker < 0) pos_marker = (int)i;\n'
+    '            if (op == 0x1fu && pos_reset < 0) pos_reset = (int)i;\n'
+    '            if (op == 0x53u && pos_smmu < 0) pos_smmu = (int)i;\n'
+    '            i += 1u + cnt;\n'
+    '        } else if (ty == 4u) { i += 1u + (h & 0x7Fu); } else { ++i; }\n'
+    '    }\n'
+    '    assert(pos_marker == 0 && pos_reset > pos_marker && pos_smmu > pos_reset);\n'
+    '    std::printf("[PASS] PR #43 IFPC Host ASan/UBSan test: CP_SET_MARKER(0x101)@%d < RESET@%d < SMMU_TABLE_UPDATE@%d\\n", pos_marker, pos_reset, pos_smmu);\n'
+    '    return 0;\n'
+    '}\n',
+    encoding='utf-8',
+)
+ring_test_bin = WORK / 'test_ring_pr43_ifpc'
+pm4_host_o = WORK / 'AdrenoPM4_host.o'
+subprocess.run([
+    'cc', '-O2', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+    '-I', str(W46S1 / 'kernel/gpu_pinned/sources/pm4'),
+    '-c', str(W46S1 / 'kernel/gpu_pinned/sources/pm4/AdrenoPM4.c'),
+    '-o', str(pm4_host_o),
+], check=True)
+subprocess.run([
+    'c++', '-std=c++17', '-O2', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+    '-I', str(ring_test_inc),
+    '-I', str(gpu_hdrs),
+    '-I', str(W46S1 / 'kernel/gpu_pinned/sources/pm4'),
+    '-I', str(gpu_raw_dir),
+    str(ring_cpp),
+    str(pm4_host_o),
+    str(gpu_raw_dir / 'NativeAdrenoPreempt.cpp'),
+    str(ring_test_cpp),
+    '-o', str(ring_test_bin),
+], check=True)
+print(subprocess.check_output([str(ring_test_bin)], text=True).strip(), flush=True)
+
 sub_obj = WORK / 'NativeAdrenoSubmit.o'
 pub_obj = WORK / 'NativeAdrenoPublish.o'
 hwinit_obj = WORK / 'NativeAdrenoA830HwInit.o'
 mem_obj = WORK / 'NativeAdrenoMemory.o'
 vm_obj = WORK / 'NativeAdrenoVm.o'
 gctx_obj = WORK / 'NativeAdrenoGpuContext.o'
+ring_obj = WORK / 'NativeAdrenoRing.o'
 compile_gpu_cpp(sub_cpp, sub_obj, 'gpu-submit-compile-h33')
 compile_gpu_cpp(pub_cpp, pub_obj, 'gpu-publish-compile-h33')
 compile_gpu_cpp(hwinit_cpp, hwinit_obj, 'gpu-hwinit-compile-h33')
 compile_gpu_cpp(mem_cpp, mem_obj, 'gpu-memory-compile-h33')
 compile_gpu_cpp(vm_cpp, vm_obj, 'gpu-vm-compile-h33')
 compile_gpu_cpp(gctx_cpp, gctx_obj, 'gpu-gpuctx-compile-h33')
+compile_gpu_cpp(ring_cpp, ring_obj, 'gpu-ring-compile-h34')
 
 # 4g. EldenGpuRuntime.o (preserves H26 ELDEN_GPU_IOCOHER + IFPC + applies G12/G13-02 unified DCVS cliff fix,
 #     display-wait wakeup, opt-in SM8750 6 MiB LLCC SCID 9/11 + GBIF replay, TSENS >500ms, bounded restart!)
@@ -2743,6 +2849,7 @@ for obj_new, obj_name in [
     (mem_obj, 'NativeAdrenoMemory.o'),
     (vm_obj, 'NativeAdrenoVm.o'),
     (gctx_obj, 'NativeAdrenoGpuContext.o'),
+    (ring_obj, 'NativeAdrenoRing.o'),
     (smmu_obj, 'ArmSmmu4KLive.o'),
     (gpu_rt_obj, 'EldenGpuRuntime.o'),
 ]:
@@ -2751,7 +2858,7 @@ for obj_new, obj_name in [
 gpu_members = sorted(p.name for p in gpu_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
 new_gpu_ar = gpu_ar_dir / 'libEldenGpu.a'
 run([str(LLVM_AR), '--format=darwin', 'rcs', str(new_gpu_ar), *gpu_members], 'gpu-ar-h32', WORK, cwd=gpu_ar_dir)
-print('[PASS] 4/7 libEldenGpu.a rebuilt (G11-SMOOTH-COLD 45s cold-floor + active_min=5 + G8-00c ArmSmmu4K PR#6 + PR#39, 0 FP/SIMD)', flush=True)
+print('[PASS] 4/7 libEldenGpu.a rebuilt (PR #43 IFPC CP_SET_MARKER 0x101 prologue + G11-SMOOTH-COLD 45s cold-floor + active_min=5 + G8-00c ArmSmmu4K PR#6 + PR#39, 0 FP/SIMD)', flush=True)
 
 # ---------------------------------------------------------------------------
 # 5. libEldenVideo.a (G8-00b: rebuild Sm8750Scm.o + PianoVideo.late.o with
