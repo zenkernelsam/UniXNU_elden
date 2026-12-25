@@ -4343,9 +4343,21 @@ args_bench = (
     + ' elden-deadline=300 elden-gpu-bench=1 elden-smmu-huge=1 piano-video-vt=1 piano-video-vt-park=1000'
 )
 
+PENDING_OPT_IN_GATES = [
+    'elden-gpu-llcc=1',
+    'elden-smmu-huge=1 (CI-ONLY)',
+    'elden-model=ipad13,4 + elden-stage-manager=1',
+    'elden-dpu-ubwc=1',
+    'elden-dpu-multilayer=1',
+    'elden-video=4 + piano-video-vt=1 (CI-ONLY)',
+    'elden-ufs-adapt-spin=1 (TTL: Goal 15)',
+    'NM_A830_TILE_CULL=1 (GMEM-only)',
+]
+
 manifest = {
     'wave': 'H35c-110g',
     'hardware_qualified': False,
+    'pending_opt_in_gates': PENDING_OPT_IN_GATES,
     'kernel_source': 'H35c-110g (3 live fixes from H35b: CPU gov IOSleep(20), laninstalld in launchd cache + /dcim, appregd DataVault ents + EPERM fallback; HOTFIX elden_thermal_now data-array seqlock ABI + canonical EldenTsensSymbols.h; Goal 14 Extreme Wave 14.0-14.2: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S37b Metal V2 [G14-R3 three-cut ResolvedBlitPlane + CB/seg read-sync + retire-deferred completedGen + visiblePlaneWidth + EDGE_TEX/BLIT/DRAW, G14-R2 adrenoprobed PIXREG, G14-R5 PencilKit/MobileNotes fix, G14-GB1 PR#103 atomic_float + PR#108 SIMD32, G14-GB3 PR#95 coherence + 1x clear skip, PR#107 BinaryArchive, G14-E13 EAC/ETC2/ASTC/PVRTC1, G14-E12 GPU diag] + G14-R1 no-sandbox appregd + G14-R6/E12 clean mainline elden-laninstalld + G14-GB2/M6 CPU DVFS 3.53/4.32GHz 8ms & 85C TSENS cap + G14-R4 Daily Mode watchdog decouple + DCVS/DPU skipCoherentClean + G14-E5/A2/A4/M1/M5 XNU 4K + G14-E10 45.0C batt + G14-E11 Wi-Fi TX epoch/reclaim + G14-F1 4-layer DPU opt-in + G14-UX opt-in model/stage-manager)',
     'metal_bundle': 'W51-S37b',
     'metal_cdhash': NEW_METAL_CDHASH.hex(),
@@ -4373,4 +4385,5 @@ manifest = {
     ],
 }
 (OUT / 'manifest-h35c-110g.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+print(f'[PENDING_OPT_IN_GATES] ({len(PENDING_OPT_IN_GATES)}) {PENDING_OPT_IN_GATES}', flush=True)
 print('[ALL PASS] H35c-110g (Goal 14 Extreme Wave 14.0-14.2) build, Prelink 30/30, NGPUADD2 (W51-S37b + G14-R1 appregd + G14-R6 laninstalld + G14-R2 bench-s29 + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)
