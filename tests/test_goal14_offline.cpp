@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <type_traits>
+#include <vector>
 
 #define ELDEN_DPU_SMMU_HOST_TEST 1
 #define ELDEN_DPU_DIRECT_HOST_TEST 1
@@ -332,6 +333,150 @@ void test_g14_gb2_governor_window_min() {
     printf("PASS H35c G14-GB2 governorWindows() rejects 8ms span < 10ms tick, accepts 16ms/20ms\n");
 }
 
+// --- 8. G14-R3 / W51-S37c: A830 A2D ROTATE_90/270 partial-32px-column CPU writeback ---
+static bool model_a830_rot_needs_cpu_writeback(bool isA830, bool allowUnalignedA2d,
+                                               uint32_t srcW, uint32_t rot, uint32_t bpp) {
+    if (!isA830 || allowUnalignedA2d) return false;
+    if (rot != 1u && rot != 3u) return false;
+    if ((srcW & 31u) == 0u) return false;
+    return (bpp == 1u || bpp == 2u || bpp == 4u || bpp == 8u);
+}
+
+static void model_cpu_rotate_plane(uint8_t *dstPhys, size_t physBpr, uint32_t physW, uint32_t physH,
+                                   const uint8_t *srcLog, size_t logBpr, uint32_t logW, uint32_t logH,
+                                   uint32_t bpp, uint8_t rot) {
+    assert(dstPhys && srcLog && logW > 0u && logH > 0u && physW == logH && physH == logW);
+    assert(rot == 1u || rot == 3u);
+    assert(logBpr >= (size_t)logW * (size_t)bpp && physBpr >= (size_t)physW * (size_t)bpp);
+    constexpr uint32_t kTile = 32u;
+    if (bpp == 4u) {
+        for (uint32_t ty = 0u; ty < logH; ty += kTile) {
+            const uint32_t yEnd = (ty + kTile < logH) ? (ty + kTile) : logH;
+            for (uint32_t tx = 0u; tx < logW; tx += kTile) {
+                const uint32_t xEnd = (tx + kTile < logW) ? (tx + kTile) : logW;
+                for (uint32_t ly = ty; ly < yEnd; ++ly) {
+                    const uint32_t *srcRow = (const uint32_t *)(srcLog + (size_t)ly * logBpr);
+                    const uint32_t px = (rot == 1u) ? (physW - 1u - ly) : ly;
+                    if (rot == 3u) {
+                        for (uint32_t lx = tx; lx < xEnd; ++lx) {
+                            const uint32_t py = physH - 1u - lx;
+                            *(uint32_t *)(dstPhys + (size_t)py * physBpr + (size_t)px * 4u) = srcRow[lx];
+                        }
+                    } else {
+                        for (uint32_t lx = tx; lx < xEnd; ++lx) {
+                            *(uint32_t *)(dstPhys + (size_t)lx * physBpr + (size_t)px * 4u) = srcRow[lx];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (uint32_t ty = 0u; ty < logH; ty += kTile) {
+        const uint32_t yEnd = (ty + kTile < logH) ? (ty + kTile) : logH;
+        for (uint32_t tx = 0u; tx < logW; tx += kTile) {
+            const uint32_t xEnd = (tx + kTile < logW) ? (tx + kTile) : logW;
+            for (uint32_t ly = ty; ly < yEnd; ++ly) {
+                const uint8_t *srcRow = srcLog + (size_t)ly * logBpr;
+                const uint32_t px = (rot == 1u) ? (physW - 1u - ly) : ly;
+                for (uint32_t lx = tx; lx < xEnd; ++lx) {
+                    const uint32_t py = (rot == 1u) ? lx : (physH - 1u - lx);
+                    memcpy(dstPhys + (size_t)py * physBpr + (size_t)px * (size_t)bpp,
+                           srcRow + (size_t)lx * (size_t)bpp,
+                           (size_t)bpp);
+                }
+            }
+        }
+    }
+}
+
+void test_g14_r3_a830_unaligned32_rot_flush() {
+    // 1. Gating matrix: matches W51-S37c exactly
+    // Landscape launch snapshot s=10 (1904x3040 -> 3040x1904, 1904 = 59*32 + 16)
+    assert(model_a830_rot_needs_cpu_writeback(true, false, 1904u, 3u, 4u));
+    assert(model_a830_rot_needs_cpu_writeback(true, false, 1904u, 1u, 4u));
+    // Safari non-aligned rotated layer (1904x2289)
+    assert(model_a830_rot_needs_cpu_writeback(true, false, 1904u, 3u, 4u));
+    assert(model_a830_rot_needs_cpu_writeback(true, false, 2289u, 3u, 4u));
+    // Normal 165Hz scanout (3040x1904 -> 1904x3040, 3040 = 95*32 + 0) MUST stay on HW A2D
+    assert(!model_a830_rot_needs_cpu_writeback(true, false, 3040u, 3u, 4u));
+    assert(!model_a830_rot_needs_cpu_writeback(true, false, 3040u, 1u, 4u));
+    // Portrait (r=0) and 180-deg (r=2) stay on HW/direct
+    assert(!model_a830_rot_needs_cpu_writeback(true, false, 1904u, 0u, 4u));
+    assert(!model_a830_rot_needs_cpu_writeback(true, false, 1904u, 2u, 4u));
+    // Non-A830 (A750) or explicit override env stays on HW A2D
+    assert(!model_a830_rot_needs_cpu_writeback(false, false, 1904u, 3u, 4u));
+    assert(!model_a830_rot_needs_cpu_writeback(true, true, 1904u, 3u, 4u));
+
+    // 2. Exact 1904x3040 -> 3040x1904 (bpr 7680 -> 12288) bit-exactness for r=3 and r=1
+    constexpr uint32_t kLogW = 1904u;
+    constexpr uint32_t kLogH = 3040u;
+    constexpr uint32_t kPhysW = 3040u;
+    constexpr uint32_t kPhysH = 1904u;
+    constexpr size_t kLogBpr = 7680u;    // 64B-aligned >= 1904*4 = 7616
+    constexpr size_t kPhysBpr = 12288u;  // 64B-aligned >= 3040*4 = 12160
+    std::vector<uint8_t> src(kLogBpr * kLogH, 0xAAu);
+    std::vector<uint8_t> dst(kPhysBpr * kPhysH, 0x00u);
+
+    auto tag = [](uint32_t lx, uint32_t ly) -> uint32_t {
+        return 0xFF000000u | ((ly & 0xFFFu) << 12) | (lx & 0xFFFu);
+    };
+    for (uint32_t ly = 0u; ly < kLogH; ++ly) {
+        uint32_t *row = (uint32_t *)(src.data() + (size_t)ly * kLogBpr);
+        for (uint32_t lx = 0u; lx < kLogW; ++lx) {
+            row[lx] = tag(lx, ly);
+        }
+    }
+
+    // Check r=3 (ROTATE_270): lx=1888..1903 maps straight to py=0..15 (IMG_0004 y=0..7 & y=8..15)
+    model_cpu_rotate_plane(dst.data(), kPhysBpr, kPhysW, kPhysH,
+                           src.data(), kLogBpr, kLogW, kLogH, 4u, 3u);
+    for (uint32_t py = 0u; py < kPhysH; ++py) {
+        const uint32_t *drow = (const uint32_t *)(dst.data() + (size_t)py * kPhysBpr);
+        const uint32_t expectedLx = kPhysH - 1u - py;
+        for (uint32_t px = 0u; px < kPhysW; ++px) {
+            const uint32_t expected = tag(expectedLx, px);
+            assert(drow[px] == expected);
+        }
+    }
+    // Explicitly check both 8-row halves of the 16px partial tail (y=0..7 and y=8..15)
+    for (uint32_t px = 0u; px < kPhysW; px += 16u) {
+        assert(*(const uint32_t *)(dst.data() + (size_t)0 * kPhysBpr + (size_t)px * 4u) == tag(1903u, px));
+        assert(*(const uint32_t *)(dst.data() + (size_t)7 * kPhysBpr + (size_t)px * 4u) == tag(1896u, px));
+        assert(*(const uint32_t *)(dst.data() + (size_t)8 * kPhysBpr + (size_t)px * 4u) == tag(1895u, px));
+        assert(*(const uint32_t *)(dst.data() + (size_t)15 * kPhysBpr + (size_t)px * 4u) == tag(1888u, px));
+    }
+
+    // Check r=1 (ROTATE_90)
+    memset(dst.data(), 0, dst.size());
+    model_cpu_rotate_plane(dst.data(), kPhysBpr, kPhysW, kPhysH,
+                           src.data(), kLogBpr, kLogW, kLogH, 4u, 1u);
+    for (uint32_t py = 0u; py < kPhysH; ++py) {
+        const uint32_t *drow = (const uint32_t *)(dst.data() + (size_t)py * kPhysBpr);
+        for (uint32_t px = 0u; px < kPhysW; ++px) {
+            const uint32_t expectedLy = kPhysW - 1u - px;
+            assert(drow[px] == tag(py, expectedLy));
+        }
+    }
+
+    // 3. Also verify 16x4 / 1904x3040 tail boundary for 1-byte (R8Unorm) path
+    std::vector<uint8_t> src1(1920u * 64u, 0x5Au);
+    std::vector<uint8_t> dst1(64u * 1904u, 0x00u);
+    for (uint32_t ly = 0u; ly < 64u; ++ly) {
+        for (uint32_t lx = 0u; lx < 1904u; ++lx) {
+            src1[(size_t)ly * 1920u + lx] = (uint8_t)((lx * 7u + ly * 13u + 1u) & 0xFFu);
+        }
+    }
+    model_cpu_rotate_plane(dst1.data(), 64u, 64u, 1904u, src1.data(), 1920u, 1904u, 64u, 1u, 3u);
+    for (uint32_t py = 0u; py < 1904u; ++py) {
+        for (uint32_t px = 0u; px < 64u; ++px) {
+            const uint32_t lx = 1903u - py;
+            assert(dst1[(size_t)py * 64u + px] == (uint8_t)((lx * 7u + px * 13u + 1u) & 0xFFu));
+        }
+    }
+    printf("PASS G14-R3/W51-S37c A830 unaligned-32px ROTATE_90/270 gating + 3040x1904 bit-exact y=0..15\n");
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +487,7 @@ int main() {
     test_g14_e3_boyer_moore();
     test_g14_m6_tsens_seqlock();
     test_g14_gb2_governor_window_min();
+    test_g14_r3_a830_unaligned32_rot_flush();
     printf("ALL GOAL 14 OFFLINE HOST UNIT TESTS PASSED\n");
     return 0;
 }
