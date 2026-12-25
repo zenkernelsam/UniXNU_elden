@@ -1406,6 +1406,45 @@ spec_ts.loader.exec_module(mod_ts)
 mod_ts.ROOT = MAIN_REPO
 mod_ts.EXPECTED = hashlib.sha256((MAIN_REPO / 'drivers/EldenNvt36536/Runtime.cpp').read_bytes()).hexdigest()
 derived_rt_bytes = mod_ts.derive()
+# R3-TCH-01: Apply bounded SPI-points retry + firmware re-upload recovery AFTER protected TouchSource.py derive().
+derived_rt_str = derived_rt_bytes.decode('utf-8')
+derived_rt_str = rep_once(
+    derived_rt_str,
+    '    unsigned recoveries=0;',
+    '    unsigned spi_errors=0,recoveries=0;',
+    'EldenTouchRuntime.cpp R3-TCH-01 spi_errors counter',
+)
+derived_rt_str = rep_once(
+    derived_rt_str,
+    '            if(rrc!=0)return false;\n'
+    '            c->errors=0u;',
+    '            if(rrc!=0)return false;\n'
+    '            spi_errors=0u;\n'
+    '            c->errors=0u;',
+    'EldenTouchRuntime.cpp R3-TCH-01 reset spi_errors on recovery',
+)
+derived_rt_str = rep_once(
+    derived_rt_str,
+    '        if(error){elden_pen_native_fault();finish(c,error);return;}',
+    '        if(error){\n'
+    '            if(panel_is_asleep()||panel_wake_grace>0u){\n'
+    '                if(panel_wake_grace>0u)panel_wake_grace--;\n'
+    '                release_contacts(c);\n'
+    '                IOSleep(10);\n'
+    '                continue;\n'
+    '            }\n'
+    '            spi_errors++;\n'
+    '            if(!c->platform.quarantined&&!c->dma_transfer.quarantined&&!c->route.poisoned&&spi_errors<3u){\n'
+    '                IOSleep(4);\n'
+    '                continue;\n'
+    '            }\n'
+    '            if(try_recover(error,"spi-points"))continue;\n'
+    '            elden_pen_native_fault();finish(c,error);return;\n'
+    '        }\n'
+    '        spi_errors=0u;',
+    'EldenTouchRuntime.cpp R3-TCH-01 spi-points bounded retry & recovery',
+)
+derived_rt_bytes = derived_rt_str.encode('utf-8')
 assert b'elden_smmu_route_read_lock' in derived_rt_bytes, 'G9-01 missing read lock in Runtime.cpp'
 assert b'elden_pen_native_packet' in derived_rt_bytes, 'Missing pen hook in derived Runtime.cpp'
 assert b'elden-dt2w-fix' in derived_rt_bytes, 'Missing DT2W hook in derived Runtime.cpp'
@@ -3747,10 +3786,10 @@ def make_img(name: str, new_args: str, tc_blob: bytes, gpu_blob: bytes, is_daily
     return {'file': name, 'session': sess, 'sha256': sha, 'args_len': args_len, 'args': new_args, 'fat_free_bytes': free_b}
 
 
-# G8-01 + G10-07: Clean dead m2v-lazy-staging=0, add elden-bt-poll-ms=2 (halves BT ACL poll jitter), strip sh=600 from Daily Mode!
+# G8-01 + G10-07 + R4-AUD-05: Clean dead m2v-lazy-staging=0 and elden-cs-skip=1, add elden-bt-poll-ms=2 (halves BT ACL poll jitter), strip sh=600 from Daily Mode!
 # + Enable 9V PD bootstrap & 1.5A USB_ICL handoff (requires elden-pmic-notify=1, elden-usb-icl=2, elden-ucsi-query=1, elden-ucsi-init=2, elden-thermal=3, ep2=1)
 ci_base = (
-    strip_token(old_args, 'm2v-lazy-staging=0')
+    strip_token(strip_token(old_args, 'm2v-lazy-staging=0'), 'elden-cs-skip=1')
     + ' elden-bt-poll-ms=2 elden-pmic-notify=1 elden-usb-icl=2 elden-ucsi-query=1 elden-ucsi-init=2 elden-thermal=3 ep2=1'
 )
 daily_base = strip_token(ci_base, 'sh=600')
@@ -3769,7 +3808,7 @@ args_bench = (
 manifest = {
     'wave': 'H34-110g',
     'hardware_qualified': False,
-    'kernel_source': 'H34-110g (Goal 13 Extreme Sprint 13.0: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S36l Metal V2 + G13-01/R7-USR-01/R2-THM-06 elden-appregd steady-state & exact-CDHash AMFI MACF grant + G13-02 DCVS cliff fix/display-wait wakeup/opt-in SM8750 6 MiB LLCC/opt-in DPU 12.0 UBWC 5.0/2-Stage PLL latch-up escape/lock-free ring_done/10s compute/per-VM hang isolation + G13-04 commpage 0-NEON hygiene)',
+    'kernel_source': 'H34-110g (Goal 13 Extreme Sprint 13.0 + 13A-13D: Prelink 30/30, mod_init=824B, 0 FP/SIMD, 0-UBSAN; W51-S36l Metal V2 + G13-01/R7-USR-01/R2-THM-06 elden-appregd steady-state & exact-CDHash AMFI MACF grant + G13-02 DCVS/LLCC/UBWC5/PLL/lock-free fence + G13-04 commpage 0-NEON + Sprint 13A-13D SMMU/UFS/USB/Wi-Fi/BT/Thermal/Wake/Video/CPU/Audio/R4-AUD-05 hardening)',
     'metal_bundle': 'W51-S36l',
     'metal_cdhash': NEW_METAL_CDHASH.hex(),
     'metal_sha256': S35_META['sha256'],
@@ -3792,4 +3831,4 @@ manifest = {
     ],
 }
 (OUT / 'manifest-h34-110g.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-print('[ALL PASS] H34-110g (Goal 13 Extreme Sprint 13.0) build, Prelink 30/30, NGPUADD2 (W51-S36l + G13-01 elden-appregd + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)
+print('[ALL PASS] H34-110g (Goal 13 Extreme Sprint 13.0 + 13A-13D) build, Prelink 30/30, NGPUADD2 (W51-S36l + G13-01 elden-appregd + vpu35_4v.mbn), readback gates & 4x AVB signing complete!', flush=True)

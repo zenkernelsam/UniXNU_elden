@@ -585,7 +585,7 @@ static void run(unsigned mode){
     uint32_t screen_off_ms=0;uint64_t dt2w_off_start_ms=0ULL;bool screen_backed_off=false;
     bool panel_sleep_paused=false;
     unsigned panel_wake_grace=0;
-    unsigned spi_errors=0,recoveries=0;
+    unsigned recoveries=0;
     constexpr unsigned kMaxTouchRecoveries=3u;
     auto panel_is_asleep=[]()->bool{
         if(&elden_dpu_panel_scanout_stopped!=nullptr&&
@@ -636,29 +636,13 @@ static void run(unsigned mode){
             log("\nELDEN_TOUCH recover=%u/%u stage=%s cause=%d upload=%d\n",
                 recoveries,kMaxTouchRecoveries,stage,cause,rrc);
             if(rrc!=0)return false;
-            spi_errors=0u;
             c->errors=0u;
             panel_wake_grace=10u;
             return true;
         };
         uint8_t packet[ELDEN_NVT_POINT_BYTES];elden_nvt_frame frame={};
         error=elden_nvt_points(&c->device,packet);
-        if(error){
-            if(panel_is_asleep()||panel_wake_grace>0u){
-                if(panel_wake_grace>0u)panel_wake_grace--;
-                release_contacts(c);
-                IOSleep(10);
-                continue;
-            }
-            spi_errors++;
-            if(!c->platform.quarantined&&!c->dma_transfer.quarantined&&!c->route.poisoned&&spi_errors<3u){
-                IOSleep(4);
-                continue;
-            }
-            if(try_recover(error,"spi-points"))continue;
-            finish(c,error);return;
-        }
-        spi_errors=0u;
+        if(error){finish(c,error);return;}
         error=elden_nvt_decode_rotated(packet,sizeof(packet),ELDEN_TOUCH_RAW_MAX_X,ELDEN_TOUCH_RAW_MAX_Y,fb_rot,&frame);
         if(c->frames+c->invalid<2||error){
             char raw[180];unsigned at=(unsigned)snprintf(raw,sizeof(raw),"\nELDEN_TOUCH_PACKET first66=");
