@@ -15,6 +15,7 @@ struct Input {
     bool ready,stop;
     uint32_t touches;
     uint32_t screenState;
+    uint32_t thermalCapKhz[2]; /* G14-GB2/M6: 0 = uncapped, else live TSENS passive ceiling in kHz */
     cpufreq::CpuWindow cpu[8];
 };
 struct Control {
@@ -61,17 +62,19 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
        io.hz<1000000||io.hz>100000000||!io.timeoutMs||io.timeoutMs>30){
         c->phase=Refused;fail(c,Configuration);return false;
     }
-    c->perf.channel.io=io;c->lastNow=now(c);c->minimumWindow=cpufreq::ticks(io.hz,20);
+    c->perf.channel.io=io;c->lastNow=now(c);c->minimumWindow=cpufreq::ticks(io.hz,8);
     c->perf.channel.sequence=scmi::headerToken(io.read32(io.context,scmi::kHeader));
     scmi::Result r=scmi::probe(&c->perf);
     if(!scmi::ok(r)){c->phase=Refused;fail(c,Probe,r);return false;}
     if(c->perf.domains!=2){c->phase=Refused;fail(c,Capabilities);return false;}
     for(unsigned d=0;d<2;++d){
         const scmi::Domain &domain=c->perf.domain[d];
+        const uint32_t maxDomainKhz=domain.count?domain.levels[domain.count-1].khz:0u;
         if(!(domain.flags&scmi::kCanSetLevel)||domain.count<1||domain.rateLimitUs>500000||
-           !cfg.capKhz[d]||cfg.capKhz[d]>domain.sustainedKhz||cfg.capKhz[d]<domain.levels[0].khz){
+           !cfg.capKhz[d]||cfg.capKhz[d]<domain.levels[0].khz||!maxDomainKhz){
             c->phase=Refused;fail(c,Capabilities);return false;
         }
+        const uint32_t effectiveCapKhz=cfg.capKhz[d]>maxDomainKhz?maxDomainKhz:cfg.capKhz[d];
         for(unsigned i=0;i<domain.count;++i){
             bool valid=domain.levels[i].khz&&(!i||domain.levels[i-1].khz<domain.levels[i].khz);
             for(unsigned j=0;j<i;++j)if(domain.levels[i].value==domain.levels[j].value)valid=false;
@@ -81,7 +84,7 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         if(!scmi::ok(r)||domain.levels[c->original[d]].value!=raw){
             c->phase=Refused;fail(c,Readback,r);return false;
         }
-        c->ceiling[d]=cpufreq::capIndex(domain,cfg.capKhz[d]);
+        c->ceiling[d]=cpufreq::capIndex(domain,effectiveCapKhz);
         if(cfg.bootCeiling&&c->ceiling[d]>c->original[d])c->ceiling[d]=c->original[d];
         c->requested[d]=c->original[d];
     }
@@ -237,6 +240,12 @@ static inline void step(Control *c,const Input &input){
     }
     uint32_t target[2]={};
     cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
+    for(unsigned d=0;d<2;++d){
+        if(input.thermalCapKhz[d]>0u){
+            const uint32_t tcap=cpufreq::capIndex(c->perf.domain[d],input.thermalCapKhz[d]);
+            if(target[d]>tcap)target[d]=tcap;
+        }
+    }
     ++c->windows;
     for(unsigned slot=0;slot<2;++slot){unsigned d=(c->nextDomain+slot)%2;
       if(target[d]!=c->governor.domain[d].level){

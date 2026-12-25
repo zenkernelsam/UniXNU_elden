@@ -44,12 +44,14 @@ int main(){
  for(unsigned field=0;field<EldenChargeFieldCount;field++){r=good();r.valid&=~(UINT64_C(1)<<field);assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;}
  r=good();r.value[EldenChargeHealth].raw=12;r.value[EldenChargeTemperature].signed_value=2201;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
  for(unsigned side=0;side<2;side++){
-  r=good();r.value[side?EldenChargeFg2Voltage:EldenChargeFg1Voltage].raw=3500000;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
-  r=good();r.value[side?EldenChargeFg2Soc:EldenChargeFg1Soc].raw=1;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
-  r=good();r.value[side?EldenChargeFg2Temperature:EldenChargeFg1Temperature].signed_value=400;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+  r=good();r.value[side?EldenChargeFg2Voltage:EldenChargeFg1Voltage].raw=3399999;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+  r=good();r.value[side?EldenChargeFg2Soc:EldenChargeFg1Soc].raw=9;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+  r=good();r.value[side?EldenChargeFg2Temperature:EldenChargeFg1Temperature].signed_value=451;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
  }
- r=good();r.value[EldenChargeVoltage].raw=3799999;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
- r=good();r.value[EldenChargeInputSuspended].raw=1;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+ r=good();r.value[EldenChargeVoltage].raw=3399999;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+ r=good();r.value[EldenChargeTemperature].signed_value=4500;r.value[EldenChargeFg1Temperature].signed_value=450;r.value[EldenChargeFg2Temperature].signed_value=450;assert(elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+ r=good();r.value[EldenChargeTemperature].signed_value=4501;assert(!elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
+ r=good();r.value[EldenChargeUsbOnline].raw=0;r.value[EldenChargeInputSuspended].raw=1;assert(elden_wifi_battery_snapshot_safe(&r,0,1));cases++;
  r=good();r.value[EldenChargeEnabled].raw=0;assert(elden_wifi_battery_snapshot_safe(&r,0,1));cases++; // battery charge permission is independent
  assert(!elden_wifi_battery_ready(1));assert(!elden_wifi_battery_available());r=good();wifiBatteryPublish(&r,100);assert(elden_wifi_battery_ready(1));assert(elden_wifi_battery_available());assert(!elden_wifi_battery_ready(2));cases++;
  now+=9900;assert(!elden_wifi_battery_ready(1));assert(!elden_wifi_battery_available());cases++;

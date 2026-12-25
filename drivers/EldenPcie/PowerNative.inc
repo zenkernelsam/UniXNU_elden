@@ -6,7 +6,7 @@ static bool root_power_held;
 static bool root_power_fresh(uint32_t expected=0,uint32_t *epoch=nullptr){
     if(ml_at_interrupt_context()||!elden_recovery_rpc_ready()||elden_recovery_deadline_remaining()<60||!elden_charge_policy_ready())return false;
     int temperature=0;uint32_t e=0,cycle=0;
-    if(!elden_battery_temperature_get(&temperature,&e,&cycle)||!e||!cycle||temperature<500||temperature>3800||(expected&&expected!=e))return false;
+    if(!elden_battery_temperature_get(&temperature,&e,&cycle)||!e||!cycle||temperature<500||temperature>4500||(expected&&expected!=e))return false;
     if(epoch)*epoch=e;return true;
 }
 static int read_root_rail(Context *c,unsigned i,EldenPcieRail *out){

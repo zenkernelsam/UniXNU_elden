@@ -334,7 +334,7 @@ static void ps_turn(uint64_t now){
     notice(804,want?"station power save BMPS enabled":"station power save CAM active");
 }
 static uint8_t tx_staging[PIANO_WIFI_NET_FRAME_MAX];
-static uint32_t transmit(){
+static uint32_t transmit(uint64_t now){
     const bool batch=(wifi_perf_flags&kWifiPerfTxBatch)!=0u;
     const unsigned max_budget=batch?64u:16u;
     uint32_t sent_count=0u;
@@ -350,8 +350,8 @@ static uint32_t transmit(){
         if(len>sizeof(tx_staging)){netQueuePop(tx_queue,false);unlock();continue;}
         for(uint32_t i=0;i<len;++i)tx_staging[i]=f->bytes[i];
         unlock();
-        const bool sent=batch?dpSendQueued(dp,tx_staging,len)
-                             :dpSend(dp,{owner_io.owner,owner_io.read,owner_io.write},tx_staging,len);
+        const bool sent=batch?dpSendQueued(dp,tx_staging,len,now)
+                             :(dpSendQueued(dp,tx_staging,len,now) && (dpTxFlush(dp,{owner_io.owner,owner_io.read,owner_io.write}),true));
         if(sent){
             lock();
             if(tx_queue.tail==tail_before&&tx_queue.head!=tx_queue.tail)netQueuePop(tx_queue,true);
@@ -474,8 +474,9 @@ extern "C" int elden_wifi_portable_tick(void *owner,uint64_t now,EldenPortableSt
     }
     const uint32_t dp_seen=dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);
     if(dp_seen&&&elden_wifi_net_rx_flush!=nullptr)elden_wifi_net_rx_flush();
+    if(dp.txReady)(void)dpReclaimStaleTx(dp,now,5000ULL);
     follow(now);key_turn(now);
-    const uint32_t tx_sent=transmit();
+    const uint32_t tx_sent=transmit(now);
     ps_turn(now);port_replies();
     const bool dp_busy=(dp_seen!=0u||tx_sent!=0u);
     if(!dp_busy||now-last_snapshot_ms>=100u){last_snapshot_ms=now;publish_snapshot();}

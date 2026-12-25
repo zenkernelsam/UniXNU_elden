@@ -1,23 +1,57 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Continuous 8-core SM8750 SCMI load-aware DVFS governor (ecp=4 / mode 4).
- * Unlocks NCC0 (CPU0-5 Silver) up to 2745.6 MHz and NCC1 (CPU6-7 Prime) up to
- * 3072.0 MHz (aligned with PianoThermal/Perf.h normal-scene caps), guarded by
- * continuous <= 40.0 C battery thermal cutoff and clean RPC shutdown restore. */
+/* Continuous 8-core SM8750P SCMI load-aware DVFS governor (ecp=4 / mode 4).
+ * G14-GB2 / G14-M6: Unlocks full NCC0 (CPU0-5 Silver) up to 3532.8 MHz and
+ * NCC1 (CPU6-7 Prime) up to 4320.0 MHz in Daily Mode (no USB RPC requirement),
+ * guarded by live TSENS 85 C passive thermal ceiling (with 3 C hysteresis)
+ * and <= 45.0 C battery thermal cutoff. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
+extern "C" int elden_thermal_now(int32_t out[7], uint64_t *ageMs) __attribute__((weak_import));
 struct ScmiCl5Guard {
     ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(1); }
     ~ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(-1); }
 };
 static uint32_t govPeakKhz[2], govMinKhz[2];
+static uint8_t govThermalStage;
+static inline void governorThermalCap(uint32_t outCapKhz[2]) {
+    outCapKhz[0] = 0u; outCapKhz[1] = 0u;
+    if (&elden_thermal_now == nullptr) return;
+    int32_t groups[7] = {};
+    uint64_t ageMs = 0ULL;
+    if (elden_thermal_now(groups, &ageMs) != 0 || ageMs > 2000ULL) return;
+    int32_t maxCpuMc = INT32_MIN;
+    for (unsigned g = 0; g < 3u; ++g) { /* CPU_D0, CPU_D1, CPUSS */
+        if (groups[g] != INT32_MIN && groups[g] > maxCpuMc) maxCpuMc = groups[g];
+    }
+    if (maxCpuMc == INT32_MIN) return;
+    /* 4-stage passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling). */
+    const int32_t t1 = (govThermalStage >= 1u) ? 82000 : 85000;
+    const int32_t t2 = (govThermalStage >= 2u) ? 87000 : 90000;
+    const int32_t t3 = (govThermalStage >= 3u) ? 92000 : 95000;
+    const int32_t t4 = (govThermalStage >= 4u) ? 99000 : 102000;
+    if (maxCpuMc >= t4) govThermalStage = 4u;
+    else if (maxCpuMc >= t3) govThermalStage = 3u;
+    else if (maxCpuMc >= t2) govThermalStage = 2u;
+    else if (maxCpuMc >= t1) govThermalStage = 1u;
+    else govThermalStage = 0u;
+    switch (govThermalStage) {
+        case 1u: outCapKhz[0] = 3072000u; outCapKhz[1] = 3532800u; break;
+        case 2u: outCapKhz[0] = 2745600u; outCapKhz[1] = 3072000u; break;
+        case 3u: outCapKhz[0] = 2000000u; outCapKhz[1] = 2400000u; break;
+        case 4u: outCapKhz[0] = 1200000u; outCapKhz[1] = 1500000u; break;
+        default: break;
+    }
+}
 static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr) {
+    /* G14-GB2: Never block Daily Mode on USB RPC host DTR; elden_recovery_deadline_remaining()
+     * already returns 86400 in Daily Mode (state=5) and actual remaining seconds in timed CI runs. */
     if (__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) ||
         !elden_recovery_armed() || native_owner_data_status || !elden_init_exec_accepted ||
-        !elden_recovery_rpc_ready() || elden_recovery_deadline_remaining() < 15) return false;
+        elden_recovery_deadline_remaining() < 15) return false;
     int temperature = 0; uint32_t e = 0, cycle = 0;
-    /* R8-PWR-04: Align continuous DVFS battery cutoff with elden_batt_trips[0] (43.0 C MODERATE). */
+    /* G14-E10 / G14-GB2: Align battery cutoff with unified 45.0 C gate. */
     if (!elden_battery_temperature_get(&temperature, &e, &cycle) || !e || !cycle ||
-        temperature < 500 || temperature > 4300 || (expectedEpoch && expectedEpoch != e)) return false;
+        temperature < 500 || temperature > 4500 || (expectedEpoch && expectedEpoch != e)) return false;
     if (epoch) *epoch = e;
     return true;
 }
@@ -79,13 +113,18 @@ static void governorFull8Worker(void) {
             goto release;
         }
         scmi::Io io = {nullptr, read, write, ring, counter, pause, governorThreadAllowed, hz, 30, governorMessage};
-        /* Safe Android / PianoThermal normal-scene caps: Silver 2745.6 MHz, Prime 3072.0 MHz, bootCeiling=false */
+        /* G14-GB2: Full SM8750P performance ceilings (Silver 3532.8 MHz, Prime 4320.0 MHz)
+         * guarded by 85 C passive TSENS thermal ceiling; override via elden-cpu-cap0/cap1. */
         unsigned soffCap = 1;
         PE_parse_boot_argn("elden-screenoff-cap", &soffCap, sizeof(soffCap));
+        unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;
+        PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
+        PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
-        const elden_cpufreq::Config config = {{2745600, 3072000}, false, soffCap != 0, true};
+        govThermalStage = 0u;
+        const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true};
         bool initialized = false;
         {
             ScmiCl5Guard scmiGuard;
@@ -110,7 +149,7 @@ static void governorFull8Worker(void) {
             bool lastLowered = false, reportedLoweredCap = false;
             uint32_t lastTransient = 0;
             while (!elden_cpufreq::terminal(&governorControl)) {
-                IOSleep(20); uint64_t at = counter(nullptr);
+                IOSleep(8); uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;
@@ -119,6 +158,7 @@ static void governorFull8Worker(void) {
                 input.touches = touch;
                 input.screenState = (&elden_screen_off_state != nullptr)
                     ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
+                governorThermalCap(input.thermalCapKhz);
                 if (!sampleLoads(current) || !governorWindows(previous, current, hz, tick, input.cpu)) {
                     elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
                     input.stop = true;

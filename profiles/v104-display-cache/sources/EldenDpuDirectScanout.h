@@ -86,6 +86,7 @@ static constexpr uint32_t kUnderrunBits       = (1u << 26) | (1u << 28); // INTF
 // SSPP VIG0 & VIG1 (MDP-relative)
 static constexpr uint32_t kVig0Base           = 0x00004000u;
 static constexpr uint32_t kVig1Base           = 0x00006000u;
+static constexpr uint32_t kSsppSrcXy          = 0x0000000Cu; // G14-R3: UBWC source-split right-half X offset
 static constexpr uint32_t kSsppSrc0Addr       = 0x00000014u;
 static constexpr uint32_t kSsppSrc2Addr       = 0x0000001Cu; // UBWC plane-0 metadata base IOVA
 static constexpr uint32_t kSsppYStride0       = 0x00000024u;
@@ -121,6 +122,14 @@ static constexpr uint32_t kCtlTop             = kCtl0Base + 0x00000014u;
 static constexpr uint32_t kCtlFlush           = kCtl0Base + 0x00000018u; // 0x15018
 static constexpr uint32_t kCtlIntfActive      = kCtl0Base + 0x000000F4u;
 static constexpr uint32_t kCtlFetchActive     = kCtl0Base + 0x000000FCu;
+static constexpr uint32_t kCtlMerge3dActive   = kCtl0Base + 0x000000E4u;
+static constexpr uint32_t kCtlLayerExtActive  = kCtl0Base + 0x0000012Cu; // G14-F1: DPU 12.0 CTL0 active ext
+static constexpr uint32_t kCtlLayerExt2Active = kCtl0Base + 0x00000130u; // G14-F1: DPU 12.0 CTL0 active ext2
+static constexpr uint32_t kLm0Base            = 0x00044000u;             // G14-F1: DPU 12.0 Layer Mixer 0
+static constexpr uint32_t kLm1Base            = 0x00045000u;             // G14-F1: DPU 12.0 Layer Mixer 1
+static constexpr uint32_t kLmBlend0OpOff      = 0x00000040u;             // +0x30 per blend stage (11 stages)
+static constexpr uint32_t kLmBlendStride      = 0x00000030u;
+static constexpr uint32_t kMaxMultiLayers     = 4u;
 static constexpr uint32_t kCtlTopCmdModeBit   = 1u << 17;
 static constexpr uint32_t kCtlFlushVig01Mask  = (1u << 0) | (1u << 1);   // 0x3
 static constexpr uint32_t kCtlIntf12Mask      = (1u << 1) | (1u << 2);   // 0x6
@@ -185,6 +194,7 @@ static inline bool isMdssWord(uint32_t off) {
 
 static inline bool storeAllowedVigUbwcSubOff(uint32_t sub) {
     switch (sub) {
+        case kSsppSrcXy:
         case kSsppSrc0Addr:
         case kSsppSrc2Addr:
         case kSsppYStride0:
@@ -202,6 +212,54 @@ static inline bool storeAllowedVigUbwcSubOff(uint32_t sub) {
         default:
             return false;
     }
+}
+
+/* G14-F1: Pure-scalar DPU 12.0 4-layer hardware blend-stage planner (default-OFF opt-in
+ * via elden-dpu-multilayer=1). Never touches SM8550 CTL_LAYER_EXT4 (0x00b8); targets
+ * SM8750 DPU 12.0 LM0/LM1 (0x44000/0x45000) blend stages (+0x40 + 0x30*s) & CTL0 masks. */
+struct MultiLayerDesc {
+    uint32_t srcX, srcY, width, height;
+    uint32_t dstX, dstY;
+    uint32_t stride;
+    uint64_t allocation;
+    uint8_t  alpha;       /* 0..255 constant alpha */
+    bool     premultiplied;
+    bool     opaque;
+};
+
+struct MultiLayerPlan {
+    uint32_t layerCount;
+    uint32_t lmBlendOp[kMaxMultiLayers];
+    uint32_t ctlFetchMask;
+    bool     valid;
+};
+
+static inline MultiLayerPlan planMultiLayerBlend(const MultiLayerDesc *layers,
+                                                 uint32_t count,
+                                                 bool multilayerOptIn) {
+    MultiLayerPlan p = {};
+    if (!multilayerOptIn || !layers || count == 0u || count > kMaxMultiLayers) {
+        return p;
+    }
+    /* Pipe fetch bits: VIG0|VIG1 for base layer 0, plus VIG2/VIG3/DMA0 for layers 1..3 */
+    static const uint32_t kLayerFetchBits[kMaxMultiLayers] = {
+        kCtlFetchVig01Mask, (1u << 18), (1u << 19), (1u << 20)
+    };
+    for (uint32_t i = 0u; i < count; ++i) {
+        const MultiLayerDesc &l = layers[i];
+        if (l.width == 0u || l.height == 0u || l.width > kPanelWidth || l.height > kPanelHeight) return p;
+        if (l.dstX > kPanelWidth || l.width > kPanelWidth - l.dstX) return p;
+        if (l.dstY > kPanelHeight || l.height > kPanelHeight - l.dstY) return p;
+        if (l.stride < l.width * 4u || l.stride > kMaxPanelStride || (l.stride & 0xFu) != 0u) return p;
+        const uint64_t bytes = static_cast<uint64_t>(l.height) * l.stride;
+        if (bytes > kMaxFrameBytes || l.allocation < bytes) return p;
+        /* DPU 12.0 LM_BLENDn_OP: opaque replace for base/opaque, premul SRC_OVER for overlays */
+        p.lmBlendOp[i] = (i == 0u || l.opaque) ? 0x00000100u : (l.premultiplied ? 0x00000102u : 0x00000106u);
+        p.ctlFetchMask |= kLayerFetchBits[i];
+    }
+    p.layerCount = count;
+    p.valid = true;
+    return p;
 }
 
 static inline bool storeAllowedMdpOff(uint32_t off) {
@@ -276,6 +334,7 @@ struct SurfaceSlot {
 };
 
 struct UbwcPlainPipeRegs {
+    uint32_t srcXy;
     uint32_t src2Addr;
     uint32_t yStride1;
     uint32_t srcFormat;
@@ -298,10 +357,15 @@ struct DirectRuntime {
     bool              ubwcOptIn;
     bool              ubwcMdssInit;
     bool              ubwcActive;
+    bool              skipCoherentClean;   /* G14-R4: skip 23.3 MiB CPU dc cvac on GPU IO-coherent hits */
+    bool              multilayerOptIn;     /* G14-F1: opt-in 4-layer DPU 12.0 blend path (default OFF) */
+    bool              edgeDiagOptIn;       /* G14-R3: 1-shot top/bottom 16px strip pixel sampler */
+    uint32_t          edgeDiagLogged;
     uint32_t          curFlagsStride;
     UbwcPlainPipeRegs plainRows[2];
     uint64_t          ubwcFlipsShown;
     uint64_t          mdssStores;
+    uint64_t          clkGateRefusals;
 
 #ifndef ELDEN_DPU_DIRECT_HOST_TEST
     IOLock             *lock;
@@ -309,9 +373,12 @@ struct DirectRuntime {
     IOMemoryMap        *mdssMap;
     IOMemoryDescriptor *mdpDesc;
     IOMemoryMap        *mdpMap;
+    IOMemoryDescriptor *ccMdpDesc;
+    IOMemoryMap        *ccMdpMap;
 #endif
     uintptr_t           mdssVa;
     uintptr_t           mdpVa;
+    uintptr_t           ccMdpVa;
 
     uint32_t            vig0OrigAddr;
     uint32_t            vig1OrigAddr;
@@ -393,9 +460,20 @@ static inline uint32_t rdMdp(const DirectRuntime &rt, uint32_t off) {
     return dpuRd32(rt.mdpVa + off);
 }
 
+static inline bool mdpClockLive(const DirectRuntime &rt) {
+    /* GopFramebuffer PR #20/#21 guard: verify DISP_CC_MDSS_MDP_CBCR running before MDP MMIO. */
+    if (!rt.ccMdpVa) return true;
+    const uint32_t v = dpuRd32(rt.ccMdpVa + (kCcMdp & 0xFFFu));
+    return cbcrRunning(v);
+}
+
 static inline void wrMdpGuarded(DirectRuntime &rt, uint32_t off, uint32_t val) {
     if (!rt.mdpVa || (off & 3u) != 0u || off > kMdpBytes - 4u || !storeAllowedMdpOff(off)) {
         __atomic_fetch_add(&rt.refusedStores, 1ull, __ATOMIC_RELAXED);
+        return;
+    }
+    if (!mdpClockLive(rt)) {
+        __atomic_fetch_add(&rt.clkGateRefusals, 1ull, __ATOMIC_RELAXED);
         return;
     }
     dpuWr32(rt.mdpVa + off, val);
@@ -408,6 +486,7 @@ static inline void restoreLinearPipeRowsLocked(DirectRuntime &rt) {
     for (unsigned p = 0u; p < 2u; ++p) {
         const uint32_t b = kBases[p];
         const UbwcPlainPipeRegs &sv = rt.plainRows[p];
+        wrMdpGuarded(rt, b + kSsppSrcXy, sv.srcXy);
         wrMdpGuarded(rt, b + kSsppSrcFormat, sv.srcFormat);
         wrMdpGuarded(rt, b + kSsppUnpack, sv.unpack);
         wrMdpGuarded(rt, b + kSsppOpMode, sv.opMode);
@@ -445,6 +524,8 @@ static inline void programUbwcPipeRowsLocked(DirectRuntime &rt, uint32_t flagsIo
             wrMdpGuarded(rt, b + kSsppSrcFormat, (sv.srcFormat & ~kFormatFrameMask) | kFormatFrameUbwc);
             wrMdpGuarded(rt, b + kSsppOpMode, sv.opMode | kOpModeDecompress);
             wrMdpGuarded(rt, b + kSsppUbwcError, kUbwcErrorClear);
+            /* G14-R3: UBWC source-split pipes share plane-0 base IOVA, so VIG1 MUST carry X=952 in SRC_XY! */
+            wrMdpGuarded(rt, b + kSsppSrcXy, (p == 1u) ? (kPanelWidth / 2u) : 0u);
         }
         wrMdpGuarded(rt, b + kSsppSrc2Addr, flagsIova);
         if (!rt.ubwcActive || flagsRowBytes != rt.curFlagsStride) {
@@ -705,9 +786,14 @@ static __attribute__((noinline)) void emergencyRevertAndDisableLocked(DirectRunt
         (void)armcpu_spi_mask(kIntidMdss, true);
     }
     releaseAllSlotsLocked(rt);
-    const bool smmuRestored = elden_dpu_smmu::restoreBankInPlace(rt.smmu);
-    IOLog("\nELDEN_DPU_DIRECT emergency_disable=1 reason=%s smmu_restored=%u flips=%llu\n",
-          reason ? reason : "fault", smmuRestored ? 1u : 0u,
+    /* G14-F1 / R4-DSP-01: Never tear down SMMU Bank 2 while an unlocked cache-clean thread still pins a slot. */
+    bool anyPinned = false;
+    for (uint32_t i = 0u; i < elden_dpu_smmu::kSlots; ++i) {
+        if (rt.slots[i].pinCount != 0u) { anyPinned = true; break; }
+    }
+    const bool smmuRestored = anyPinned ? false : elden_dpu_smmu::restoreBankInPlace(rt.smmu);
+    IOLog("\nELDEN_DPU_DIRECT emergency_disable=1 reason=%s smmu_restored=%u pinned=%u flips=%llu\n",
+          reason ? reason : "fault", smmuRestored ? 1u : 0u, anyPinned ? 1u : 0u,
           static_cast<unsigned long long>(rt.flipsShown));
 }
 
@@ -777,6 +863,15 @@ static __attribute__((noinline)) bool mapMdssAndMdp(DirectRuntime &rt) {
     }
     rt.mdssVa = static_cast<uintptr_t>(rt.mdssMap->getVirtualAddress());
     rt.mdpVa  = static_cast<uintptr_t>(rt.mdpMap->getVirtualAddress());
+    /* GopFramebuffer PR #20/#21: Cache read-only mapping of DISP_CC_MDSS_MDP_CBCR for runtime clock-gate guard. */
+    rt.ccMdpDesc = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(kDispCcPhys + (kCcMdp & ~0xFFFu)), 0x1000u, kIODirectionIn);
+    if (rt.ccMdpDesc) {
+        rt.ccMdpMap = rt.ccMdpDesc->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapInhibitCache);
+        if (rt.ccMdpMap && rt.ccMdpMap->getVirtualAddress() != 0 && rt.ccMdpMap->getLength() >= 0x1000u) {
+            rt.ccMdpVa = static_cast<uintptr_t>(rt.ccMdpMap->getVirtualAddress());
+        }
+    }
     return true;
 }
 
@@ -817,6 +912,7 @@ static __attribute__((noinline)) bool verifyLockedTopology(DirectRuntime &rt) {
     for (unsigned p = 0u; p < 2u; ++p) {
         const uint32_t b = kBases[p];
         UbwcPlainPipeRegs &sv = rt.plainRows[p];
+        sv.srcXy       = rdMdp(rt, b + kSsppSrcXy);
         sv.src2Addr    = rdMdp(rt, b + kSsppSrc2Addr);
         sv.yStride1    = rdMdp(rt, b + kSsppYStride1);
         sv.srcFormat   = rdMdp(rt, b + kSsppSrcFormat);
@@ -889,6 +985,17 @@ static __attribute__((noinline)) void startIfEnabled() {
     unsigned ubwcOpt = 0u;
     PE_parse_boot_argn("elden-dpu-ubwc", &ubwcOpt, sizeof(ubwcOpt));
     rt.ubwcOptIn = (ubwcOpt != 0u);
+    unsigned impwCoh = 1u;
+    PE_parse_boot_argn("elden-gpu-impw-coherent", &impwCoh, sizeof(impwCoh));
+    unsigned skipClean = (impwCoh != 0u) ? 1u : 0u;
+    PE_parse_boot_argn("elden-dpu-skip-clean", &skipClean, sizeof(skipClean));
+    rt.skipCoherentClean = (skipClean != 0u);
+    unsigned mlOpt = 0u;
+    PE_parse_boot_argn("elden-dpu-multilayer", &mlOpt, sizeof(mlOpt));
+    rt.multilayerOptIn = (mlOpt != 0u);
+    unsigned edgeDiag = 0u;
+    PE_parse_boot_argn("elden-dpu-edge-diag", &edgeDiag, sizeof(edgeDiag));
+    rt.edgeDiagOptIn = (edgeDiag != 0u);
 
     rt.lock = IOLockAlloc();
     if (!rt.lock || !checkClockGate() || !mapMdssAndMdp(rt) || !verifyLockedTopology(rt)) {
@@ -901,9 +1008,10 @@ static __attribute__((noinline)) void startIfEnabled() {
     }
     attachVsyncIrq(rt);
     __atomic_store_n(&rt.active, 1u, __ATOMIC_RELEASE);
-    IOLog("\nELDEN_DPU_DIRECT start=PASS mode=%u default=%u bank=2 slots=%u eager=%u ubwc=%u\n",
+    IOLog("\nELDEN_DPU_DIRECT start=PASS mode=%u default=%u bank=2 slots=%u eager=%u ubwc=%u skip_clean=%u ml=%u\n",
           rt.mode, kEldenDpuDirectDefault, elden_dpu_smmu::kSlots,
-          rt.eagerRelease ? 1u : 0u, rt.ubwcOptIn ? 1u : 0u);
+          rt.eagerRelease ? 1u : 0u, rt.ubwcOptIn ? 1u : 0u,
+          rt.skipCoherentClean ? 1u : 0u, rt.multilayerOptIn ? 1u : 0u);
 }
 
 static __attribute__((noinline)) void revertToSplash(const char *reason, bool pause = false) {
@@ -951,7 +1059,10 @@ static __attribute__((noinline)) void stopIfRunning() {
         elden_dpu_smmu::teardown(rt.smmu);
         rt.mdssVa = 0;
         rt.mdpVa = 0;
-        if (rt.mdpMap)   { rt.mdpMap->release();   rt.mdpMap = nullptr; }
+        rt.ccMdpVa = 0;
+        if (rt.ccMdpMap)  { rt.ccMdpMap->release();  rt.ccMdpMap = nullptr; }
+        if (rt.ccMdpDesc) { rt.ccMdpDesc->release(); rt.ccMdpDesc = nullptr; }
+        if (rt.mdpMap)    { rt.mdpMap->release();    rt.mdpMap = nullptr; }
         if (rt.mdpDesc)  { rt.mdpDesc->release();  rt.mdpDesc = nullptr; }
         if (rt.mdssMap)  { rt.mdssMap->release();  rt.mdssMap = nullptr; }
         if (rt.mdssDesc) { rt.mdssDesc->release(); rt.mdssDesc = nullptr; }
@@ -1015,20 +1126,34 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
         SurfaceSlot &sl = rt.slots[uSlot];
         const uintptr_t va = sl.aliasVa;
         const uint64_t cleanBytes = sl.frameBytes;
-        sl.pinCount++;
-        IOLockUnlock(rt.lock);
-        if (va) {
+        /* G14-R4: Skip redundant 23.3 MiB CPU dc cvac on IO-coherent cache-hit flips (~1.5-2.5ms saved/frame). */
+        if (va && !rt.skipCoherentClean) {
+            sl.pinCount++;
+            IOLockUnlock(rt.lock);
             elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(va),
                                             static_cast<size_t>(cleanBytes));
+            IOLockLock(rt.lock);
+            const bool stillValid = isActive() && sl.occupied && !sl.retirePending &&
+                                    sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes;
+            unpinSlotLocked(rt, uSlot);
+            if (!stillValid) {
+                logFallback("interrupted_hit");
+                IOLockUnlock(rt.lock);
+                return false;
+            }
         }
-        IOLockLock(rt.lock);
-        const bool stillValid = isActive() && sl.occupied && !sl.retirePending &&
-                                sl.surface == surface && sl.memory == memory && sl.frameBytes == frameBytes;
-        unpinSlotLocked(rt, uSlot);
-        if (!stillValid) {
-            logFallback("interrupted_hit");
-            IOLockUnlock(rt.lock);
-            return false;
+        /* G14-R3: Opt-in 1-shot physical edge strip sampler (left/right 16px cols for landscape top/bottom). */
+        if (rt.edgeDiagOptIn && va && rt.edgeDiagLogged < 4u && cleanBytes >= static_cast<uint64_t>(kPanelHeight) * wantStride) {
+            const uint8_t *base = reinterpret_cast<const uint8_t *>(va);
+            uint32_t zLeft = 0u, zRight = 0u;
+            for (uint32_t y = 0u; y < kPanelHeight; y += 32u) {
+                const uint32_t *row = reinterpret_cast<const uint32_t *>(base + static_cast<size_t>(y) * wantStride);
+                if ((row[4] & 0x00FFFFFFu) == 0u) ++zLeft;
+                if ((row[kPanelWidth - 5u] & 0x00FFFFFFu) == 0u) ++zRight;
+            }
+            ++rt.edgeDiagLogged;
+            IOLog("\nELDEN_DPU_EDGE_DIAG sample=%u stride=%u zero_left=%u zero_right=%u/95\n",
+                  rt.edgeDiagLogged, wantStride, zLeft, zRight);
         }
     } else {
         IOLockUnlock(rt.lock);
@@ -1187,19 +1312,19 @@ static __attribute__((noinline)) bool tryDirectUbwcScanout(OSObject *surface,
         SurfaceSlot &sl = rt.slots[uSlot];
         const uintptr_t va = sl.aliasVa;
         const uint64_t cleanBytes = sl.frameBytes;
-        sl.pinCount++;
-        IOLockUnlock(rt.lock);
-        if (va) {
+        if (va && !rt.skipCoherentClean) {
+            sl.pinCount++;
+            IOLockUnlock(rt.lock);
             elden_dpu_smmu::cleanCacheRange(reinterpret_cast<const void *>(va),
                                             static_cast<size_t>(cleanBytes));
-        }
-        IOLockLock(rt.lock);
-        const bool stillValid = isActive() && rt.ubwcOptIn && sl.occupied && !sl.retirePending &&
-                                sl.surface == surface && sl.memory == memory && sl.frameBytes == totalBytes;
-        unpinSlotLocked(rt, uSlot);
-        if (!stillValid) {
-            IOLockUnlock(rt.lock);
-            return false;
+            IOLockLock(rt.lock);
+            const bool stillValid = isActive() && rt.ubwcOptIn && sl.occupied && !sl.retirePending &&
+                                    sl.surface == surface && sl.memory == memory && sl.frameBytes == totalBytes;
+            unpinSlotLocked(rt, uSlot);
+            if (!stillValid) {
+                IOLockUnlock(rt.lock);
+                return false;
+            }
         }
     } else {
         IOLockUnlock(rt.lock);

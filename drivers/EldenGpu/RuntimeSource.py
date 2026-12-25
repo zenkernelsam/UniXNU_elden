@@ -889,7 +889,7 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     if(!st || !st->oob_lock || st->gmu.poisoned || st->startup.gpu_count<2u || st->startup.bandwidth_count<2u)return;
     const uint64_t nowUs=clockUs();
     const uint64_t peekWinStart=__atomic_load_n(&dcvsWindowStartUs,__ATOMIC_ACQUIRE);
-    const bool earlyWake=(peekWinStart && nowUs>peekWinStart && (nowUs-peekWinStart)<400000ULL);
+    const bool earlyWake=(peekWinStart && nowUs>peekWinStart && (nowUs-peekWinStart)<100000ULL);
     const uint64_t dispWaitUs=__atomic_load_n(&dcvsDisplayWaitUs,__ATOMIC_ACQUIRE);
     const bool recentDispWait=(dispWaitUs && nowUs>=dispWaitUs && (nowUs-dispWaitUs)<ELDEN_GPU_DCVS_DISPLAY_WAIT_HOLD_US);
     const uint32_t topOpp=st->startup.gpu_count-1u;
@@ -913,7 +913,7 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
         if(!recentDispWait && !outstanding)return;
         const uint32_t lastCap=__atomic_load_n(&dcvsLastThermalCap,__ATOMIC_ACQUIRE);
         thermalCap=(lastCap>=1u && lastCap<=topOpp)?lastCap:topOpp;
-        const uint32_t wakeTarget=(cur<=2u && topOpp>=8u)?8u:effMin;
+        const uint32_t wakeTarget=(topOpp>=ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP)?ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP:effMin;
         if(wakeTarget<=cur)return;
         want=wakeTarget;reason=6u;
         __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);

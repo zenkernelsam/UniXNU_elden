@@ -23,7 +23,7 @@ static bool fresh(uint32_t expected,uint32_t *epoch=nullptr){
     if(__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)||ml_at_interrupt_context()||!elden_recovery_armed()||
        !elden_recovery_rpc_ready()||elden_recovery_deadline_remaining()<15||!elden_charge_policy_ready())return false;
     int t=0;uint32_t e=0,cycle=0;
-    if(!elden_battery_temperature_get(&t,&e,&cycle)||!e||!cycle||t<500||t>3800||(expected&&expected!=e))return false;
+    if(!elden_battery_temperature_get(&t,&e,&cycle)||!e||!cycle||t<500||t>4500||(expected&&expected!=e))return false;
     if(epoch)*epoch=e;
     return true;
 }

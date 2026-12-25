@@ -1537,6 +1537,8 @@ public:
                 if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                 if(elden_dpu_direct::tryDirectScanout(surface,memory,width,height,sourceStride,allocation)) {
                     const uint64_t doneAbs=mach_absolute_time();
+                    /* G14-R4: Keep 165 Hz vsyncPllAnchor synchronized on direct scanout flips too. */
+                    if(gopVsyncPll)vsyncPllAnchor=doneAbs;
                     if(dispPacingReady) {
                         uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
                         dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);
@@ -1839,9 +1841,11 @@ public:
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     bool retirementEnabled(bool force) const {
         if(force)return true;
-        unsigned retire=0,cpuPresent=0;
-        PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
-        PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+        /* G14-R4: Cache static boot-args once instead of scanning boot-args string twice per frame. */
+        static int32_t sRetireCache=-1;
+        static int32_t sCpuPresentCache=-1;
+        const unsigned retire=eldenCachedBootArgU32(&sRetireCache,"offline-legacy-retire",0u,1u);
+        const unsigned cpuPresent=eldenCachedBootArgU32(&sCpuPresentCache,"offline-legacy-cpu-present",0u,1u);
         return retire==1 || cpuPresent==1;
     }
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force) {

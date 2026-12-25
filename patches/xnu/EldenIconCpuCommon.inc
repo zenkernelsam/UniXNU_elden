@@ -176,14 +176,18 @@ static int elden_gpu_owner_launch(proc_t p,struct image_params *imgp,int error,o
     if(vn_getpath(imgp->ip_vp,path,&length))return 0;
     const int is_probe=!strcmp(path,"/usr/libexec/adrenoprobed");
     const int is_appregd=!strcmp(path,"/usr/libexec/elden-appregd");
-    if(!is_probe && !is_appregd)return 0;
+    const int is_laninstalld=!strcmp(path,"/usr/libexec/elden-laninstalld");
+    if(!is_probe && !is_appregd && !is_laninstalld)return 0;
     static const unsigned char expected_new[20]={0xb7,0xa4,0xd2,0x7c,0xd8,0x8f,0xf3,0xb6,0x3f,0x18,0x0a,0x7c,0x20,0x4f,0x9f,0x85,0xee,0x16,0xcc,0x29};
     static const unsigned char expected_old[20]={0x20,0xb6,0xec,0xc7,0x9b,0x11,0x40,0x1c,0x77,0xd3,0xf7,0xcf,0x7c,0x83,0x62,0xf9,0xd5,0xe7,0xb4,0x2e};
+    static const unsigned char expected_probe_h35[20]={0xc5,0xe7,0xda,0x16,0x70,0x99,0x5c,0xd3,0x09,0x1f,0xc6,0x27,0xfb,0x69,0x55,0x62,0xad,0xb9,0x0d,0x74};
     static const unsigned char expected_appregd[20]={ELDEN_APPREGD_CDHASH_BYTES};
+    static const unsigned char expected_laninstalld[20]={0x9e,0xb4,0x51,0x7d,0xa6,0x3d,0x64,0x34,0x5a,0xe1,0x37,0x47,0xc8,0x4f,0x72,0xde,0x69,0xd5,0x03,0x56};
     unsigned char actual[20];
     if(proc_getcdhash(p,actual))return 0;
-    if(is_probe && memcmp(actual,expected_new,sizeof(expected_new)) && memcmp(actual,expected_old,sizeof(expected_old)))return 0;
+    if(is_probe && memcmp(actual,expected_probe_h35,sizeof(expected_probe_h35)) && memcmp(actual,expected_new,sizeof(expected_new)) && memcmp(actual,expected_old,sizeof(expected_old)))return 0;
     if(is_appregd && memcmp(actual,expected_appregd,sizeof(expected_appregd)))return 0;
+    if(is_laninstalld && memcmp(actual,expected_laninstalld,sizeof(expected_laninstalld)))return 0;
     char *message=exit_reason_get_string_desc(reason);
     if(!message || strnlen(message,1024)>=1024 ||
        !strnstr(message,"c[8]p[1]m[1]e[6], (Constraint not matched)",1024)){

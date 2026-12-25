@@ -47,8 +47,8 @@ def worker(files):
     files=dict(files)
     text=files['Native.cpp'].decode();text=replace(text,'void elden_usb_log_putc(char);','void elden_usb_log_putc(char);\nint elden_wifi_battery_ready(uint32_t);');files['Native.cpp']=text.encode()
     text=files['NativeRuntime.inc'].decode();text=replace(text,'||!elden_charge_policy_ready())return false;',')return false;')
-    marker='t>3800||(expected&&expected!=e))return false;'
-    text=replace(text,marker,'t>3800||(expected&&expected!=e)||!elden_wifi_battery_ready(e))return false;')
+    marker='t>4500||(expected&&expected!=e))return false;'
+    text=replace(text,marker,'t>4500||(expected&&expected!=e)||!elden_wifi_battery_ready(e))return false;')
     files['NativeRuntime.inc']=text.encode();return files
 
 
@@ -57,8 +57,8 @@ def wcn():
     text=m.wcn().decode()
     text=replace(text,'int elden_recovery_rpc_ready(void);','int elden_recovery_rpc_ready(void);\nint elden_wifi_battery_ready(uint32_t);')
     text=replace(text,'||!elden_charge_policy_ready())return false;',')return false;')
-    text=replace(text,'temperature>3800||(expected&&expected!=e))return false;',
-        'temperature>3800||(expected&&expected!=e)||!elden_wifi_battery_ready(e))return false;')
+    text=replace(text,'temperature>4500||(expected&&expected!=e))return false;',
+        'temperature>4500||(expected&&expected!=e)||!elden_wifi_battery_ready(e))return false;')
     declaration='int elden_recovery_armed(void);'
     text=replace(text,declaration,declaration+'\nint elden_wifi_battery_available(void);')
     old='unsigned mode=0;PE_parse_boot_argn("elden-wcn-power",&mode,sizeof(mode));'

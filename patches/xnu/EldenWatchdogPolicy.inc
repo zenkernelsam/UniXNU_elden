@@ -1037,6 +1037,9 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.mobile.obliteration</key><true/>"
         "<key>com.apple.passd</key><true/>"
         "<key>com.apple.WebBookmarks.webbookmarksd</key><true/>"
+        "<key>com.apple.ReportMemoryException</key><true/>"
+        "<key>com.apple.spotlightknowledged</key><true/>"
+        "<key>com.apple.mds</key><true/>"
         "</dict></plist>\n";
     /* Wave 52-S16 opt-in elden-audiomxd=1: enable com.apple.audiomxd for BT A2DP (AW88461/AW86937 stay locked). */
     static const char policy_unported_prefs_safe_audiomxd[] = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
@@ -1047,6 +1050,9 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.mobile.obliteration</key><true/>"
         "<key>com.apple.passd</key><true/>"
         "<key>com.apple.WebBookmarks.webbookmarksd</key><true/>"
+        "<key>com.apple.ReportMemoryException</key><true/>"
+        "<key>com.apple.spotlightknowledged</key><true/>"
+        "<key>com.apple.mds</key><true/>"
         "</dict></plist>\n";
     int unported = 0;
     if (!PE_parse_boot_argn("elden-disable-unported-services", &unported, sizeof(unported)))
@@ -1126,7 +1132,51 @@ done:
         extern volatile uint32_t native_data_persist_state;
         unsigned mg_clean = 0;
         (void)PE_parse_boot_argn("elden-mg-clean", &mg_clean, sizeof(mg_clean));
-        if (native_data_persist_state != 2u || mg_clean == 1u) {
+        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9) via /private/var/db/.elden_model_state
+         * and auto-invalidate com.apple.MobileGestalt.plist ONLY on actual state transitions. */
+        char want_model[32] = "default";
+        {
+            char marg[32] = {};
+            if (PE_parse_boot_argn("elden-model", marg, sizeof(marg)) && strcmp(marg, "ipad8,9") == 0) {
+                memcpy(want_model, "ipad8,9", 8);
+            }
+        }
+        int model_changed = 0;
+        static const char model_state_path[] = "/private/var/db/.elden_model_state";
+        if (native_data_persist_state == 2u) {
+            char prev_model[32] = "default";
+            if (copyout(model_state_path, scratch, sizeof(model_state_path)) == 0) {
+                int32_t msfd = -1, mscr = 0;
+                struct open_args msop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+                if (open(p, &msop, &msfd) == 0) {
+                    user_ssize_t msrd = 0;
+                    struct read_args msr = {.fd = msfd, .cbuf = scratch + 0x200, .nbyte = sizeof(prev_model) - 1};
+                    if (read(p, &msr, &msrd) == 0 && msrd > 0 && msrd < (user_ssize_t)sizeof(prev_model)) {
+                        if (copyin(scratch + 0x200, prev_model, (size_t)msrd) == 0) prev_model[msrd] = '\0';
+                    }
+                    struct close_args mscl = {.fd = msfd};
+                    (void)sys_close(p, &mscl, &mscr);
+                }
+            }
+            if (strcmp(prev_model, want_model) != 0) {
+                model_changed = 1;
+                if (copyout(model_state_path, scratch, sizeof(model_state_path)) == 0) {
+                    int32_t msfd = -1, mscr = 0;
+                    struct open_args msop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                    if (open(p, &msop, &msfd) == 0) {
+                        size_t wlen = strlen(want_model);
+                        if (copyout(want_model, scratch + 0x200, wlen) == 0) {
+                            user_ssize_t msw = 0;
+                            struct write_args mswr = {.fd = msfd, .cbuf = scratch + 0x200, .nbyte = wlen};
+                            (void)write(p, &mswr, &msw);
+                        }
+                        struct close_args mscl = {.fd = msfd};
+                        (void)sys_close(p, &mscl, &mscr);
+                    }
+                }
+            }
+        }
+        if (native_data_persist_state != 2u || mg_clean == 1u || model_changed) {
             static const char mg_cache[] =
                 "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
             int mg_unlink_err = copyout(mg_cache, scratch, sizeof(mg_cache));
@@ -1134,11 +1184,60 @@ done:
                 struct unlink_args ul = {.path = scratch};
                 mg_unlink_err = unlink(p, &ul, &result);
             }
-            printf("ELDEN_BOOT mobilegestalt cache cleanup unlink=%d (%s)\n",
+            printf("ELDEN_BOOT mobilegestalt cache cleanup unlink=%d (%s) model=%s changed=%d\n",
                 mg_unlink_err,
-                mg_unlink_err == 0 ? "removed" : (mg_unlink_err == ENOENT ? "absent" : "err"));
+                mg_unlink_err == 0 ? "removed" : (mg_unlink_err == ENOENT ? "absent" : "err"),
+                want_model, model_changed);
         } else {
-            printf("ELDEN_BOOT mobilegestalt cache cleanup skipped=1 (persistent)\n");
+            printf("ELDEN_BOOT mobilegestalt cache cleanup skipped=1 (persistent) model=%s\n", want_model);
+        }
+    }
+    /* G14-UX (default-OFF opt-in): elden-stage-manager=0|1 writes/removes managed SBChamoisWindowingEnabled. */
+    {
+        unsigned sm_arg = 0u;
+        if (PE_parse_boot_argn("elden-stage-manager", &sm_arg, sizeof(sm_arg))) {
+            static const char sm_dir1[] = "/private/var/Managed Preferences";
+            static const char sm_dir2[] = "/private/var/Managed Preferences/mobile";
+            static const char sm_plist[] = "/private/var/Managed Preferences/mobile/com.apple.springboard.plist";
+            static const char sm_body[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<plist version=\"1.0\"><dict><key>SBChamoisWindowingEnabled</key><true/></dict></plist>\n";
+            int sm_err = 0;
+            int32_t smr = 0;
+            if (sm_arg == 1u) {
+                if (copyout(sm_dir1, scratch, sizeof(sm_dir1)) == 0) {
+                    struct mkdir_args md1 = {.path = scratch, .mode = 0755};
+                    (void)mkdir(p, &md1, &smr);
+                }
+                if (copyout(sm_dir2, scratch, sizeof(sm_dir2)) == 0) {
+                    struct mkdir_args md2 = {.path = scratch, .mode = 0755};
+                    (void)mkdir(p, &md2, &smr);
+                }
+                sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
+                if (!sm_err) {
+                    int32_t smfd = -1;
+                    struct open_args smop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                    sm_err = open(p, &smop, &smfd);
+                    if (!sm_err) {
+                        sm_err = copyout(sm_body, scratch + 0x200, sizeof(sm_body) - 1);
+                        if (!sm_err) {
+                            user_ssize_t smw = 0;
+                            struct write_args smwr = {.fd = smfd, .cbuf = scratch + 0x200, .nbyte = sizeof(sm_body) - 1};
+                            sm_err = write(p, &smwr, &smw);
+                        }
+                        struct close_args smcl = {.fd = smfd};
+                        (void)sys_close(p, &smcl, &smr);
+                    }
+                }
+            } else {
+                sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
+                if (!sm_err) {
+                    struct unlink_args smul = {.path = scratch};
+                    sm_err = unlink(p, &smul, &smr);
+                    if (sm_err == ENOENT) sm_err = 0;
+                }
+            }
+            printf("ELDEN_UX stage_manager=%u err=%d\n", sm_arg == 1u ? 1u : 0u, sm_err);
         }
     }
     static const char tz_dir[] = "/private/var/db/timezone";

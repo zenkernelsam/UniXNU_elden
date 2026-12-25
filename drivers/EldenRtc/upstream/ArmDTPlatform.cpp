@@ -295,6 +295,27 @@ bool ArmDTPlatform::configure (IOService *provider)
     platformStageReset ();
   }
 
+  // G14-UX (default-OFF opt-in): elden-model=ipad8,9 overrides root DT model/compatible
+  // so hw.machine=iPad8,9 and hw.model=J417AP natively (enabling Stage Manager support
+  // without process injection). When unset, 0 mutations -> default iPad7,1 preserved.
+  {
+    char modelArg[32] = {};
+    if (PE_parse_boot_argn ("elden-model", modelArg, sizeof (modelArg)) &&
+        strcmp (modelArg, "ipad8,9") == 0) {
+      static const char kModel[] = "iPad8,9";
+      static const char kCompat[] = "J417AP\0iPad8,9\0ARM64";
+      OSData *mData = OSData::withBytes (kModel, sizeof (kModel));
+      OSData *cData = OSData::withBytes (kCompat, sizeof (kCompat));
+      if (mData && cData) {
+        provider->setProperty ("model", mData);
+        provider->setProperty ("compatible", cData);
+        IOLog ("ELDEN_UX model_override=iPad8,9 board=J417AP (opt-in elden-model=ipad8,9)\n");
+      }
+      if (mData) { mData->release (); }
+      if (cData) { cData->release (); }
+    }
+  }
+
   // The inherited implementation publishes real IODTNVRAM from /chosen,
   // then attaches the CPU and top-level nubs. No identity or resource is
   // invented here; failure is returned instead of replaced with a stub.

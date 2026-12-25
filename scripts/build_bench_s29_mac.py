@@ -129,7 +129,6 @@ static void run_optin_ab_sweep(const char *self_path) {
     struct AbCase { const char *tag; const char *env_kv; };
     static const AbCase kCases[] = {
         { "G1-03a_LDG_A",    "NM_A830_LDG_A=1" },
-        { "G1-03b_MUT_UBWC", "NM_A830_MUTABLE_UBWC=1" },
         { "G1-03d_BIG_SLAB", "NM_V2_BIG_SLAB_ARENA=1" },
         { "G1-03e_RING0",    "NM_V2_RING0_ISOLATION=1" },
     };

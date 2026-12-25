@@ -22,7 +22,8 @@ extern "C" {
 
 #define ELDEN_GPU_DCVS_TUNE_DEFAULT          1U   /* G12-DCVS single source of truth: default-ON (elden-gpu-dcvs-tune=0 fuse) */
 #define ELDEN_GPU_DCVS_DISPLAY_TOP_DEFAULT   0U   /* db44dde: no unconditional top on display-bound */
-#define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    5U   /* G11/G12 unified active render floor OPP 5 */
+#define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    6U   /* G14-R4: 165Hz landscape compositing active render floor OPP 6 */
+#define ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP      8U   /* G14-R4: display-wait wake target OPP 8 (660 MHz + high DDR BW) */
 #define ELDEN_GPU_DCVS_TOP_BUSY_PCT          85U  /* cef3848: 85% vs legacy 75% */
 #define ELDEN_GPU_DCVS_TARGET_BUSY_PERMILLE  850U
 #define ELDEN_GPU_DCVS_COLD_FLOOR_MS_DEFAULT 45000U

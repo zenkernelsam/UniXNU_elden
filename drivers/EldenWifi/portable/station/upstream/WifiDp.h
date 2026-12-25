@@ -57,6 +57,8 @@ struct DpTxBuf {
   uint8_t *va = nullptr;
   uint64_t bus = 0;
   uint32_t length = 0;
+  uint32_t epoch = 0;      // G14-E11: generation tag to reject stale WBM completions after stop/rejoin
+  uint64_t sentMs = 0;     // G14-E11: enqueue timestamp for stale TX buffer reclamation
   bool busy = false;
 };
 
@@ -81,7 +83,8 @@ struct DpStats {
   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
-           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0, txEapolEnc = 0;
+           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0, txEapolEnc = 0,
+           txReclaimed = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };
 
@@ -92,6 +95,7 @@ struct Dp {
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
   uint32_t txNextHint = 0;
+  uint32_t txEpoch = 1;            // G14-E11: bumped on dpTxStop so stale completions never corrupt new slots
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, ptkReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -382,7 +386,45 @@ inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pd
   dpTxSetup(dp, io, vdevId, pdevId, search ? peer->hwPeerId : 0, search ? peer->astHash : 0);
 }
 
-inline void dpTxStop(Dp &dp) { dp.txReady = false; dp.ptkReady = false; }
+inline void dpTxStop(Dp &dp)
+{
+  dp.txReady = false;
+  dp.ptkReady = false;
+  /* G14-E11: Clear busy flags and bump txEpoch so leaked in-flight slots never block MHI M2 or future joins. */
+  ++dp.txEpoch;
+  if (dp.txEpoch == 0u) dp.txEpoch = 1u;
+  for (DpTxBuf &b : dp.tx) {
+    if (b.busy) ++dp.st.txReclaimed;
+    b.busy = false;
+    b.epoch = 0;
+    b.sentMs = 0;
+  }
+}
+
+inline uint32_t dpTxInFlight(const Dp &dp)
+{
+  uint32_t n = 0;
+  for (const DpTxBuf &b : dp.tx) {
+    if (b.busy) ++n;
+  }
+  return n;
+}
+
+inline uint32_t dpReclaimStaleTx(Dp &dp, uint64_t nowMs, uint64_t maxAgeMs = 5000ULL)
+{
+  if (!nowMs || !maxAgeMs) return 0;
+  uint32_t reclaimed = 0;
+  for (DpTxBuf &b : dp.tx) {
+    if (b.busy && b.sentMs != 0ULL && nowMs > b.sentMs && (nowMs - b.sentMs) >= maxAgeMs) {
+      b.busy = false;
+      b.epoch = 0;
+      b.sentMs = 0;
+      ++dp.st.txReclaimed;
+      ++reclaimed;
+    }
+  }
+  return reclaimed;
+}
 
 // The receive DMA's ring selection for radio buffer ring `radio` (0, 1): what this chip's host sends for each of them — data
 // frames (unicast, multicast, null data) and BARs to the host, the descriptor's TLVs (MPDU start, MSDU end, the packet) at the
@@ -422,7 +464,7 @@ inline void copyFast(uint8_t *dst, const uint8_t *src, uint32_t n)
 }  // namespace dpdetail
 
 // Enqueue one 802.3 frame into TCL without ringing the MMIO doorbell (pair with dpTxFlush).
-inline bool dpSendQueued(Dp &dp, const uint8_t *frame, uint32_t length)
+inline bool dpSendQueued(Dp &dp, const uint8_t *frame, uint32_t length, uint64_t nowMs = 0)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -456,6 +498,8 @@ inline bool dpSendQueued(Dp &dp, const uint8_t *frame, uint32_t length)
   DpTxBuf &b = dp.tx[buffer];
   copyFast(b.va, frame, length);
   b.length = length;
+  b.epoch = dp.txEpoch;
+  b.sentMs = nowMs;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
   const bool isEapol = length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e;
@@ -569,8 +613,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       } else {
         ++dp.st.txOtherRelease;
       }
-      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) dp.tx[cookie].busy = false;
-      else ++dp.st.txBadCookie;
+      if (cookie < kDpTxBuffers && dp.tx[cookie].busy && dp.tx[cookie].epoch == dp.txEpoch &&
+          addrOf(e) == dp.tx[cookie].bus) {
+        dp.tx[cookie].busy = false;
+        dp.tx[cookie].sentMs = 0;
+      } else {
+        ++dp.st.txBadCookie;
+      }
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
       ++seen;
