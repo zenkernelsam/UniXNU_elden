@@ -1,6 +1,20 @@
-# Elden 当前状态 · 2026-12-23
+# Elden 当前状态 · 2026-12-25
 
-> **最新纯离线构建与 Goal 12 Extension 9 组手术刀预硅加固候选（2026-12-23 `[H33c]-110g` + `W51-S36b` 原样复用，分支 `goal12-gpu-landscape-3d-unification`，`hardware_qualified: false`，`full_asset_source_closure: false` — 100% 纯离线构建与 4/4 独立 AVB 读回验证，0 刷机 / 0 设备操作 / 未改 `_relay\LOCK.json`，超集取代 `[H33b]-110g` 交由用户 + Gemini Web 联手实测）**：
+> **最新纯离线构建与 Goal 13 Extreme 候选（2026-12-25 `[H34]-110g` + `W51-S36l` 含 `G13-05` & `Adreno740` PR #43 IFPC 切表防挂死，`main == origin/main == cb0077a`，`hardware_qualified: false` — 100% 纯离线构建与 4/4 独立 AVB 读回验证，0 刷机 / 0 设备操作 / 未改 `_relay\LOCK.json`，5 份受保护文件与 `drivers/SwitchFairPlay/` `0 diff`，超集取代 `[H33c]-110g` 交由用户 + Gemini Web 联手实测）**：
+> - **Sprint 13.0（`4ca6936` + `a63a4ea` + `cb0077a`）**：
+>   - `G13-01` / `G13-03`：`elden_steady_state.mm` 补齐 `NSError`、`errno=0` 清零与 `.csstore` 重试；`EldenAppregdCdhash.h` 单一真源 + `IOUserClient.o` 精确 CDHash 放行 `pid 56` `AppleMobileFileIntegrityUserClient` MACF（`elden-appregd` `CDHash=c785d02d786e548130e3083e5b5acbca4f25214e`）。
+>   - `G13-02` + **圣诞夜 2 条硬件防挂死铁律**：DCVS 断崖根治 / Display-Wait 唤醒 / 无锁 `ring_done` / opt-in 6 MiB LLCC / opt-in DPU 12.0 UBWC 5.0 / 2-Stage PLL / 10s 计算超时与 Per-VM 隔离；**`UniXNU/Adreno740` PR #43 `7bc4d61ca4`** 将 `CP_SET_MARKER 0x101`（IFPC disable）移至 `NativeAdrenoRing::emitPrologue()` 首包（ASan/UBSan 实证 `@0 < RESET@11 < SMMU_TABLE_UPDATE@23`）；全仓 RPMh DRV-2 路径核验仅用 active TCS `0..2` 且轮询屏蔽 `IRQ_ENABLE`。
+>   - `G13-04`：`commpage_h34.o` 0-NEON 纯标量重构 + 4K 安全 XNU 加固。
+>   - `G13-05`（`W51-S36l` `15,034,752 B` `SHA256=f971d0e5b57d3951a113b52fefa77a60894f1ab4cfd45b663becb642380601c0` `CDHash=6274f74d8bd4998e8eb867ecfa898c6a24fdd0d1`）：复用池/purge/`MTLHeap` UBWC4 RT 统一写 `0xFF`+清零+`mark_cpu_written`；`gmem_a740.cpp` 全 tile 提升 `CCU_RESOLVE_CLEAN + CP_WAIT_MEM_WRITES`；`ib_writer.cpp` `close_current_segment()` 升级 `emit_a740_barrier(true,true,true)`（`13 dw <= 24`）；核验 A830 `0xa9c0`/`0xab08` 与 8 bpp UBWC 排除；`air_to_nir_cabi.cpp` 开启 A830 `load_shader_consts_via_preamble=true` + 递增缓存版本（`G13-05` PM4 ASan/UBSan 3/3 PASS）。
+> - **Sprint 13A–13D（`60ef912` + `53f574c`）**：SMMU/UFS、USB/PCIe/Wi-Fi、BT、PM/HID/Wake、Thermal、Touch/Pen、CPU/Sched、Audio 休眠安全（`R4-AUD-05` 剥离 `elden-cs-skip=1`），7 大子系统 ASan/UBSan 全绿。
+> - **4 枚 `[H34]-110g` AVB 签名镜像**（`Prelink 30/30` `67,248,128 B`、`native.macho 34,404,728 B`、`0 FP/SIMD`、`mod_init=824 B`、`AVB 1738713600/0/3`、4/4 `AVB=OK READBACK=OK`，清单 `Y700-Elden\edl_work\stage7-fullstack-h34-110g\manifest-h34-110g.json`）：
+>   - `boot-signed-h34-110g-120hz-pixreg-bench.img`（CI：`b93b861dbba1d05b` / `90a54a68...`，`826 B`）
+>   - `boot-signed-h34-110g-165hz-full.img`（日用：`714bce6cae0caf77` / `a437905e...`，`722 B`，无 `sh=`/`smp-hold=`/`elden-deadline`/`elden-cs-skip=1`）
+>   - `boot-signed-h34-110g-120hz-pen.img`（日用：`78dbfdbdc4c2135b` / `4f945a6b...`，`722 B`，无 `sh=`/`smp-hold=`/`elden-deadline`/`elden-cs-skip=1`）
+>   - `boot-signed-h34-110g-144hz-pen.img`（日用：`a9aef8868b0200de` / `d0e1f886...`，`722 B`，无 `sh=`/`smp-hold=`/`elden-deadline`/`elden-cs-skip=1`）
+> - **最新实机认证基线**：`[H33c]-110g` + `W51-S36k`（`main @ 7f4cad8`，`session=891608e5ff7f27ca`，`CDHash=2a347cce4f2b9be52667d54bfa4c086dd3bc43cd`）。
+>
+> **前序离线构建候选（2026-12-23 `[H33c]-110g` + `W51-S36b` 原样复用，分支 `goal12-gpu-landscape-3d-unification`，已由上方 `[H34]-110g` 超集取代）**：
 > - **9 组手术刀预硅加固全部闭环**：
 >   1. **Group 1 (`R2-THM-01`, P0 — Adreno 830 DCVS OPP-3 死锁解除)**：`drivers/EldenGpu/EldenGpuDcvsPolicy.h` 与 `RuntimeSource.py` 解耦缺失的 `skin_valid=0`/`xo_valid=0` 对硅片温控爬坡（`cool_since_ns`、`skin_cap`）的阻断，初始化 `st->step = st->top; st->cap = st->top;`（不再因 TSENS 实装后缺 skin/XO 传感器把 A830 永久锁死在 OPP 3 / 342 MHz）。
 >   2. **Group 2 (`R2-THM-02`, P0 — TSENS 过期缓存与哨兵值拒收)**：`RuntimeSource.py` `elden_gpu_tsens_mc()` 在缓存超 `>500 ms` 时触发 `elden_tsens_sample()` 重采样；`drivers/EldenThermal/EldenTsensProbe.h` 在 `VALID==0` 或值落在 `0x000`/`0xfff`/`0xFFFFFFFF` 哨兵态时拒收。
