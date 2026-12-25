@@ -96,8 +96,8 @@ EXPECTED_LAUNCHD_CDHASH = bytes.fromhex(H28B_MANIFEST['launchd_cdhash'])
 OLD_APPREGD_CDHASH = bytes.fromhex(H28B_MANIFEST['appregd_cdhash'])
 NEW_APPREGD_CDHASH = bytes.fromhex(APPREGD_EXPECTED_CDHASH_HEX)
 assert len(OLD_METAL_CDHASH) == 20 and len(NEW_METAL_CDHASH) == 20 and OLD_METAL_CDHASH != NEW_METAL_CDHASH
-assert S35_META['sha256'] == '41e709b5451829ed9d7ad8443e8417919d1ead99198e9b79bd744ba2f0791864', 'W51-S36l SHA256 mismatch!'
-assert S35_META['cdhash'] == 'e0cf866b976add629c27ef573a86c9ed6b441d7f', 'W51-S36l CDHash mismatch!'
+assert S35_META['sha256'] == 'f971d0e5b57d3951a113b52fefa77a60894f1ab4cfd45b663becb642380601c0', 'W51-S36l SHA256 mismatch!'
+assert S35_META['cdhash'] == '6274f74d8bd4998e8eb867ecfa898c6a24fdd0d1', 'W51-S36l CDHash mismatch!'
 assert hashlib.sha256(W51S35_BIN.read_bytes()).hexdigest() == S35_META['sha256']
 assert len(OLD_APPREGD_CDHASH) == 20 and len(NEW_APPREGD_CDHASH) == 20 and OLD_APPREGD_CDHASH != NEW_APPREGD_CDHASH
 assert APPREGD_EXPECTED_CDHASH_HEX in (MAIN_REPO / 'patches/xnu/EldenAppregdCdhash.h').read_text('utf-8'), 'R7-USR-01 SSOT header mismatch!'
