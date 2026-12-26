@@ -59,6 +59,8 @@ _P.add_argument('--metal-summary', default='')
 _P.add_argument('--include-ci', action='store_true')
 _P.add_argument('--wave42-arm-init', action='store_true')
 _P.add_argument('--wave42-inner-sh', action='store_true')
+_P.add_argument('--wave5-idle-vm', action='store_true')
+_P.add_argument('--wave5-noubsan-dir', default='')
 _ARGS = _P.parse_args()
 WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h35-gb6-sprint-' + _ARGS.tag)
 H18E_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h18e-110g')
@@ -947,6 +949,203 @@ if _ARGS.wave42_arm_init or _ARGS.wave42_inner_sh:
         assert mod_init_size(_loc_obj) == 0
         wave42_inner_sh_objs['/locore.o'] = _loc_obj
         print(f'[PASS] 1e-w42 locore_ish.o assembled (SH0/SH1=3, 0 new FP/SIMD ({_c_new}=={_c_ref}), {_loc_obj.stat().st_size} B)', flush=True)
+
+# 1e-wave5a. Goal 14 Phase 5 Wave 5A (strictly opt-in via --wave5-idle-vm, Outer Shareable 0x2 preserved!):
+#   - cpu.o (286, from wave30s1): elden-idle-flush=0 default (skip L1D set/way flush on c4 WFI)
+#     + flush_dcache(&cpu_ttep) before PSCI CPU_ON (0109-oryon-wfi-and-ttbr-clean.patch), UBSan-free.
+#   - vm_pageout.o (206) / vm_compressor.o (189, derive_outside) / vm_phantom_cache.o (194)
+#     + vm_compressor.h: !XNU_TARGET_OS_OSX 4x native 4 KiB limits (400/6000/8000, 112, VM_THRASHING_PAGES), UBSan-free.
+#   - subrs.o (221): EldenMemcmp.h 8-byte word-wide memcmp_impl / bcmp_impl, UBSan-free.
+#   - pmap.o (266, from h20): EldenPmapFastFault.h skip TLBI on AF 0->1, +tlb-rmi, Outer Shareable 0x2, UBSan-free.
+wave5_objs = {}
+if _ARGS.wave5_idle_vm:
+    sys.path.insert(0, str(MAIN_REPO / 'tools'))
+    from mem13p8g_outside_patch import BOOTSTRAP_PAGES_12G, derive_outside
+    w5_dir = WORK / 'xnu_wave5a'
+    w5_dir.mkdir()
+    w5_src = w5_dir / 'src'
+    w5_src.mkdir()
+    w5_orig_ov = json.loads(pathlib.Path(xres['266']['command'][xres['266']['command'].index('-ivfsoverlay') + 1]).read_text('utf-8'))
+    def _w5_orig_for(suffix):
+        paths = sorted({e['external-contents'] for e in w5_orig_ov['roots'] if e['name'].endswith(suffix)})
+        assert paths, f'w5a missing overlay entry for {suffix}'
+        return pathlib.Path(paths[0])
+
+    # 1) cpu.o (286) on top of wave30s1 cpu.c + wave30s1 BCM2837.h (Outer Shareable 0x2)
+    _w5_cpu = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/cpu.c').read_text('utf-8')
+    _w5_cpu = rep_once(
+        _w5_cpu,
+        'TUNABLE(unsigned int, wfi, "wfi", 1);',
+        'TUNABLE(unsigned int, wfi, "wfi", 1);\n#if !defined(APPLE_ARM64_ARCH_FAMILY)\n/* SM8750 Oryon stays coherent across WFI; skip BCM2837 set/way L1D flush storm (override: elden-idle-flush=1). */\nstatic TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);\n#endif',
+        'cpu.c elden-idle-flush tunable',
+    )
+    _w5_cpu = rep_once(
+        _w5_cpu,
+        '#if !defined(APPLE_ARM64_ARCH_FAMILY)\n\t\tplatform_cache_idle_enter();\n#endif',
+        '#if !defined(APPLE_ARM64_ARCH_FAMILY)\n\t\tif (elden_idle_cache_flush) {\n\t\t\tplatform_cache_idle_enter();\n\t\t}\n#endif',
+        'cpu.c skip platform_cache_idle_enter',
+    )
+    _w5_cpu = rep_once(
+        _w5_cpu,
+        '\t\tflush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);\n\t\tflush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);',
+        '\t\tflush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);\n\t\tflush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);\n#if !CONFIG_SPTM\n\t\textern pmap_paddr_t cpu_ttep;\n\t\tflush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);\n#endif',
+        'cpu.c flush cpu_ttep before PSCI CPU_ON',
+    )
+    _w5_cpu_c = w5_src / 'cpu.c'
+    _w5_cpu_c.write_text(_w5_cpu, encoding='utf-8')
+    j286 = dict(xres['286'])
+    j286['command'] = strip_ubsan_and_fp(list(xres['286']['command']))
+    xres_h30['286'] = j286
+    _w5_cpu_obj = w5_dir / 'cpu_w5.o'
+    compile_xnu_job(
+        xres_h30, '286', _w5_cpu_obj, w5_dir, 'compile-cpu-w5', env,
+        replacements_by_suffix={
+            '/arm64/cpu.c': str(_w5_cpu_c),
+            '/pexpert/arm64/BCM2837.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/BCM2837.h',
+        },
+        cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+    )
+    assert_zero_fp_simd_obj(_w5_cpu_obj, 'cpu_w5.o')
+    assert mod_init_size(_w5_cpu_obj) == 0
+    assert b'elden-idle-flush' in _w5_cpu_obj.read_bytes()
+    assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(_w5_cpu_obj)], text=True)
+    wave5_objs['/cpu.o'] = _w5_cpu_obj
+    print(f'[PASS] 1e-w5a cpu_w5.o rebuilt (elden-idle-flush=0 + cpu_ttep flush, UBSan-free, 0 FP/SIMD, {_w5_cpu_obj.stat().st_size} B)', flush=True)
+
+    # 2) vm_compressor.h + vm_pageout.c (206) + vm_compressor.c (189) + vm_phantom_cache.c (194)
+    _w5_vmch = _w5_orig_for('/osfmk/vm/vm_compressor.h').read_text('utf-8')
+    _w5_vmch = rep_once(
+        _w5_vmch,
+        '#if !XNU_TARGET_OS_OSX\n#define COMPRESSOR_FREE_RESERVED_LIMIT          28\n#else /* !XNU_TARGET_OS_OSX */\n#define COMPRESSOR_FREE_RESERVED_LIMIT          128\n#endif /* !XNU_TARGET_OS_OSX */',
+        '#if !XNU_TARGET_OS_OSX\n#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__\n#define COMPRESSOR_FREE_RESERVED_LIMIT          112\n#else\n#define COMPRESSOR_FREE_RESERVED_LIMIT          28\n#endif\n#else /* !XNU_TARGET_OS_OSX */\n#define COMPRESSOR_FREE_RESERVED_LIMIT          128\n#endif /* !XNU_TARGET_OS_OSX */\n#define VM_THRASHING_PAGES(pages_16k)           ((pages_16k) * (16384 / ARM_PGBYTES))',
+        'vm_compressor.h 4KiB limits + VM_THRASHING_PAGES',
+    )
+    _w5_vmch_p = w5_src / 'vm_compressor.h'
+    _w5_vmch_p.write_text(_w5_vmch, encoding='utf-8')
+
+    _w5_vmpo = _w5_orig_for('/osfmk/vm/vm_pageout.c').read_text('utf-8')
+    _w5_vmpo = rep_once(
+        _w5_vmpo,
+        '#if !XNU_TARGET_OS_OSX\n#define VM_PAGE_FREE_RESERVED_LIMIT     100\n#define VM_PAGE_FREE_MIN_LIMIT          1500\n#define VM_PAGE_FREE_TARGET_LIMIT       2000',
+        '#if !XNU_TARGET_OS_OSX\n#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__\n#define VM_PAGE_FREE_RESERVED_LIMIT     400\n#define VM_PAGE_FREE_MIN_LIMIT          6000\n#define VM_PAGE_FREE_TARGET_LIMIT       8000\n#else\n#define VM_PAGE_FREE_RESERVED_LIMIT     100\n#define VM_PAGE_FREE_MIN_LIMIT          1500\n#define VM_PAGE_FREE_TARGET_LIMIT       2000\n#endif',
+        'vm_pageout.c 4KiB free limits 400/6000/8000',
+    )
+    _w5_vmpo_p = w5_src / 'vm_pageout.c'
+    _w5_vmpo_p.write_text(_w5_vmpo, encoding='utf-8')
+
+    _w5_vmc_raw = derive_outside('vm_compressor.c', _w5_orig_for('/osfmk/vm/vm_compressor.c').read_bytes(), BOOTSTRAP_PAGES_12G).decode('utf-8')
+    _w5_vmc_raw = rep_once(
+        _w5_vmc_raw,
+        'uint32_t compressor_thrashing_threshold_per_10msecs = 50;\nuint32_t compressor_thrashing_min_per_10msecs = 20;',
+        'uint32_t compressor_thrashing_threshold_per_10msecs = VM_THRASHING_PAGES(50);\nuint32_t compressor_thrashing_min_per_10msecs = VM_THRASHING_PAGES(20);',
+        'vm_compressor.c VM_THRASHING_PAGES',
+    )
+    _w5_vmc_p = w5_src / 'vm_compressor.c'
+    _w5_vmc_p.write_text(_w5_vmc_raw, encoding='utf-8')
+
+    _w5_vmp = _w5_orig_for('/osfmk/vm/vm_phantom_cache.c').read_text('utf-8')
+    _w5_vmp = rep_once(
+        _w5_vmp,
+        'uint32_t phantom_cache_thrashing_threshold_ssd = 1000;\n#if !XNU_TARGET_OS_OSX\nuint32_t phantom_cache_thrashing_threshold = 500;',
+        'uint32_t phantom_cache_thrashing_threshold_ssd = VM_THRASHING_PAGES(1000);\n#if !XNU_TARGET_OS_OSX\nuint32_t phantom_cache_thrashing_threshold = VM_THRASHING_PAGES(500);',
+        'vm_phantom_cache.c VM_THRASHING_PAGES',
+    )
+    _w5_vmp_p = w5_src / 'vm_phantom_cache.c'
+    _w5_vmp_p.write_text(_w5_vmp, encoding='utf-8')
+
+    for _jid, _nm, _suf, _srcp in [
+        ('206', 'vm_pageout', '/osfmk/vm/vm_pageout.c', _w5_vmpo_p),
+        ('189', 'vm_compressor', '/osfmk/vm/vm_compressor.c', _w5_vmc_p),
+        ('194', 'vm_phantom_cache', '/osfmk/vm/vm_phantom_cache.c', _w5_vmp_p),
+    ]:
+        _j = dict(xres[_jid])
+        _j['command'] = strip_ubsan_and_fp(list(xres[_jid]['command']))
+        xres_h30[_jid] = _j
+        _obj = w5_dir / f'{_nm}_w5.o'
+        compile_xnu_job(
+            xres_h30, _jid, _obj, w5_dir, f'compile-{_nm}-w5', env,
+            replacements_by_suffix={_suf: str(_srcp), '/osfmk/vm/vm_compressor.h': str(_w5_vmch_p)},
+            cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+        )
+        assert_zero_fp_simd_obj(_obj, f'{_nm}_w5.o')
+        assert mod_init_size(_obj) == 0
+        assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(_obj)], text=True)
+        _key = '/vm_compressor.o' if _nm == 'vm_compressor' else f'/{_jid}-attempt1.o'
+        wave5_objs[_key] = _obj
+        print(f'[PASS] 1e-w5a {_nm}_w5.o rebuilt (4 KiB limits/thrashing, UBSan-free, 0 FP/SIMD, {_obj.stat().st_size} B)', flush=True)
+
+    # 3) subrs.o (221): EldenMemcmp.h 8-byte word-wide memcmp_impl / bcmp_impl
+    _w5_subrs = _w5_orig_for('/osfmk/device/subrs.c').read_text('utf-8')
+    _w5_subrs = rep_once(
+        _w5_subrs,
+        '#ifndef __arch_bcmp\nint\nbcmp_impl(const void *pa, const void *pb, size_t len)\n{\n\tconst char *a = (const char *)pa;\n\tconst char *b = (const char *)pb;\n\n\tif (len == 0) {\n\t\treturn 0;\n\t}\n\n\tdo{\n\t\tif (*a++ != *b++) {\n\t\t\tbreak;\n\t\t}\n\t} while (--len);\n\n\t/*\n\t * Check for the overflow case but continue to handle the non-overflow\n\t * case the same way just in case someone is using the return value\n\t * as more than zero/non-zero\n\t */\n\tif ((len & 0xFFFFFFFF00000000ULL) && !(len & 0x00000000FFFFFFFFULL)) {\n\t\treturn ~0;\n\t} else {\n\t\treturn (int)len;\n\t}\n}\n#endif /* __arch_bcmp */\n\n#ifndef __arch_memcmp\nMARK_AS_HIBERNATE_TEXT\nint\nmemcmp_impl(const void *s1, const void *s2, size_t n)\n{\n\tif (n != 0) {\n\t\tconst unsigned char *p1 = s1, *p2 = s2;\n\n\t\tdo {\n\t\t\tif (*p1++ != *p2++) {\n\t\t\t\treturn *--p1 - *--p2;\n\t\t\t}\n\t\t} while (--n != 0);\n\t}\n\treturn 0;\n}\n#endif /* __arch_memcmp */',
+        '#include "EldenMemcmp.h"\n\n#ifndef __arch_bcmp\nint\nbcmp_impl(const void *pa, const void *pb, size_t len)\n{\n\tconst unsigned char *a = (const unsigned char *)pa;\n\tconst unsigned char *b = (const unsigned char *)pb;\n\tif (len == 0) {\n\t\treturn 0;\n\t}\n\tconst size_t diff = elden_cmp_first_difference(a, b, len);\n\tconst size_t rem = len - diff;\n\tif ((rem & 0xFFFFFFFF00000000ULL) && !(rem & 0x00000000FFFFFFFFULL)) {\n\t\treturn ~0;\n\t} else {\n\t\treturn (int)rem;\n\t}\n}\n#endif /* __arch_bcmp */\n\n#ifndef __arch_memcmp\nMARK_AS_HIBERNATE_TEXT\nint\nmemcmp_impl(const void *s1, const void *s2, size_t n)\n{\n\tif (n != 0) {\n\t\tconst unsigned char *p1 = s1, *p2 = s2;\n\t\tconst size_t diff = elden_cmp_first_difference(p1, p2, n);\n\t\tif (diff < n) {\n\t\t\treturn (int)p1[diff] - (int)p2[diff];\n\t\t}\n\t}\n\treturn 0;\n}\n#endif /* __arch_memcmp */',
+        'subrs.c EldenMemcmp word-wide memcmp/bcmp',
+    )
+    _w5_subrs_p = w5_src / 'subrs.c'
+    _w5_subrs_p.write_text(_w5_subrs, encoding='utf-8')
+    j221 = dict(xres['221'])
+    j221['command'] = strip_ubsan_and_fp(list(xres['221']['command']))
+    _i221 = j221['command'].index('-o')
+    j221['command'] = j221['command'][:_i221] + ['-I', str(MAIN_REPO / 'patches/xnu')] + j221['command'][_i221:]
+    xres_h30['221'] = j221
+    _w5_subrs_obj = w5_dir / 'subrs_w5.o'
+    compile_xnu_job(
+        xres_h30, '221', _w5_subrs_obj, w5_dir, 'compile-subrs-w5', env,
+        replacements_by_suffix={'/osfmk/device/subrs.c': str(_w5_subrs_p)},
+        cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+    )
+    assert_zero_fp_simd_obj(_w5_subrs_obj, 'subrs_w5.o')
+    assert mod_init_size(_w5_subrs_obj) == 0
+    assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(_w5_subrs_obj)], text=True)
+    wave5_objs['/221-attempt1.o'] = _w5_subrs_obj
+    print(f'[PASS] 1e-w5a subrs_w5.o rebuilt (EldenMemcmp 8B word-wide, UBSan-free, 0 FP/SIMD, {_w5_subrs_obj.stat().st_size} B)', flush=True)
+
+    # 4) pmap.o (266) on top of h20 pmap.c (Outer Shareable 0x2 preserved!) + EldenPmapFastFault.h
+    _w5_pmap = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/pmap.c').read_text('utf-8')
+    _w5_pmap = rep_once(
+        _w5_pmap,
+        'MARK_AS_PMAP_TEXT static boolean_t\narm_clear_fast_fault(',
+        '#include "EldenPmapFastFault.h"\n\nMARK_AS_PMAP_TEXT static boolean_t\narm_clear_fast_fault(',
+        'pmap.c include EldenPmapFastFault.h',
+    )
+    _w5_pmap = rep_once(
+        _w5_pmap,
+        '\t\tif (spte != tmplate) {\n\t\t\tif ((spte & (~ARM_PTE_WRITEABLE)) != (tmplate & (~ARM_PTE_WRITEABLE))) {',
+        '\t\tif (spte != tmplate) {\n\t\t\tif (elden_pte_needs_tlbi(spte, tmplate)) {',
+        'pmap.c arm_clear_fast_fault skip TLBI on AF 0->1',
+    )
+    _w5_pmap_p = w5_src / 'pmap.c'
+    _w5_pmap_p.write_text(_w5_pmap, encoding='utf-8')
+    j266 = dict(xres['266'])
+    j266['command'] = strip_ubsan_and_fp(list(xres['266']['command']))
+    _i266 = j266['command'].index('-o')
+    j266['command'] = j266['command'][:_i266] + ['-I', str(MAIN_REPO / 'patches/xnu'), '-target-feature', '+tlb-rmi'] + j266['command'][_i266:]
+    xres_h30['266'] = j266
+    _w5_pmap_obj = w5_dir / 'pmap_w5.o'
+    compile_xnu_job(
+        xres_h30, '266', _w5_pmap_obj, w5_dir, 'compile-pmap-w5', env,
+        replacements_by_suffix={
+            '/arm/pmap/pmap.c': str(_w5_pmap_p),
+            '/arm/caches_internal.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/caches_internal.h',
+            '/pexpert/arm64/BCM2837.h': '/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/BCM2837.h',
+            '/arm64/proc_reg.h': '/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/proc_reg.h',
+            '/arm/pmap/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/pmap.h',
+            '/osfmk/vm/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/vm_pmap.h',
+            '/arm/pmap/pmap_data.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/pmap_data.h',
+        },
+        cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+    )
+    assert_zero_fp_simd_obj(_w5_pmap_obj, 'pmap_w5.o')
+    assert mod_init_size(_w5_pmap_obj) == 0
+    assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(_w5_pmap_obj)], text=True)
+    wave5_objs['/pmap.o'] = _w5_pmap_obj
+    print(f'[PASS] 1e-w5a pmap_w5.o rebuilt (elden_pte_needs_tlbi AF 0->1, +tlb-rmi, OSH=0x2, UBSan-free, 0 FP/SIMD, {_w5_pmap_obj.stat().st_size} B)', flush=True)
+
+wave5_noubsan_dir = pathlib.Path(_ARGS.wave5_noubsan_dir) if _ARGS.wave5_noubsan_dir else None
+if wave5_noubsan_dir is not None:
+    assert wave5_noubsan_dir.is_dir(), f'Missing --wave5-noubsan-dir: {wave5_noubsan_dir}'
+    print(f'[INFO] 1e-w5b UBSan-free clean-build object dir enabled: {wave5_noubsan_dir}', flush=True)
 
 g14_xnu_dir = WORK / 'xnu_g14'
 g14_xnu_dir.mkdir()
@@ -4253,6 +4452,8 @@ sc_swapped = False
 pr385_swapped = set()
 w42_arm_init_swapped = False
 w42_ish_swapped = set()
+w5_swapped = set()
+w5_noubsan_count = 0
 out_fl = []
 for ln in fl_lines:
     if ln.endswith('/kern_exec.o'):
@@ -4276,6 +4477,12 @@ for ln in fl_lines:
                 out_fl.append(str(op))
                 w42_ish_swapped.add(suf)
                 break
+    elif wave5_objs and any(ln.endswith(suf) for suf in wave5_objs):
+        for suf, op in wave5_objs.items():
+            if ln.endswith(suf):
+                out_fl.append(str(op))
+                w5_swapped.add(suf)
+                break
     elif ln.endswith('/kern_memorystatus.o'):
         out_fl.append(str(km_obj))
         km_swapped = True
@@ -4294,7 +4501,17 @@ for ln in fl_lines:
                 replaced_pr385 = True
                 break
         if not replaced_pr385:
-            out_fl.append(ln)
+            if (wave5_noubsan_dir is not None
+                and '/clean-build-20261114/isolated/unified/xnu/build/objects/' in ln
+                and not ln.endswith('/1005-attempt1.o')):
+                cand = wave5_noubsan_dir / pathlib.Path(ln).name
+                if cand.is_file():
+                    out_fl.append(str(cand))
+                    w5_noubsan_count += 1
+                else:
+                    out_fl.append(ln)
+            else:
+                out_fl.append(ln)
 assert ke_swapped, 'Failed to swap kern_exec.o in link.filelist'
 assert iouc_swapped, 'Failed to swap IOUserClient.o in link.filelist'
 assert cp_swapped, 'Failed to swap commpage_h23.o -> commpage_h34.o in link.filelist'
@@ -4307,6 +4524,10 @@ if wave42_arm_init_obj is not None:
     assert w42_arm_init_swapped, 'Failed to swap arm_init.o -> arm_init_p4.o in link.filelist'
 if wave42_inner_sh_objs:
     assert w42_ish_swapped == set(wave42_inner_sh_objs.keys()), f'Failed to swap wave42 inner-sh objs: got {w42_ish_swapped}'
+if wave5_objs:
+    assert w5_swapped == set(wave5_objs.keys()), f'Failed to swap wave5 objs: got {w5_swapped} vs {set(wave5_objs.keys())}'
+if wave5_noubsan_dir is not None:
+    print(f'[PASS] 6-w5b swapped {w5_noubsan_count} clean-build objects to UBSan-free builds from {wave5_noubsan_dir}', flush=True)
 new_fl.write_text('\n'.join(out_fl) + '\n', encoding='utf-8')
 
 lc = json.loads((H28B_WORK / 'link_cmd.json').read_text('utf-8'))

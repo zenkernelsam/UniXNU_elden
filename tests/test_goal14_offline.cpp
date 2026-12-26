@@ -839,6 +839,48 @@ static void test_phase4_memlat_cpufamily_quiet() {
     printf("PASS Phase4 Track 4D (MEMLAT + DRV-2 CPU DDR pack) + Track 4C (cpufamily gate)\n");
 }
 
+#include "../patches/xnu/EldenMemcmp.h"
+typedef uint64_t pt_entry_t;
+#define ARM_PTE_WRITEABLE (1ULL << 56)
+#define ARM_PTE_AF        (1ULL << 10)
+#include "../patches/xnu/EldenPmapFastFault.h"
+
+static void test_phase5_wave5a_memcmp_and_pmap_af() {
+    // 1. Exhaustive alignment / length boundary test for elden_cmp_first_difference
+    unsigned char a[128], b[128];
+    for (size_t i = 0; i < sizeof(a); ++i) {
+        a[i] = (unsigned char)((i * 37u + 11u) & 0xffu);
+        b[i] = a[i];
+    }
+    for (size_t len = 0; len <= 40; ++len) {
+        for (size_t off = 0; off <= 7; ++off) {
+            assert(elden_cmp_first_difference(a + off, b + off, len) == len);
+            for (size_t pos = 0; pos < len; ++pos) {
+                b[off + pos] ^= 0x5au;
+                assert(elden_cmp_first_difference(a + off, b + off, len) == pos);
+                b[off + pos] = a[off + pos];
+            }
+        }
+    }
+    // Verify signed diff matches standard byte memcmp
+    a[19] = 0x10; b[19] = 0xfe;
+    const size_t d = elden_cmp_first_difference(a, b, 32);
+    assert(d == 19 && ((int)a[d] - (int)b[d]) < 0);
+    a[19] = 0xfe; b[19] = 0x10;
+    assert(((int)a[d] - (int)b[d]) > 0);
+
+    // 2. Verify elden_pte_needs_tlbi skips AF 0->1 and software-only bit, keeps everything else
+    const pt_entry_t base = 0x0000000100000403ULL; // valid, AF=1
+    assert(elden_pte_needs_tlbi(base, base) == false);
+    assert(elden_pte_needs_tlbi(base, base | ARM_PTE_WRITEABLE) == false);
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, base) == false); // AF 0 -> 1: skip TLBI
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, base | ARM_PTE_WRITEABLE) == false);
+    assert(elden_pte_needs_tlbi(base, base & ~ARM_PTE_AF) == true);  // AF 1 -> 0: MUST TLBI
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, (base ^ (1ULL << 7))) == true); // AP + AF: MUST TLBI
+    assert(elden_pte_needs_tlbi(base, base ^ (1ULL << 12)) == true); // PA change: MUST TLBI
+    printf("PASS Phase5 Wave 5A (EldenMemcmp 0..40B/0..7 align + EldenPmapFastFault AF 0->1)\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
     test_g14_gb2_scmi_fastchannel();
@@ -846,6 +888,7 @@ int main() {
     test_phase2_prime_smooth_thermal_ladder();
     test_phase3_sc_mc_split_damped_and_htw();
     test_phase4_memlat_cpufamily_quiet();
+    test_phase5_wave5a_memcmp_and_pmap_af();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();
