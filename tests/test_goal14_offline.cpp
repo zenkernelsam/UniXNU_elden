@@ -479,8 +479,121 @@ void test_g14_r3_a830_unaligned32_rot_flush() {
 
 } // namespace
 
+void test_g14_gb2_scmi_fastchannel() {
+    MockScmi m;
+    m.regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+    struct MockFc {
+        uint32_t getReg[2] = {2745600u, 1017600u};
+        uint32_t setCount[2] = {0u, 0u};
+        uint32_t getCount[2] = {0u, 0u};
+    } fc;
+    auto fc_get = [](void *ctx, unsigned d) -> uint32_t {
+        auto *f = static_cast<MockFc *>(ctx);
+        ++f->getCount[d];
+        return f->getReg[d];
+    };
+    auto fc_set = [](void *ctx, unsigned d, uint32_t val) {
+        auto *f = static_cast<MockFc *>(ctx);
+        ++f->setCount[d];
+        f->getReg[d] = val; // emulate instant hardware OPP transition
+    };
+    elden_cpufreq::Control ctrl = {};
+    scmi::Io io = {&m, mock_read32, mock_write32, mock_ring, mock_now, mock_pause, mock_allowed, 19200000ULL, 30, mock_allow_msg};
+    elden_cpufreq::Config cfg = {{3532800u, 4320000u}, false, true, true};
+    assert(elden_cpufreq::initialize(&ctrl, io, cfg, true));
+    ctrl.fcCtx = &fc;
+    ctrl.fcGet = fc_get;
+    ctrl.fcSet = fc_set;
+    ctrl.fcActive[0] = true;
+    ctrl.fcActive[1] = true;
+    for (int iter = 0; iter < 12; ++iter) {
+        m.t += cpufreq::ticks(19200000ULL, 10);
+        elden_cpufreq::Input in = {};
+        in.ready = true;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, 1000u, 1000u};
+        elden_cpufreq::step(&ctrl, in);
+    }
+    assert(ctrl.fcSets > 0 && ctrl.fcConfirms > 0 && ctrl.transientErrors == 0);
+    assert(ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level] == 4320000u);
+    printf("PASS G14-GB2 SCMI FastChannel MMIO sets=%u confirms=%u transient=0 Prime=4320MHz\n", ctrl.fcSets, ctrl.fcConfirms);
+}
+
+void test_g14_gb2_perf_mode_and_floor_backoff() {
+    MockScmi m;
+    m.regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+    struct MockFc2 {
+        uint32_t getReg[2] = {1996800u, 1017600u};
+        uint32_t clampMin1 = 0u;
+        uint32_t setCnt[2] = {0u, 0u};
+    } fc;
+    auto fc_get = [](void *ctx, unsigned d) -> uint32_t {
+        return static_cast<MockFc2 *>(ctx)->getReg[d];
+    };
+    auto fc_set = [](void *ctx, unsigned d, uint32_t val) {
+        auto *f = static_cast<MockFc2 *>(ctx);
+        ++f->setCnt[d];
+        f->getReg[d] = (d == 1u && val < f->clampMin1) ? f->clampMin1 : val;
+    };
+    elden_cpufreq::Control ctrl = {};
+    scmi::Io io = {&m, mock_read32, mock_write32, mock_ring, mock_now, mock_pause, mock_allowed, 19200000ULL, 30, mock_allow_msg};
+    elden_cpufreq::Config cfg = {{3532800u, 4320000u}, false, true, true, true /* perfMode */};
+    assert(elden_cpufreq::initialize(&ctrl, io, cfg, true));
+    ctrl.fcCtx = &fc; ctrl.fcGet = fc_get; ctrl.fcSet = fc_set;
+    ctrl.fcActive[0] = ctrl.fcActive[1] = true;
+
+    // 1. Idle screen-on -> stays low (no battery/thermal burn at idle)
+    for (int i = 0; i < 6; ++i) {
+        m.t += cpufreq::ticks(19200000ULL, 10);
+        elden_cpufreq::Input in = {}; in.ready = true;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, 0u, 1000u};
+        elden_cpufreq::step(&ctrl, in);
+    }
+    assert(ctrl.perfFloor[0] == 0u && ctrl.perfFloor[1] == 0u);
+    printf("  idle kHz(perfFloor=0): %u / %u\n",
+           ctrl.governor.domain[0].khz[ctrl.governor.domain[0].level],
+           ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level]);
+    fflush(stdout);
+    assert(ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level] <= 4320000u);
+
+    // 2. Single 50%-busy window on CPU6 -> jumps straight to 4320 MHz ceiling!
+    for (int i = 0; i < 4; ++i) {
+        m.t += cpufreq::ticks(19200000ULL, 10);
+        elden_cpufreq::Input in = {}; in.ready = true;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, (c == 6) ? 600u : 0u, 1000u};
+        elden_cpufreq::step(&ctrl, in);
+    }
+    assert(ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level] == 4320000u);
+
+    // 3. 85 C passive thermal cap overrides perfMode!
+    for (int i = 0; i < 6; ++i) {
+        m.t += cpufreq::ticks(19200000ULL, 10);
+        elden_cpufreq::Input in = {}; in.ready = true;
+        in.thermalCapKhz[0] = 2745600u; in.thermalCapKhz[1] = 3072000u;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, 1000u, 1000u};
+        elden_cpufreq::step(&ctrl, in);
+    }
+    assert(ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level] <= 3072000u);
+
+    // 4. Firmware clamping NCC1 level=0->1 backs off nextSet[1] by 5000 ms (no 40 ms spin!)
+    fc.clampMin1 = 2400000u;
+    fc.getReg[1] = 2400000u;
+    ctrl.phase = elden_cpufreq::Confirming;
+    ctrl.pendingDomain = 1u; ctrl.pendingTarget = 0u; ctrl.pendingRestore = false;
+    ctrl.observed = 1u; ctrl.nextRead = m.t; ctrl.pendingDeadline = m.t;
+    m.t += cpufreq::ticks(19200000ULL, 10);
+    const uint64_t tBefore = m.t;
+    elden_cpufreq::Input inBack = {}; inBack.ready = true;
+    for (unsigned c = 0; c < 8; ++c) inBack.cpu[c] = {c < 6 ? 0u : 1u, 0u, 1000u};
+    elden_cpufreq::step(&ctrl, inBack);
+    assert(ctrl.phase == elden_cpufreq::Running);
+    assert(ctrl.nextSet[1] >= tBefore + cpufreq::ticks(19200000ULL, 5000));
+    printf("PASS G14-GB2 perfMode (idle<=orig, 1-win peak, 85C override) + NCC1 5s clamp backoff\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
+    test_g14_gb2_scmi_fastchannel();
+    test_g14_gb2_perf_mode_and_floor_backoff();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();

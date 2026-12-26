@@ -1132,13 +1132,17 @@ done:
         extern volatile uint32_t native_data_persist_state;
         unsigned mg_clean = 0;
         (void)PE_parse_boot_argn("elden-mg-clean", &mg_clean, sizeof(mg_clean));
-        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9) via /private/var/db/.elden_model_state
+        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9 <-> ipad13,4) via /private/var/db/.elden_model_state
          * and auto-invalidate com.apple.MobileGestalt.plist ONLY on actual state transitions. */
         char want_model[32] = "default";
         {
             char marg[32] = {};
-            if (PE_parse_boot_argn("elden-model", marg, sizeof(marg)) && strcmp(marg, "ipad8,9") == 0) {
-                memcpy(want_model, "ipad8,9", 8);
+            if (PE_parse_boot_argn("elden-model", marg, sizeof(marg))) {
+                if (strcmp(marg, "ipad8,9") == 0) {
+                    memcpy(want_model, "ipad8,9", 8);
+                } else if (strcmp(marg, "ipad13,4") == 0) {
+                    memcpy(want_model, "ipad13,4", 9);
+                }
             }
         }
         int model_changed = 0;
