@@ -1698,6 +1698,111 @@ static void handle_client(int cfd) {
         return;
     }
 
+    if (strcmp(target, "/cleanup-stale-gb6") == 0 && strcmp(method, "POST") == 0) {
+        static const char kBadUuid[] = "B14B332D-3554-48C1-ABA9-A01B227038EC";
+        static const char kBadRoot[] = "/private/var/containers/Bundle/Application/B14B332D-3554-48C1-ABA9-A01B227038EC";
+        static const char kBadExec[] = "/private/var/containers/Bundle/Application/B14B332D-3554-48C1-ABA9-A01B227038EC/Geekbench 6.app/Geekbench 6";
+        static const char kGoodExec[] = "/private/var/containers/Bundle/Application/3F2D72A9-27EE-4BA8-831E-0B3A68B90EA9/Geekbench 6.app/Geekbench 6";
+        static const long long kBadSize = 53251008LL;
+        static const long long kBadMtime = 1798120134LL;
+        static const long long kGoodSize = 52337088LL;
+        static const long long kGoodMtime = 1798176314LL;
+        char confirm[128] = {0};
+        get_query_param(query, "confirm", confirm, sizeof(confirm));
+        if (strcmp(confirm, kBadUuid) != 0) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"confirm uuid mismatch\"}\n");
+            close(cfd);
+            return;
+        }
+        struct stat gst, bst;
+        if (lstat(kGoodExec, &gst) != 0 || !S_ISREG(gst.st_mode) ||
+            (long long)gst.st_size != kGoodSize || (long long)gst.st_mtime != kGoodMtime) {
+            send_http_json(cfd, 409, "Conflict", "{\"ok\":false,\"error\":\"good container 3F2D72A9 check failed\"}\n");
+            close(cfd);
+            return;
+        }
+        if (lstat(kBadExec, &bst) != 0 || !S_ISREG(bst.st_mode) ||
+            (long long)bst.st_size != kBadSize || (long long)bst.st_mtime != kBadMtime) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                "{\"ok\":false,\"error\":\"stale container guard mismatch\",\"errno\":%d,\"size\":%lld,\"mtime\":%lld}\n",
+                errno, (long long)bst.st_size, (long long)bst.st_mtime);
+            send_http_json(cfd, 409, "Conflict", msg);
+            close(cfd);
+            return;
+        }
+        /* Strictly unlink/rmdir kBadRoot without following symlinks (iterative stack, depth <= 16). */
+        int files_rm = 0, dirs_rm = 0, failed = 0, last_err = 0;
+        typedef struct { char p[1024]; int post; int d; } RmItem;
+        RmItem *stk = (RmItem *)calloc(2048, sizeof(RmItem));
+        if (!stk) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        int sp = 0;
+        snprintf(stk[sp].p, sizeof(stk[sp].p), "%s", kBadRoot);
+        stk[sp].post = 0;
+        stk[sp].d = 0;
+        sp++;
+        while (sp > 0) {
+            RmItem cur = stk[--sp];
+            size_t rlen = strlen(kBadRoot);
+            if (strncmp(cur.p, kBadRoot, rlen) != 0 || (cur.p[rlen] != '\0' && cur.p[rlen] != '/') ||
+                strstr(cur.p, "/..") != NULL || cur.d > 16) {
+                failed++;
+                last_err = EPERM;
+                continue;
+            }
+            if (cur.post) {
+                if (rmdir(cur.p) == 0) dirs_rm++;
+                else { failed++; last_err = errno; }
+                continue;
+            }
+            struct stat st;
+            if (lstat(cur.p, &st) != 0) {
+                failed++;
+                last_err = errno;
+                continue;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                if (unlink(cur.p) == 0) files_rm++;
+                else { failed++; last_err = errno; }
+                continue;
+            }
+            if (sp >= 2047) { failed++; last_err = ENOMEM; continue; }
+            stk[sp] = cur;
+            stk[sp].post = 1;
+            sp++;
+            DIR *rd = opendir(cur.p);
+            if (!rd) { failed++; last_err = errno; continue; }
+            struct dirent *de;
+            while ((de = readdir(rd)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                if (sp >= 2047) { failed++; last_err = ENOMEM; break; }
+                int nw = snprintf(stk[sp].p, sizeof(stk[sp].p), "%s/%s", cur.p, de->d_name);
+                if (nw <= 0 || nw >= (int)sizeof(stk[sp].p)) { failed++; last_err = ENAMETOOLONG; break; }
+                stk[sp].post = 0;
+                stk[sp].d = cur.d + 1;
+                sp++;
+            }
+            closedir(rd);
+        }
+        free(stk);
+        int bad_gone = (lstat(kBadRoot, &bst) != 0 && errno == ENOENT) ? 1 : 0;
+        console_log("ELDEN_LANINSTALLD cleanup-stale-gb6 uuid=%s files=%d dirs=%d failed=%d last_err=%d gone=%d\n",
+            kBadUuid, files_rm, dirs_rm, failed, last_err, bad_gone);
+        char resp[384];
+        snprintf(resp, sizeof(resp),
+            "{\"ok\":%s,\"uuid\":\"%s\",\"files_removed\":%d,\"dirs_removed\":%d,\"failed\":%d,\"last_errno\":%d,\"gone\":%s}\n",
+            (failed == 0 && bad_gone) ? "true" : "false", kBadUuid,
+            files_rm, dirs_rm, failed, last_err, bad_gone ? "true" : "false");
+        send_http_json(cfd, (failed == 0 && bad_gone) ? 200 : 500,
+            (failed == 0 && bad_gone) ? "OK" : "Internal Server Error", resp);
+        close(cfd);
+        return;
+    }
+
     send_http_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"not found\"}\n");
     close(cfd);
 }

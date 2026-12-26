@@ -9,7 +9,11 @@ extern "C" int32_t arm64_icache_pipt_state __attribute__((weak_import));
 extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
 #define ELDEN_TSENS_SYM_ATTR __attribute__((weak_import))
 #include "EldenTsensSymbols.h"
+#include "MemlatPolicy.h"
+#include "Sm8750Rpmh.h"
 #undef ELDEN_TSENS_SYM_ATTR
+extern "C" int Sm8750RpmhWriteActive(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsigned n,
+    uint32_t wait_mask, Sm8750RpmhResult *result) __attribute__((weak_import));
 struct ScmiCl5Guard {
     ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(1); }
     ~ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(-1); }
@@ -26,6 +30,20 @@ static uint8_t govScTurbo = 0u;
 static uint32_t govMcCap1Khz = 3801600u;
 static uint32_t govScTurboGateMc = 85000u;
 static uint8_t govFastMode = 0u;
+static uint8_t govQuietMode = 0u;
+static uint8_t govMemlatMode = 0u;
+static uint32_t govMemlatIpm = 20000000u;
+static uint32_t govMemlatMs = 4u;
+static bool govMemlatRunning = false;
+static bool govMemlatOk[elden_memlat::kGroups];
+static uint32_t govMemlatHw[elden_memlat::kGroups];
+static uint8_t govCpuDdrMode = 0u;
+static uint32_t govCpuDdrIb = elden_memlat::kDdr4761Vote;
+static bool govCpuDdrActive = false;
+static uint32_t govBcmAddr[5];
+static uint8_t govBcmVcd[5];
+static Sm8750RpmhResult govRpmhResult;
+static uintptr_t govRpmhBase;
 static uint32_t govPrimeDwellMs = 240u;
 static uint64_t govThermalStepMs[2];
 static uint64_t govDampedRelStepMs;
@@ -118,9 +136,10 @@ static void governorDumpDrv2BcamsReadOnly(void) {
     const uint32_t ctrlOff = (major == 2u) ? 0x14u : 0x24u;
     const uint32_t msgOff = (major == 2u) ? 0x30u : 0x34u;
     const uint32_t stride = (major == 2u) ? 20u : 24u;
-    report("\nELDEN_DRV2_BCM magic=0x%x hw=0x%x SH0=0x%x(u=%u,w=%u,v=%u) SH1=0x%x(u=%u,w=%u,v=%u) MC0=0x%x(u=%u,w=%u,v=%u) ACV=0x%x CN0=0x%x\n",
+    for (unsigned k = 0; k < 5u; ++k) { govBcmAddr[k] = addrs[k]; govBcmVcd[k] = vcds[k]; }
+    report("\nELDEN_DRV2_BCM magic=0x%x hw=0x%x SH0=0x%x(u=%u,w=%u,v=%u) SH1=0x%x(u=%u,w=%u,v=%u) MC0=0x%x(u=%u,w=%u,v=%u) ACV=0x%x(v=%u) CN0=0x%x\n",
         magic, hw, addrs[0], units[0], widths[0], vcds[0], addrs[1], units[1], widths[1], vcds[1],
-        addrs[2], units[2], widths[2], vcds[2], addrs[3], addrs[4]);
+        addrs[2], units[2], widths[2], vcds[2], addrs[3], vcds[3], addrs[4]);
     for (unsigned slot = 0; slot < 3u; ++slot) {
         const uint32_t b = 0xD00u + slot * 0x2A0u;
         const uint32_t ctl = load(rsc + b + ctrlOff);
@@ -140,6 +159,50 @@ static void governorDumpDrv2BcamsReadOnly(void) {
     }
     unmap(rscWin);
     unmap(dbWin);
+}
+static uint32_t govRpmhRead(void *, uint32_t off) {
+    return load(govRpmhBase + off);
+}
+static void govRpmhWrite(void *, uint32_t off, uint32_t val) {
+    store(govRpmhBase + off, val);
+}
+static void govRpmhDelay(void *, unsigned us) {
+    if (us >= 1000u) { IOSleep(us / 1000u); return; }
+    const uint64_t hz = counterFrequency();
+    if (!hz) { IOSleep(1); return; }
+    const uint64_t start = counter(nullptr);
+    const uint64_t wait = (hz * (uint64_t)us) / 1000000ULL;
+    while (counter(nullptr) - start < wait) { __asm__ volatile("yield"); }
+}
+static int governorFull8ApplyCpuDdr(uint32_t mode, uint32_t ib) {
+    if (!&Sm8750RpmhWriteActive) {
+        report("\nELDEN_CPU_DDR mode=%u skipped: no Sm8750RpmhWriteActive\n", mode);
+        return -95;
+    }
+    uint32_t addrs[4] = {}, datas[4] = {}, waitMask = 0u;
+    const unsigned n = elden_memlat::packCpuDdrCmds(
+        mode, govBcmAddr[0], govBcmAddr[1], govBcmAddr[2], govBcmAddr[3],
+        govBcmVcd[0], govBcmVcd[1], govBcmVcd[2], ib, addrs, datas, &waitMask);
+    if (!n) {
+        report("\nELDEN_CPU_DDR mode=%u ib=0x%x invalid-addrs\n", mode, ib);
+        return -22;
+    }
+    Window rscWin = {};
+    if (!map(rscWin, 0x16520000ULL, 0x10000u)) {
+        report("\nELDEN_CPU_DDR mode=%u map-fail\n", mode);
+        return -12;
+    }
+    govRpmhBase = rscWin.address;
+    Sm8750RpmhCmd cmds[4] = {};
+    for (unsigned i = 0; i < n; ++i) { cmds[i].addr = addrs[i]; cmds[i].data = datas[i]; }
+    const Sm8750RpmhIo rio = { nullptr, govRpmhRead, govRpmhWrite, govRpmhDelay };
+    govRpmhResult = {};
+    const int rc = Sm8750RpmhWriteActive(&rio, cmds, n, waitMask, &govRpmhResult);
+    unmap(rscWin);
+    govRpmhBase = 0u;
+    report("\nELDEN_CPU_DDR mode=%u ib=0x%x rc=%d n=%u wait=0x%x tcs=%u st=0x%x step=%u\n",
+        mode, ib, rc, n, waitMask, govRpmhResult.tcs, govRpmhResult.status, govRpmhResult.step);
+    return rc;
 }
 static uint32_t governorFull8MeasureMhz(uint64_t hz) {
 #if defined(__aarch64__)
@@ -228,7 +291,162 @@ static bool governorFull8Message(void *ctx, uint32_t protocol, uint32_t message)
     /* Read-only SCMI FastChannel discovery (PROTOCOL_MESSAGE_ATTRIBUTES=0x2,
      * PERF_DESCRIBE_FASTCHANNEL=0xB) for SM8750P NCC0/NCC1 telemetry. */
     if (protocol == scmi::kPerf && (message == 2u || message == 0xBu)) return true;
+    /* Phase 4 (Track 4D): opt-in SCMI vendor protocol 0x80 ("MEMLAT"). */
+    if (protocol == elden_memlat::kProtoVendor) {
+        return elden_memlat::messageAllowed(govMemlatMode, protocol, message);
+    }
     return governorMessage(ctx, protocol, message);
+}
+static scmi::Result governorFull8MemlatCmd(scmi::Perf *perf, uint32_t msg, uint32_t param,
+                                           const uint32_t *buf, uint32_t n, uint32_t *value) {
+    uint32_t in[4u + 16u] = {};
+    if (n > 16u) n = 16u;
+    in[0] = 0u;
+    in[1] = elden_memlat::kAlgoWord0;
+    in[2] = elden_memlat::kAlgoWord1;
+    in[3] = param;
+    for (uint32_t i = 0u; i < n; ++i) in[4u + i] = buf[i];
+    uint32_t out[4] = {}, rxBytes = 0u;
+    scmi::Result r = scmi::transfer(&perf->channel, elden_memlat::kProtoVendor, msg,
+                                    in, 4u + n, out, 4u, &rxBytes);
+    if (value && scmi::ok(r) && rxBytes >= 4u) *value = out[0];
+    return r;
+}
+static void governorFull8MemlatVotes(scmi::Perf *perf, const char *when) {
+    if (!perf || !govMemlatRunning) return;
+    const elden_memlat::Group *groups = elden_memlat::sm8750Groups();
+    report("\nELDEN_MEMLAT votes %s:", when);
+    for (uint32_t g = 0u; g < elden_memlat::kGroups; ++g) {
+        if (!govMemlatOk[g]) continue;
+        report(" %s=", groups[g].name);
+        for (uint32_t m = 0u; m < groups[g].monCount; ++m) {
+            uint32_t req[3] = { govMemlatHw[g], m, 0u }, val = 0u;
+            scmi::Result r = governorFull8MemlatCmd(perf, elden_memlat::kMsgGetParam,
+                                                    elden_memlat::kParamGetCurFreq, req, 3u, &val);
+            if (scmi::ok(r)) {
+                report("%s%u", m ? "/" : "", (groups[g].maxVal > 1u) ? (val / 1000u) : val);
+            } else {
+                report("%s(%u/%d)", m ? "/" : "", (unsigned)r.error, r.status);
+            }
+        }
+    }
+    report("\n");
+}
+static void governorFull8ProbeAndStartMemlat(scmi::Perf *perf) {
+    govMemlatRunning = false;
+    for (uint32_t g = 0u; g < elden_memlat::kGroups; ++g) {
+        govMemlatOk[g] = false;
+        govMemlatHw[g] = 0u;
+    }
+    if (!perf || govMemlatMode == 0u) return;
+    uint32_t out[4] = {}, rxBytes = 0u;
+    scmi::Result rv = scmi::transfer(&perf->channel, elden_memlat::kProtoVendor,
+                                     elden_memlat::kMsgVersion, nullptr, 0u, out, 4u, &rxBytes);
+    const uint32_t ver = (scmi::ok(rv) && rxBytes >= 4u) ? out[0] : 0u;
+    uint32_t attr = 0u;
+    scmi::Result ra = scmi::ok(rv)
+        ? scmi::transfer(&perf->channel, elden_memlat::kProtoVendor,
+                         elden_memlat::kMsgAttributes, nullptr, 0u, &attr, 1u, &rxBytes)
+        : rv;
+    unsigned mOk[4] = {};
+    int32_t mSt[4] = {};
+    if (scmi::ok(rv)) {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t mid = elden_memlat::kMsgSetParam + i, mattr = 0u;
+            scmi::Result rm = scmi::transfer(&perf->channel, elden_memlat::kProtoVendor,
+                                             elden_memlat::kMsgMsgAttributes, &mid, 1u, &mattr, 1u, &rxBytes);
+            mOk[i] = scmi::ok(rm) ? 1u : 0u;
+            mSt[i] = rm.status;
+        }
+    }
+    report("\nELDEN_MEMLAT probe mode=%u ver_err=%u/%d ver=0x%x attr_err=%u/%d attr=0x%x msg_ok=%u/%u/%u/%u st=%d/%d/%d/%d\n",
+        (unsigned)govMemlatMode, (unsigned)rv.error, rv.status, ver,
+        (unsigned)ra.error, ra.status, attr,
+        mOk[0], mOk[1], mOk[2], mOk[3], mSt[0], mSt[1], mSt[2], mSt[3]);
+    if (govMemlatMode != 1u || !scmi::ok(rv) || !mOk[0] || !mOk[2]) return;
+    /* Configure "MEMLAT" with SM8750 sun tables from hakios_dada_cpu.c. */
+    uint32_t buf[16] = {};
+    buf[0] = 5u; buf[1] = elden_memlat::kEvNone;
+    buf[2] = 2u; buf[3] = 0u;
+    buf[4] = buf[5] = buf[6] = elden_memlat::kEvNone;
+    scmi::Result rc = governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                             elden_memlat::kParamSetCommonEvMap, buf, 7u, nullptr);
+    report("\nELDEN_MEMLAT COMMON_EV_MAP err=%u/%d\n", (unsigned)rc.error, rc.status);
+    if (!scmi::ok(rc)) return;
+    const elden_memlat::Group *groups = elden_memlat::sm8750Groups();
+    uint32_t okGroups = 0u;
+    for (uint32_t g = 0u; g < elden_memlat::kGroups; ++g) {
+        const elden_memlat::Group &grp = groups[g];
+        uint32_t hw = grp.hwType;
+        scmi::Result rs = {};
+        for (;;) {
+            for (unsigned i = 0u; i < 9u; ++i) buf[i] = 0u;
+            buf[0] = 0xffu;
+            buf[1] = hw;
+            rs = governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                        elden_memlat::kParamSetMemGroup, buf, 9u, nullptr);
+            if (!scmi::ok(rs) && g == 2u && hw == 2u) { hw = 3u; continue; }
+            break;
+        }
+        report("\nELDEN_MEMLAT SET_MEM_GROUP %s hw=%u err=%u/%d\n",
+            grp.name, hw, (unsigned)rs.error, rs.status);
+        if (!scmi::ok(rs)) continue;
+        for (unsigned i = 0u; i < 7u; ++i) buf[i] = 0u;
+        buf[0] = 3u; buf[1] = hw; buf[2] = grp.missEv;
+        buf[3] = elden_memlat::kEvNone; buf[4] = elden_memlat::kEvNone;
+        scmi::Result rg = governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                                 elden_memlat::kParamSetGrpEvMap, buf, 7u, nullptr);
+        report("\nELDEN_MEMLAT GRP_EV_MAP %s err=%u/%d\n", grp.name, (unsigned)rg.error, rg.status);
+        if (!scmi::ok(rg)) continue;
+        govMemlatHw[g] = hw;
+        govMemlatOk[g] = true;
+        ++okGroups;
+        for (uint32_t m = 0u; m < grp.monCount; ++m) {
+            const elden_memlat::Mon &mon = grp.mon[m];
+            buf[0] = mon.cpus; buf[1] = hw; buf[2] = mon.compute; buf[3] = m;
+            for (unsigned w = 0u; w < 5u; ++w) buf[4u + w] = elden_memlat::packNameWord(mon.name, w);
+            scmi::Result rm = governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                                     elden_memlat::kParamSetMonitor, buf, 9u, nullptr);
+            if (!scmi::ok(rm)) {
+                report("\nELDEN_MEMLAT SET_MONITOR %s.%s err=%u/%d\n",
+                    grp.name, mon.name, (unsigned)rm.error, rm.status);
+                continue;
+            }
+            buf[0] = hw; buf[1] = m; buf[2] = mon.compute ? 0u : govMemlatIpm;
+            (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                         elden_memlat::kParamIpmCeil, buf, 3u, nullptr);
+            const unsigned mapWords = elden_memlat::packMonFreqMap(hw, m, mon, grp.maxVal > 1u, buf);
+            if (mapWords) {
+                (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                             elden_memlat::kParamMonFreqMap, buf, mapWords, nullptr);
+            }
+            buf[0] = hw; buf[1] = m; buf[2] = grp.minVal;
+            (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                         elden_memlat::kParamSetMinFreq, buf, 3u, nullptr);
+            buf[2] = grp.maxVal;
+            (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                         elden_memlat::kParamSetMaxFreq, buf, 3u, nullptr);
+        }
+    }
+    if (!okGroups) {
+        report("\nELDEN_MEMLAT no groups accepted; not started\n");
+        return;
+    }
+    uint32_t sms = govMemlatMs, method = 1u;
+    (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                 elden_memlat::kParamSampleMs, &sms, 1u, nullptr);
+    (void)governorFull8MemlatCmd(perf, elden_memlat::kMsgSetParam,
+                                 elden_memlat::kParamEffectiveFreq, &method, 1u, nullptr);
+    scmi::Result rs = governorFull8MemlatCmd(perf, elden_memlat::kMsgStartActivity,
+                                             elden_memlat::kParamStartTimer, nullptr, 0u, nullptr);
+    govMemlatRunning = scmi::ok(rs);
+    report("\nELDEN_MEMLAT START_TIMER err=%u/%d groups=%u/%u ms=%u ipm=%u active=%u\n",
+        (unsigned)rs.error, rs.status, okGroups, elden_memlat::kGroups,
+        govMemlatMs, govMemlatIpm, govMemlatRunning ? 1u : 0u);
+    if (govMemlatRunning) {
+        IOSleep(1000);
+        governorFull8MemlatVotes(perf, "1s");
+    }
 }
 static void governorFull8ProbeFastChannels(scmi::Perf *perf, const uint32_t origIdx[2], bool enableMmio) {
     if (!perf) return;
@@ -440,9 +658,9 @@ static void governorFull8Worker(void) {
         unsigned silSmoothArg = 0u;
         PE_parse_boot_argn("elden-silver-smooth", &silSmoothArg, sizeof(silSmoothArg));
         govSilverSmooth = (silSmoothArg != 0u) ? 1u : 0u;
-        unsigned dwellArg = 240u;
+        unsigned dwellArg = 60u;
         PE_parse_boot_argn("elden-prime-dwell-ms", &dwellArg, sizeof(dwellArg));
-        govPrimeDwellMs = (dwellArg <= 2000u) ? dwellArg : 240u;
+        govPrimeDwellMs = (dwellArg <= 2000u) ? dwellArg : 60u;
         unsigned dampedArg = 0u;
         PE_parse_boot_argn("elden-prime-damped", &dampedArg, sizeof(dampedArg));
         govPrimeDamped = (dampedArg != 0u) ? 1u : 0u;
@@ -461,6 +679,24 @@ static void governorFull8Worker(void) {
         unsigned fastArg = 0u;
         PE_parse_boot_argn("elden-gov-fast", &fastArg, sizeof(fastArg));
         govFastMode = (fastArg != 0u) ? 1u : 0u;
+        unsigned quietArg = 0u;
+        PE_parse_boot_argn("elden-gov-quiet", &quietArg, sizeof(quietArg));
+        govQuietMode = (quietArg <= 2u) ? (uint8_t)quietArg : 0u;
+        unsigned mlArg = 0u;
+        PE_parse_boot_argn("elden-memlat", &mlArg, sizeof(mlArg));
+        govMemlatMode = (mlArg <= 2u) ? (uint8_t)mlArg : 0u;
+        unsigned mlIpm = 20000000u, mlMs = 4u;
+        PE_parse_boot_argn("elden-memlat-ipm", &mlIpm, sizeof(mlIpm));
+        PE_parse_boot_argn("elden-memlat-ms", &mlMs, sizeof(mlMs));
+        govMemlatIpm = mlIpm ? mlIpm : 20000000u;
+        govMemlatMs = (mlMs >= 1u && mlMs <= 100u) ? mlMs : 4u;
+        govMemlatRunning = false;
+        unsigned ddrModeArg = 0u, ddrIbArg = elden_memlat::kDdr4761Vote;
+        PE_parse_boot_argn("elden-cpu-ddr", &ddrModeArg, sizeof(ddrModeArg));
+        PE_parse_boot_argn("elden-cpu-ddr-ib", &ddrIbArg, sizeof(ddrIbArg));
+        govCpuDdrMode = (ddrModeArg <= 2u) ? (uint8_t)ddrModeArg : 0u;
+        govCpuDdrIb = elden_memlat::cpuDdrIbValid(ddrIbArg) ? ddrIbArg : elden_memlat::kDdr4761Vote;
+        govCpuDdrActive = false;
         govThermalStepMs[0] = govThermalStepMs[1] = 0ULL;
         govDampedRelStepMs = 0ULL;
         govDampedPrevMc = 0;
@@ -474,9 +710,10 @@ static void governorFull8Worker(void) {
         unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;
         PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
         PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
-        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u dwell_ms=%u cap1=%u\n",
+        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u quiet=%u memlat=%u dwell_ms=%u cap1=%u\n",
             (unsigned)govScTurbo, govMcCap1Khz, govScTurboGateMc / 1000u,
-            (unsigned)govPrimeDamped, govDampedRelMs, (unsigned)govFastMode, govPrimeDwellMs, cap1Khz);
+            (unsigned)govPrimeDamped, govDampedRelMs, (unsigned)govFastMode,
+            (unsigned)govQuietMode, (unsigned)govMemlatMode, govPrimeDwellMs, cap1Khz);
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
@@ -500,6 +737,14 @@ static void governorFull8Worker(void) {
                 report("\nELDEN_CPU_GOV mode=4 domain=%u name=%s levels=%u orig=%u(%u) cap=%u(%u) sustained=%u\n",
                     d, dom.name, dom.count, governorControl.original[d], origKhz,
                     governorControl.ceiling[d], ceilKhz, dom.sustainedKhz);
+                if (d == 1u) {
+                    const unsigned startLvl = (dom.count > 6u) ? (dom.count - 6u) : 0u;
+                    for (unsigned li = startLvl; li < dom.count; ++li) {
+                        report("\nELDEN_CPU_GOV mode=4 ncc1-opp idx=%u val=0x%x perf=%u khz=%u lat=%u\n",
+                            li, dom.levels[li].value, dom.levels[li].perf,
+                            dom.levels[li].khz, (unsigned)dom.levels[li].latencyUs);
+                    }
+                }
             }
             {
                 ScmiCl5Guard scmiGuard;
@@ -513,6 +758,12 @@ static void governorFull8Worker(void) {
                     governorControl.fcActive[0] = govFcReady[0];
                     governorControl.fcActive[1] = govFcReady[1];
                 }
+                if (govMemlatMode != 0u) {
+                    governorFull8ProbeAndStartMemlat(&governorControl.perf);
+                }
+            }
+            if (govCpuDdrMode == 1u || govCpuDdrMode == 2u) {
+                govCpuDdrActive = (governorFull8ApplyCpuDdr(govCpuDdrMode, govCpuDdrIb) == 0);
             }
         }
         governorFull8Report(initialized ? "active" : "refused", started, hz);
@@ -599,10 +850,32 @@ static void governorFull8Worker(void) {
                     reportedLoweredCap = true;
                     governorFull8Report("screenoff-capped", started, hz);
                 }
-                if (at - printed >= 5 * hz) {
-                    govLastProbeCpu = governorFull8CurrentCpu();
-                    govLastProbeMhz = governorFull8MeasureMhz(hz);
+                const uint64_t reportEverySec = (govQuietMode >= 2u) ? 30ULL : ((govQuietMode == 1u) ? 15ULL : 5ULL);
+                if (at - printed >= reportEverySec * hz) {
+                    if (govQuietMode == 0u) {
+                        govLastProbeCpu = governorFull8CurrentCpu();
+                        govLastProbeMhz = governorFull8MeasureMhz(hz);
+                    } else {
+                        govLastProbeCpu = 0u;
+                        govLastProbeMhz = 0u;
+                    }
                     governorFull8Report("running", started, hz);
+                    if (govQuietMode == 0u && govLastProbeCpu >= 6u) {
+                        ScmiCl5Guard scmiGuard;
+                        const uint32_t fc1 = govFcReady[1] ? governorFull8FcGet(nullptr, 1u) : 0xffffffffu;
+                        uint32_t mb1 = 0xffffffffu, mbBytes = 0u;
+                        uint32_t dom1 = 1u;
+                        scmi::Result gr = scmi::transfer(&governorControl.perf.channel, scmi::kPerf,
+                                                         scmi::kLevelGet, &dom1, 1u, &mb1, 1u, &mbBytes);
+                        report("\nELDEN_CPU_GOV mode=4 ncc1-readback pc=%u pm=%u req_lv=%u fc_get=0x%x mb_err=%u/%d mb_get=0x%x\n",
+                            govLastProbeCpu, govLastProbeMhz,
+                            governorControl.governor.domain[1].level,
+                            fc1, (unsigned)gr.error, gr.status, mb1);
+                    }
+                    if (govMemlatRunning && govQuietMode == 0u) {
+                        ScmiCl5Guard scmiGuard;
+                        governorFull8MemlatVotes(&governorControl.perf, "run");
+                    }
                     printed = at;
                 }
             }
@@ -612,6 +885,10 @@ static void governorFull8Worker(void) {
     }
 release:
     {
+        if (govCpuDdrActive) {
+            (void)governorFull8ApplyCpuDdr(3u, 1u);
+            govCpuDdrActive = false;
+        }
         bool free = clean && (!governorControl.perf.channel.transfers || (shared.address && (read(nullptr, scmi::kChannelStatus) & scmi::kChannelFree)));
         clean = clean && free;
         if (clean) {

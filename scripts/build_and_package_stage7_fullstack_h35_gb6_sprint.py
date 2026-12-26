@@ -57,6 +57,8 @@ _P.add_argument('--metal-bin', default='')
 _P.add_argument('--metal-cr', default='')
 _P.add_argument('--metal-summary', default='')
 _P.add_argument('--include-ci', action='store_true')
+_P.add_argument('--wave42-arm-init', action='store_true')
+_P.add_argument('--wave42-inner-sh', action='store_true')
 _ARGS = _P.parse_args()
 WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h35-gb6-sprint-' + _ARGS.tag)
 H18E_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h18e-110g')
@@ -92,9 +94,9 @@ W51S35_SUMMARY = pathlib.Path(_ARGS.metal_summary) if _ARGS.metal_summary else (
 APPREGD_BIN = H35C_OUT / 'appregd/elden-appregd'
 APPREGD_EXPECTED_SHA256 = '3a372ad2c79199053192ef10d2e36f5a5a15117de386f944fa0446a6f27f19fc'
 APPREGD_EXPECTED_CDHASH_HEX = 'cb82e489369176932f6a1c67b5a1cb9da7e9f4e1'
-LANINSTALLD_BIN = OUT / 'landiagd/elden-laninstalld'
-LANINSTALLD_EXPECTED_SHA256 = '2dbed85aada754f932c2be341300ff6e9df62215fc2a92baa06c34b690475e87'
-LANINSTALLD_EXPECTED_CDHASH_HEX = 'a5e32ef5bef1b43b2c1cd33cec90e9f5e68c4101'
+LANINSTALLD_BIN = OUT / 'landiagd/elden-laninstalld-p4'
+LANINSTALLD_EXPECTED_SHA256 = '82553fb7a6503eeac66b7256421988c9a7e1eb0e4a36c74b8103d0d709de6708'
+LANINSTALLD_EXPECTED_CDHASH_HEX = '9c392bed4386b1ec2611cc1df6c1d529744946dc'
 OLD_LANINSTALLD_CDHASH = bytes.fromhex('9a1de7a1cec1ad1770a774cb720f8faa59c08408')
 LAUNCHD_SIGN_IDENT = 'org.unixnu.elden.p2.wireless.launchd-cache'
 LANINSTALLD_JOB_KEY = '/System/Library/LaunchDaemons/org.unixnu.elden.laninstalld.plist'
@@ -162,7 +164,7 @@ for _at in (b'com.apple.private.security.no-sandbox', b'com.apple.private.securi
     assert _at in appregd_bytes, f'H35c FATAL: missing {_at!r} in elden-appregd'
 laninstalld_bytes = LANINSTALLD_BIN.read_bytes()
 assert hashlib.sha256(laninstalld_bytes).hexdigest() == LANINSTALLD_EXPECTED_SHA256
-for _lt in (b'/app-data', b'/gpu-diag', b'/dcim', b'/launch', b'/unlock', b'/tap', b'/swipe', b'/screen', b'/proc', b'/apps', b'/sysinfo', b'ELDEN_LANINSTALLD ready'):
+for _lt in (b'/app-data', b'/gpu-diag', b'/dcim', b'/launch', b'/unlock', b'/tap', b'/swipe', b'/screen', b'/proc', b'/apps', b'/sysinfo', b'/cleanup-stale-gb6', b'ELDEN_LANINSTALLD ready'):
     assert _lt in laninstalld_bytes, f'H35c FATAL: missing {_lt!r} in elden-laninstalld'
 assert b'FairPlay' not in laninstalld_bytes and b'fairplay' not in laninstalld_bytes, 'G14-R6 FATAL: FairPlay token leaked into mainline elden-laninstalld!'
 bench_bytes = BENCH_BIN.read_bytes()
@@ -176,6 +178,7 @@ assert len(vpu35_bytes) == 2392776 and hashlib.sha256(vpu35_bytes).hexdigest() =
 for req in (
     W51S35_BIN, W51S35_CR, APPREGD_BIN, LANINSTALLD_BIN, BENCH_BIN, H28B_IMG, H28B_BENCH_IMG, VPU35_FW, W3_WAKE_AR,
     MAIN_REPO / 'drivers/EldenCpuPower/GovernorControl.h',
+    MAIN_REPO / 'drivers/EldenCpuPower/MemlatPolicy.h',
     MAIN_REPO / 'drivers/EldenCpuPower/RuntimeFull8Core.inc',
     MAIN_REPO / 'patches/xnu/EldenSchedClutchPolicy.h',
     MAIN_REPO / 'drivers/EldenThermal/EldenTsensSymbols.h',
@@ -779,6 +782,171 @@ assert _sc_src.count('pending_delta / interactivity_delta') == 3, 'G14-M1a FATAL
 _pm_src = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/pmap.c').read_text('utf-8')
 assert 'BATCH_SIZE = 128u' in _pm_src, 'G14-M1c FATAL: h20 pmap.c 128-leaf batching missing!'
 print('[PASS] 1e-pre G14-M1a (sched_clutch.o wave30s2) & G14-M1c (pmap.o h20 128-leaf) verified intact', flush=True)
+
+# 1e-cpuid. Goal 14 Phase 4 (Track 4C): rebuild cpuid.o (Job 288) on top of wave30s2 cpuid.c
+#           (preserving FEAT_CCIDX!) with opt-in elden-cpufamily=1 -> CPUFAMILY_ARM_VORTEX_TEMPEST.
+cpuid_p4_dir = WORK / 'xnu_cpuid_p4'
+cpuid_p4_dir.mkdir()
+_cpuid_src_path = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/cpuid.c')
+_cpuid_src = _cpuid_src_path.read_text('utf-8')
+assert 'FEAT_CCIDX' in _cpuid_src, 'Phase 4 FATAL: wave30s2 cpuid.c missing FEAT_CCIDX!'
+_cpuid_src = rep_once(
+    _cpuid_src,
+    '\tdefault:\n\t\tcpufamily = CPUFAMILY_UNKNOWN;\n\t\tbreak;\n\t}\n\n\treturn cpufamily;',
+    '\tdefault:\n'
+    '\t\t/* Goal 14 Phase 4 (Track 4C, opt-in): elden-cpufamily=1 exposes\n'
+    '\t\t * CPUFAMILY_ARM_VORTEX_TEMPEST (0x07d34b9f, A12 ARMv8.3, non-AMX)\n'
+    '\t\t * on Qualcomm Oryon (MIDR implementor 0x51). Default 0 = unchanged. */\n'
+    '\t\tif (cpuid_info()->arm_info.arm_implementor == 0x51u) {\n'
+    '\t\t\tuint32_t elden_cf_arg = 0u;\n'
+    '\t\t\t(void)PE_parse_boot_argn("elden-cpufamily", &elden_cf_arg, sizeof(elden_cf_arg));\n'
+    '\t\t\tcpufamily = (elden_cf_arg == 1u) ? (int)CPUFAMILY_ARM_VORTEX_TEMPEST : (int)CPUFAMILY_UNKNOWN;\n'
+    '\t\t} else {\n'
+    '\t\t\tcpufamily = CPUFAMILY_UNKNOWN;\n'
+    '\t\t}\n'
+    '\t\tbreak;\n\t}\n\n\treturn cpufamily;',
+    'cpuid.c Phase 4 Track 4C elden-cpufamily=1',
+)
+cpuid_p4_c = cpuid_p4_dir / 'cpuid.c'
+cpuid_p4_c.write_text(_cpuid_src, encoding='utf-8')
+j288 = dict(xres['288'])
+j288['command'] = strip_ubsan_and_fp(list(xres['288']['command']))
+xres_h30['288'] = j288
+cpuid_p4_obj = WORK / 'cpuid_p4.o'
+compile_xnu_job(
+    xres_h30, '288', cpuid_p4_obj, WORK, 'compile-cpuid-p4', env,
+    replacements_by_basename={'cpuid.c': str(cpuid_p4_c)},
+    cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+)
+assert_zero_fp_simd_obj(cpuid_p4_obj, 'cpuid_p4.o')
+assert mod_init_size(cpuid_p4_obj) == 0
+assert b'elden-cpufamily' in cpuid_p4_obj.read_bytes(), 'Phase 4 FATAL: elden-cpufamily missing in cpuid_p4.o!'
+assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(cpuid_p4_obj)], text=True)
+print(f'[PASS] 1e-cpuid cpuid_p4.o rebuilt (FEAT_CCIDX kept + elden-cpufamily=1 opt-in, 0 FP/SIMD, {cpuid_p4_obj.stat().st_size} B)', flush=True)
+
+# 1e-wave42. Goal 14 Phase 4 Wave 4.2 (strictly opt-in via --wave42-arm-init / --wave42-inner-sh):
+#   - Track 4A.4b: arm_init.c (Job 292) arm_init_idle_cpu() flush_mmu_tlb() -> flush_core_tlb()
+#   - Track 4A.3:  TCR_EL1 SH0=3/SH1=3 + SH_OUTER_MEMORY=3 across pmap.o (266), pmap_data.o (268),
+#                  cpu.o (286), arm_vm_init.o (293), locore.o (298)
+wave42_arm_init_obj = None
+wave42_inner_sh_objs = {}
+if _ARGS.wave42_arm_init or _ARGS.wave42_inner_sh:
+    sys.path.insert(0, str(MAIN_REPO / 'tools'))
+    from mem13p8g_outside_patch import BOOTSTRAP_PAGES_12G, derive_outside
+    from build_and_package_stage7_fullstack_12p998g_m2v_new_wave19_earlywdt_handoff import ARM_VM_INIT_WDT_HELPERS_WAVE19
+    w42_dir = WORK / 'xnu_wave42'
+    w42_dir.mkdir()
+    w42_src = w42_dir / 'src'
+    w42_src.mkdir()
+    w42_ov_base = json.loads(pathlib.Path(xres['266']['command'][xres['266']['command'].index('-ivfsoverlay') + 1]).read_text('utf-8'))
+    def _w42_orig_for(suffix):
+        paths = sorted({e['external-contents'] for e in w42_ov_base['roots'] if e['name'].endswith(suffix)})
+        assert paths, f'w42 missing overlay entry for {suffix}'
+        return pathlib.Path(paths[0])
+
+    if _ARGS.wave42_arm_init:
+        _ai_base = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/arm_init.c').read_text('utf-8')
+        _ai_new = rep_once(
+            _ai_base,
+            '\tpmap_clear_user_ttb();\n\tflush_mmu_tlb();\n\t/* Enable asynchronous exceptions */',
+            '\tpmap_clear_user_ttb();\n\tflush_core_tlb();\n\t/* Enable asynchronous exceptions */',
+            'arm_init.c arm_init_idle_cpu flush_core_tlb',
+        )
+        _ai_c = w42_src / 'arm_init.c'
+        _ai_c.write_text(_ai_new, encoding='utf-8')
+        j292 = dict(xres['292'])
+        j292['command'] = strip_ubsan_and_fp(list(xres['292']['command']))
+        _i292 = j292['command'].index('-o')
+        j292['command'] = j292['command'][:_i292] + ['-target-feature', '+tlb-rmi'] + j292['command'][_i292:]
+        xres_h30['292'] = j292
+        wave42_arm_init_obj = w42_dir / 'arm_init_p4.o'
+        compile_xnu_job(
+            xres_h30, '292', wave42_arm_init_obj, w42_dir, 'compile-arm_init-p4', env,
+            replacements_by_suffix={
+                '/arm/arm_init.c': str(_ai_c),
+                '/arm/caches_internal.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/caches_internal.h',
+                '/pexpert/arm64/BCM2837.h': '/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/BCM2837.h',
+                '/arm/pmap/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/pmap.h',
+                '/osfmk/vm/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/vm_pmap.h',
+                '/arm/pmap/pmap_data.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/pmap_data.h',
+            },
+            cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+        )
+        assert_zero_fp_simd_obj(wave42_arm_init_obj, 'arm_init_p4.o')
+        assert mod_init_size(wave42_arm_init_obj) == 0
+        assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(wave42_arm_init_obj)], text=True)
+        print(f'[PASS] 1e-w42 arm_init_p4.o rebuilt (flush_core_tlb in arm_init_idle_cpu, 0 FP/SIMD, {wave42_arm_init_obj.stat().st_size} B)', flush=True)
+
+    if _ARGS.wave42_inner_sh:
+        _pr_base = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/proc_reg.h').read_text('utf-8')
+        _pr_new = rep_once(_pr_base, '(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |', '(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |', 'proc_reg.h TCR_SH0_INNER')
+        _pr_new = rep_once(_pr_new, '\t TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK |', '\t TCR_SH1_INNER | TCR_ORGN1_WRITEBACK |', 'proc_reg.h TCR_SH1_INNER')
+        _pr_new = rep_once(_pr_new, '#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */', '#define SH_OUTER_MEMORY 0x3 /* Normal memory Inner shareable (Phase 4 Track 4A.3) */', 'proc_reg.h SH_OUTER_MEMORY=0x3')
+        _pr_h = w42_src / 'proc_reg.h'
+        _pr_h.write_text(_pr_new, encoding='utf-8')
+
+        _pmap_data_c = w42_src / 'pmap_data.c'
+        _pmap_data_c.write_bytes(derive_outside('pmap_data.c', _w42_orig_for('/arm/pmap/pmap_data.c').read_bytes(), BOOTSTRAP_PAGES_12G))
+
+        _avm_txt = derive_outside('arm_vm_init.c', _w42_orig_for('/arm64/arm_vm_init.c').read_bytes(), BOOTSTRAP_PAGES_12G).decode('utf-8', 'surrogateescape')
+        _avm_txt = rep_once(_avm_txt, '#include <kern/misc_protos.h>\n', '#include <kern/misc_protos.h>\n#include <kern/startup.h>\n#include <kern/thread_call.h>\n#include <kern/clock.h>\nextern void elden_early_wdt_pet_now(void);\n', 'arm_vm_init w42 includes')
+        _avm_txt = rep_once(_avm_txt, '\tpatch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);\n\tenable_preemption();\n}\n', '\tpatch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);\n\telden_early_wdt_pet_now();\n\tenable_preemption();\n}\n', 'arm_vm_init w42 pet')
+        _avm_txt = rep_once(_avm_txt, 'bool\nkernel_text_contains(vm_offset_t addr)\n', ARM_VM_INIT_WDT_HELPERS_WAVE19 + '\nbool\nkernel_text_contains(vm_offset_t addr)\n', 'arm_vm_init w42 helpers')
+        _avm_c = w42_src / 'arm_vm_init.c'
+        _avm_c.write_text(_avm_txt, encoding='utf-8', errors='surrogateescape')
+
+        _w42_hdr_repl = {
+            '/osfmk/arm64/proc_reg.h': str(_pr_h),
+            '/arm/caches_internal.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/caches_internal.h',
+            '/pexpert/arm64/BCM2837.h': '/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/BCM2837.h',
+            '/arm/pmap/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/pmap.h',
+            '/osfmk/vm/pmap.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/vm_pmap.h',
+            '/arm/pmap/pmap_data.h': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s2-hotpath-debug/xnu_wave30s2/source/pmap_data.h',
+            '/arm/pmap/pmap.c': '/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/pmap.c',
+            '/arm/pmap/pmap_data.c': str(_pmap_data_c),
+            '/osfmk/arm64/cpu.c': '/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/source/cpu.c',
+            '/arm64/arm_vm_init.c': str(_avm_c),
+        }
+        for _jid, _nm in (('266', 'pmap'), ('268', 'pmap_data'), ('286', 'cpu'), ('293', 'arm_vm_init')):
+            _jr = dict(xres[_jid])
+            _jr['command'] = strip_ubsan_and_fp(list(xres[_jid]['command']))
+            _io = _jr['command'].index('-o')
+            _jr['command'] = _jr['command'][:_io] + ['-target-feature', '+tlb-rmi'] + _jr['command'][_io:]
+            xres_h30[_jid] = _jr
+            _obj = w42_dir / f'{_nm}_ish.o'
+            compile_xnu_job(
+                xres_h30, _jid, _obj, w42_dir, f'compile-{_nm}-ish', env,
+                replacements_by_suffix=_w42_hdr_repl,
+                cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT',
+            )
+            assert_zero_fp_simd_obj(_obj, f'{_nm}_ish.o')
+            assert mod_init_size(_obj) == 0, f'{_nm}_ish.o unexpected mod_init'
+            assert '___ubsan' not in subprocess.check_output([str(LLVM_NM), '-u', str(_obj)], text=True), f'{_nm}_ish.o UBSan leak'
+            wave42_inner_sh_objs[f'/{_nm}.o'] = _obj
+            print(f'[PASS] 1e-w42 {_nm}_ish.o rebuilt (SH0/SH1/SH_OUTER_MEMORY=3, 0 FP/SIMD, {_obj.stat().st_size} B)', flush=True)
+
+        # Assemble locore.s (298) with Inner Shareable proc_reg.h + h20 BCM2837.h + HAS_16BIT_ASID=1
+        _asm_inc = w42_dir / 'asm_inc'
+        (_asm_inc / 'arm64').mkdir(parents=True)
+        (_asm_inc / 'pexpert/arm64').mkdir(parents=True)
+        shutil.copy2(_pr_h, _asm_inc / 'arm64/proc_reg.h')
+        shutil.copy2('/root/elden-r86-work/stage7-fullstack-h20-110g/xnu_h20/source/BCM2837.h', _asm_inc / 'pexpert/arm64/BCM2837.h')
+        _loc_obj = w42_dir / 'locore_ish.o'
+        _cmd298 = list(xres['298']['command'])
+        _cmd298[_cmd298.index('-o') + 1] = str(_loc_obj)
+        _cmd298 = [_cmd298[0], '-DHAS_16BIT_ASID=1', '-I', str(_asm_inc), *MACRO_PREFIX_FLAGS] + _cmd298[1:]
+        run(_cmd298, 'compile-locore-ish', w42_dir, cwd=XNU_DEV_BASE / 'osfmk/DEVELOPMENT', env=env)
+        # Stock locore.s saves/restores user q0..q31 in exception vectors; verify zero new FP/SIMD vs wave30s1/locore.o.
+        _loc_ref = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave30s1-kernel-hygiene/xnu_wave30s1/locore.o')
+        _fp_re = re.compile(r'\b[qv]\d+\b|\bfmov\b|\bfadd\b|\bfmul\b')
+        _dis_new = subprocess.check_output([str(LLVM_BIN / 'llvm-objdump'), '-d', str(_loc_obj)], text=True)
+        _dis_ref = subprocess.check_output([str(LLVM_BIN / 'llvm-objdump'), '-d', str(_loc_ref)], text=True)
+        _c_new = len(_fp_re.findall(_dis_new))
+        _c_ref = len(_fp_re.findall(_dis_ref))
+        assert _c_new == _c_ref, f'locore_ish.o FP/SIMD diff vs wave30s1/locore.o: {_c_new} != {_c_ref}'
+        assert mod_init_size(_loc_obj) == 0
+        wave42_inner_sh_objs['/locore.o'] = _loc_obj
+        print(f'[PASS] 1e-w42 locore_ish.o assembled (SH0/SH1=3, 0 new FP/SIMD ({_c_new}=={_c_ref}), {_loc_obj.stat().st_size} B)', flush=True)
 
 g14_xnu_dir = WORK / 'xnu_g14'
 g14_xnu_dir.mkdir()
@@ -3840,6 +4008,7 @@ W45S1_CPUPOWER = pathlib.Path('/root/elden-r86-work/stage7-fullstack-wave45s1/ke
 cpupower_dir = WORK / 'cpupower'
 shutil.copytree(W45S1_CPUPOWER, cpupower_dir)
 shutil.copy2(MAIN_REPO / 'drivers/EldenCpuPower/GovernorControl.h', cpupower_dir / 'GovernorControl.h')
+shutil.copy2(MAIN_REPO / 'drivers/EldenCpuPower/MemlatPolicy.h', cpupower_dir / 'MemlatPolicy.h')
 cps_cpp = cpupower_dir / 'CpuPerfSurvey.cpp'
 cps_txt = cps_cpp.read_text('utf-8')
 gov_start = cps_txt.index('/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n/* Continuous 8-core SM8750 SCMI load-aware DVFS governor')
@@ -3871,6 +4040,7 @@ cps_cmd = cps_cmd[:ins_cp] + [
     '-I', str(cpupower_dir),
     '-I', str(MAIN_REPO / 'drivers/EldenCpuPower'),
     '-I', str(MAIN_REPO / 'drivers/EldenThermal'),
+    '-I', str(MAIN_REPO / 'drivers/EldenGpu/upstream'),
 ] + cps_cmd[ins_cp:]
 ins_cp_o = cps_cmd.index('-o')
 cps_cmd = cps_cmd[:ins_cp_o] + ['-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float'] + cps_cmd[ins_cp_o:]
@@ -4076,10 +4246,13 @@ fl_lines = orig_fl.read_text('utf-8').splitlines()
 ke_swapped = False
 iouc_swapped = False
 cp_swapped = False
+cpuid_swapped = False
 km_swapped = False
 us_swapped = False
 sc_swapped = False
 pr385_swapped = set()
+w42_arm_init_swapped = False
+w42_ish_swapped = set()
 out_fl = []
 for ln in fl_lines:
     if ln.endswith('/kern_exec.o'):
@@ -4091,6 +4264,18 @@ for ln in fl_lines:
     elif ln.endswith('/commpage_h23.o'):
         out_fl.append(str(cp_obj))
         cp_swapped = True
+    elif ln.endswith('/cpuid.o'):
+        out_fl.append(str(cpuid_p4_obj))
+        cpuid_swapped = True
+    elif wave42_arm_init_obj is not None and ln.endswith('/arm_init.o'):
+        out_fl.append(str(wave42_arm_init_obj))
+        w42_arm_init_swapped = True
+    elif wave42_inner_sh_objs and any(ln.endswith(suf) for suf in wave42_inner_sh_objs):
+        for suf, op in wave42_inner_sh_objs.items():
+            if ln.endswith(suf):
+                out_fl.append(str(op))
+                w42_ish_swapped.add(suf)
+                break
     elif ln.endswith('/kern_memorystatus.o'):
         out_fl.append(str(km_obj))
         km_swapped = True
@@ -4113,10 +4298,15 @@ for ln in fl_lines:
 assert ke_swapped, 'Failed to swap kern_exec.o in link.filelist'
 assert iouc_swapped, 'Failed to swap IOUserClient.o in link.filelist'
 assert cp_swapped, 'Failed to swap commpage_h23.o -> commpage_h34.o in link.filelist'
+assert cpuid_swapped, 'Failed to swap cpuid.o -> cpuid_p4.o in link.filelist'
 assert km_swapped, 'Failed to swap kern_memorystatus.o in link.filelist'
 assert us_swapped, 'Failed to swap 363-attempt1.o (unix_startup.o) in link.filelist'
 assert sc_swapped, 'Failed to swap sched_clutch.o in link.filelist'
 assert len(pr385_swapped) == len(pr385_objs), f'Failed to swap PR #385 objs: got {pr385_swapped}'
+if wave42_arm_init_obj is not None:
+    assert w42_arm_init_swapped, 'Failed to swap arm_init.o -> arm_init_p4.o in link.filelist'
+if wave42_inner_sh_objs:
+    assert w42_ish_swapped == set(wave42_inner_sh_objs.keys()), f'Failed to swap wave42 inner-sh objs: got {w42_ish_swapped}'
 new_fl.write_text('\n'.join(out_fl) + '\n', encoding='utf-8')
 
 lc = json.loads((H28B_WORK / 'link_cmd.json').read_text('utf-8'))
@@ -4526,10 +4716,11 @@ assert 'elden-autoreturn' not in daily_base and 'elden-deadline' not in daily_ba
 args_120_daily = daily_base
 args_144_daily = daily_base.replace('elden-dpu-hz=120', 'elden-dpu-hz=144')
 args_165_daily = daily_base.replace('elden-dpu-hz=120', 'elden-dpu-hz=165')
-# CI/bench image keeps sh=600 + elden-deadline=300 + bench + ArmSmmu4K PR#6 hugepages + Iris VPU 3.5 level 4 + piano-video-vt=1 + vt-park=1000
+# CI/bench image keeps sh=600 + elden-deadline=300 + bench + Iris VPU 3.5 level 4 + piano-video-vt=1 + vt-park=1000
+# (elden-smmu-huge=1 intentionally disabled per Goal 14 Phase 4 redline; matches daily 4K SMMU mapping)
 args_bench = (
     ci_base.replace('elden-video=1', 'elden-video=4')
-    + ' elden-deadline=300 elden-gpu-bench=1 elden-smmu-huge=1 piano-video-vt=1 piano-video-vt-park=1000'
+    + ' elden-deadline=300 elden-gpu-bench=1 piano-video-vt=1 piano-video-vt-park=1000'
 )
 
 PENDING_OPT_IN_GATES = [
