@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-USB_ICL_PATH = ROOT / "profiles/v91/sources/power/UsbIcl.c"
-PD_BOOTSTRAP_PATH = ROOT / "profiles/v91/sources/power/PdBootstrap.c"
+USB_ICL_PATH = ROOT / "drivers/EldenPmicGlink/UsbIcl.c"
+PD_BOOTSTRAP_PATH = ROOT / "drivers/EldenPmicGlink/PdBootstrap.c"
 
 
 def replace(text, old, new):
@@ -69,12 +69,22 @@ def client():
 
     text = wifi_client().decode("utf-8")
     text = replace(text, '#include "ChargePolicy.h"', '#include "ChargePolicy.h"\n#include "EldenChargerEfccFsm.h"')
+    text = replace(
+        text,
+        'unsigned elden_recovery_deadline_remaining(void) __attribute__((weak_import));',
+        'unsigned elden_recovery_deadline_remaining(void) __attribute__((weak_import));\n'
+        'extern volatile uint32_t elden_screen_off_state __attribute__((weak_import));\n'
+        'extern "C" volatile uint32_t elden_bypass_active_mode = 0;\n'
+        'extern "C" volatile uint32_t elden_bypass_efcc_ua = ELDEN_CHG_RESTORE_MAX_UA;',
+    )
     old_var = "static unsigned usbIclSends;"
     new_var = ("static unsigned usbIclSends;\n"
-               "static uint32_t pdHighIclSeen,fccLimNextCycle;\n"
-               "static unsigned fccLimStep,fccLimDirty,fccLimPending,fccLimSentVal,efccLogged;\n"
-               "static uint64_t fccLimDeadline;\n"
+               "static uint32_t pdHighIclSeen,fccEvalCycle;\n"
+               "static unsigned fccLimDirty,fccLimPending,fccLimSentVal,efccLogged;\n"
+               "static unsigned prop28RestorePending;\n"
+               "static uint64_t fccLimDeadline,prop28RestoreDeadline;\n"
                "static EldenChargerEfccFsm efccFsm;\n"
+               "static EldenBypassArbitration bypassArb;\n"
                "static EldenHealthProbe healthProbe;\n"
                "static uint64_t healthDeadline;\n"
                "static unsigned healthLogged;")
@@ -82,6 +92,17 @@ def client():
     text = replace(
         text,
         "static void publishRaw(const EldenChargePoll &poll,uint64_t ageMs) {",
+        "static uint32_t absDiffU32(uint32_t a,uint32_t b){return a>b?a-b:b-a;}\n"
+        "static int32_t signedU32(uint32_t v){return (int32_t)v;}\n"
+        "static void logBypassDiag(const char *tag,const EldenChargeRawSnapshot &raw,uint32_t bpMode,uint32_t efccUa){\n"
+        "    report(\"\\n%s cycle=%u fg1_mv=%u fg2_mv=%u fg1_ma=%d fg2_ma=%d wls_mv=%u wls_ua=%d usb_mv=%u usb_ua=%d bp_mode=%u efcc_ua=%u\\n\",\n"
+        "        tag,raw.cycle,\n"
+        "        raw.value[EldenChargeFg1Voltage].raw/1000u,raw.value[EldenChargeFg2Voltage].raw/1000u,\n"
+        "        signedU32(raw.value[EldenChargeFg1Current].raw),signedU32(raw.value[EldenChargeFg2Current].raw),\n"
+        "        raw.value[EldenChargeWlsVoltage].raw/1000u,signedU32(raw.value[EldenChargeWlsCurrent].raw),\n"
+        "        raw.value[EldenChargeUsbVoltage].raw/1000u,signedU32(raw.value[EldenChargeUsbCurrent].raw),\n"
+        "        bpMode,efccUa);\n"
+        "}\n"
         "static void logHealthProbe(const EldenHealthProbe &hp) {\n"
         "    report(\n"
         "        \"\\nELDEN_BATTERY_HEALTH_RO valid=0x%x err=0x%x batt_soh=%u/%u fg1_prod=%u/%u fg2_prod=%u/%u fg1_act=%u/%u fg2_act=%u/%u writes=0\\n\",\n"
@@ -118,7 +139,16 @@ def client():
     PE_parse_boot_argn("efcc",&efccMode,sizeof(efccMode));
     PE_parse_boot_argn("efcc-stop",&efccStop,sizeof(efccStop));
     PE_parse_boot_argn("efcc-resume",&efccResume,sizeof(efccResume));
-    elden_chg_fsm_init(&efccFsm,efccMode==1,(uint8_t)efccStop,(uint8_t)efccResume);
+    const unsigned ctrlReq=policyEnable;
+    elden_bypass_arbitrate(efccMode==1,ctrlReq==1,&bypassArb);
+    if(!bypassArb.charge_ctrl_active)policyEnable=0;
+    elden_chg_fsm_init(&efccFsm,bypassArb.efcc_active,(uint8_t)efccStop,(uint8_t)efccResume);
+    __atomic_store_n(&elden_bypass_active_mode,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&elden_bypass_efcc_ua,ELDEN_CHG_RESTORE_MAX_UA,__ATOMIC_RELEASE);
+    report("\\nELDEN_BYPASS_ARB active=%u reason=%u efcc_req=%u ctrl_req=%u efcc_on=%u ctrl_on=%u conflict=%u\\n",
+        (unsigned)bypassArb.active_path,(unsigned)bypassArb.reason,
+        (unsigned)(efccMode==1),(unsigned)(ctrlReq==1),
+        (unsigned)bypassArb.efcc_active,(unsigned)bypassArb.charge_ctrl_active,(unsigned)bypassArb.conflict_detected);
     report("\\nELDEN_CHARGER_EFCC_GATE efcc=%u stop=%u resume=%u writes=%u restores=%u refused=%u; charger SET=%u\\n",
         (unsigned)efccFsm.efcc_enabled,(unsigned)efccFsm.soc_stop_pct,(unsigned)efccFsm.soc_resume_pct,
         efccFsm.writes_count,efccFsm.restores_count,efccFsm.refused_count,(unsigned)efccFsm.efcc_enabled);"""
@@ -128,12 +158,18 @@ def client():
     new_link = ("if(iclEnable==1){elden_usb_icl_link(&icl,false);elden_usb_icl_link(&icl,nowUp);}\n"
                 "            elden_health_probe_reset(&healthProbe);healthDeadline=0;\n"
                 "            fccLimPending=0;fccLimDeadline=0;\n"
+                "            prop28RestorePending=0;prop28RestoreDeadline=0;\n"
                 "            if(efccFsm.efcc_enabled&&!nowUp){\n"
-                "                EldenChargerEvent linkEv={false,false,false,false,false,0,0,ELDEN_CHG_RESTORE_MAX_UA};\n"
-                "                uint32_t linkOut=ELDEN_CHG_RESTORE_MAX_UA;\n"
-                "                (void)elden_chg_fsm_step(&efccFsm,&linkEv,&linkOut);\n"
+                "                if(fccLimDirty||efccFsm.bypass_active||efccFsm.current_fcc_ua!=ELDEN_CHG_RESTORE_MAX_UA){\n"
+                "                    EldenChargerEvent linkEv={};\n"
+                "                    linkEv.glink_up=false;linkEv.requested_fcc_ua=ELDEN_CHG_RESTORE_MAX_UA;\n"
+                "                    uint32_t linkOut=ELDEN_CHG_RESTORE_MAX_UA;\n"
+                "                    (void)elden_chg_fsm_step(&efccFsm,&linkEv,&linkOut);\n"
+                "                }\n"
+                "                __atomic_store_n(&elden_bypass_active_mode,0u,__ATOMIC_RELEASE);\n"
+                "                __atomic_store_n(&elden_bypass_efcc_ua,ELDEN_CHG_RESTORE_MAX_UA,__ATOMIC_RELEASE);\n"
                 "            }\n"
-                "            if(fccLimDirty){fccLimStep=3;fccLimNextCycle=0;}")
+                "            fccEvalCycle=0;")
     text = replace(text, old_link, new_link)
 
     old_rx33 = """                if(result) {
@@ -144,16 +180,34 @@ def client():
                 continue;
             }"""
     new_rx33 = old_rx33 + """
-            if(efccFsm.efcc_enabled && bootMode==2 && fccLimPending && message.size>=24 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER &&
+            if(efccFsm.efcc_enabled && fccLimPending && message.size>=24 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER &&
                messageOwner(message.bytes+8)==0x31 && messageOwner(message.bytes+12)==10) {
                 uint32_t ret=messageOwner(message.bytes+20);
                 fccLimPending=0;fccLimDeadline=0;
-                if(!ret)fccLimDirty=(fccLimSentVal!=13000000u)?1u:0u;
-                report("\\nELDEN_FCC_LIM ack=1 step=%u req=%u ret=%x dirty=%u writes=%u restores=%u cycle=%u wls-uv=%u wls-ua=%u batt-ua=%d; verify ELDEN_VOTE fcc_1\\n",
-                    fccLimStep,fccLimSentVal,ret,fccLimDirty,efccFsm.writes_count,efccFsm.restores_count,poll.committed.cycle,
-                    poll.committed.value[EldenChargeWlsVoltage].raw,poll.committed.value[EldenChargeWlsCurrent].raw,
-                    (int32_t)poll.committed.value[EldenChargeCurrent].raw);
+                if(!ret){
+                    if(fccLimSentVal==ELDEN_CHG_RESTORE_MAX_UA){
+                        elden_chg_fsm_ack_restore_fcc(&efccFsm);
+                        fccLimDirty=0u;
+                    }else{
+                        fccLimDirty=1u;
+                    }
+                    __atomic_store_n(&elden_bypass_active_mode,fccLimDirty?1u:0u,__ATOMIC_RELEASE);
+                    __atomic_store_n(&elden_bypass_efcc_ua,fccLimSentVal,__ATOMIC_RELEASE);
+                }
+                report("\\nELDEN_FCC_LIM ack=1 req=%u ret=%x dirty=%u restore_fcc=%u restore_28=%u writes=%u restores=%u fault=0x%x cycle=%u; verify ELDEN_VOTE fcc_1\\n",
+                    fccLimSentVal,ret,fccLimDirty,(unsigned)efccFsm.restore_fcc_pending,(unsigned)efccFsm.restore_prop28_pending,
+                    efccFsm.writes_count,efccFsm.restores_count,efccFsm.last_fault_mask,poll.committed.cycle);
+                logBypassDiag("ELDEN_FCC_LIM_DIAG",poll.committed,__atomic_load_n(&elden_bypass_active_mode,__ATOMIC_ACQUIRE),fccLimSentVal);
                 if(chargeVotes.ready){votesRefresh=0;elden_charge_votes_refresh(&chargeVotes);}
+                continue;
+            }
+            if(efccFsm.efcc_enabled && prop28RestorePending && message.size>=24 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER &&
+               messageOwner(message.bytes+8)==0x61) {
+                uint32_t ret=messageOwner(message.bytes+20);
+                prop28RestorePending=0;prop28RestoreDeadline=0;
+                if(!ret)elden_chg_fsm_ack_restore_prop28(&efccFsm);
+                report("\\nELDEN_FCC_RESTORE_28 ack=1 ret=%x restore_28=%u cycle=%u\\n",
+                    ret,(unsigned)efccFsm.restore_prop28_pending,poll.committed.cycle);
                 continue;
             }
             if(healthProbe.pending && message.size>=16 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER) {
@@ -168,6 +222,51 @@ def client():
                 }
             }"""
     text = replace(text, old_rx33, new_rx33)
+
+    old_policy_allowed = """                const bool allowed=stable&&pdSettled&&poll.committed.value[EldenChargePresent].raw==1&&poll.committed.value[EldenChargeHealth].raw==1&&
+                    poll.committed.value[EldenChargeVoltage].raw>=3500000&&poll.committed.value[EldenChargeVoltage].raw<=4500000&&
+                    poll.committed.value[EldenChargeTemperature].signed_value>=500&&poll.committed.value[EldenChargeTemperature].signed_value<=4200&&
+                    poll.committed.value[EldenChargeUsbOnline].raw==1;"""
+    new_policy_allowed = """                const uint32_t cpBat=poll.committed.value[EldenChargeVoltage].raw;
+                const uint32_t cpFg1=poll.committed.value[EldenChargeFg1Voltage].raw;
+                const uint32_t cpFg2=poll.committed.value[EldenChargeFg2Voltage].raw;
+                const bool cpCellsOk=cpBat>=3500000&&cpBat<=4500000&&cpFg1>=3500000&&cpFg1<=4500000&&
+                    cpFg2>=3500000&&cpFg2<=4500000&&absDiffU32(cpFg1,cpFg2)<=200000&&
+                    absDiffU32(cpFg1,cpBat)<=200000&&absDiffU32(cpFg2,cpBat)<=200000;
+                const bool cpPortOk=(poll.committed.value[EldenChargeUsbOnline].raw==1||poll.committed.value[EldenChargeWlsOnline].raw==1);
+                const bool allowed=stable&&pdSettled&&poll.committed.value[EldenChargePresent].raw==1&&poll.committed.value[EldenChargeHealth].raw==1&&
+                    cpCellsOk&&poll.committed.value[EldenChargeCapacity].raw>=1000&&
+                    poll.committed.value[EldenChargeTemperature].signed_value>=1000&&poll.committed.value[EldenChargeTemperature].signed_value<=4200&&
+                    cpPortOk;
+                if(!allowed&&chargePolicy.manual_inhibit_possible&&chargePolicy.requested_mode!=EldenChargeStock){
+                    (void)elden_charge_policy_select(&chargePolicy,EldenChargeStock);
+                    report("\\nELDEN_CHARGE failsafe restore requested: fault while manual inhibit active\\n");
+                }
+                const bool restoreAllowed=stable&&pdSettled&&chargePolicy.manual_inhibit_possible&&chargePolicy.requested_mode==EldenChargeStock;"""
+    text = replace(text, old_policy_allowed, new_policy_allowed)
+    text = replace(
+        text,
+        """                    __atomic_store_n(&policyPublicState,((uint64_t)(++policyApplyCounter)<<32)|chargePolicy.applied_mode,__ATOMIC_RELEASE);""",
+        """                    __atomic_store_n(&policyPublicState,((uint64_t)(++policyApplyCounter)<<32)|chargePolicy.applied_mode,__ATOMIC_RELEASE);
+                    __atomic_store_n(&elden_bypass_active_mode,(chargePolicy.applied_mode==EldenChargeBypass)?2u:0u,__ATOMIC_RELEASE);""",
+    )
+    text = replace(
+        text,
+        "uint8_t request[24];int bytes=stable?elden_charge_policy_next(&chargePolicy,allowed,request):0;",
+        "uint8_t request[24];int bytes=stable?elden_charge_policy_next(&chargePolicy,allowed||restoreAllowed,request):0;",
+    )
+
+    old_qual = "input.qualified=elden_pd_boot_qualified(&poll.committed,&ucsi.committed,fresh,ucsiFresh,notify.registered&&!notify.quarantined,budget);"
+    new_qual = """bool dualQual=elden_pd_boot_qualified(&poll.committed,&ucsi.committed,fresh,ucsiFresh,notify.registered&&!notify.quarantined,budget);
+                bool singleShortQual=!dualQual&&elden_pd_boot_single_short_qualified(&poll.committed,&ucsi.committed,fresh,ucsiFresh,notify.registered&&!notify.quarantined);
+                input.single_short_pd=singleShortQual;
+                input.qualified=dualQual||singleShortQual;"""
+    text = replace(text, old_qual, new_qual)
+    text = replace(
+        text,
+        'report("\\nELDEN_PD_BOOT phase=%u error=%u pulse=%u high=%u cycle=%u deadline=%u suspend=%u restored=%u\\n",\n                        bootstrapSeen,(unsigned)bootstrap.error,elden_thermal_pulse_state(),high,input.cycle,input.deadline_seconds,action.suspend_icl,bootstrap.restored);',
+        'report("\\nELDEN_PD_BOOT phase=%u error=%u pulse=%u high=%u single=%u cycle=%u deadline=%u suspend=%u restored=%u\\n",\n                        bootstrapSeen,(unsigned)bootstrap.error,elden_thermal_pulse_state(),high,(unsigned)bootstrap.single_short_pd,input.cycle,input.deadline_seconds,action.suspend_icl,bootstrap.restored);',
+    )
 
     old_high = "bool high=ucsiFresh&&!elden_pd_contract(pd.source_pdos,pd.pdo_count,pd.rdo,&contract)&&contract.type==0&&contract.exact_voltage&&"
     new_high = "bool high=ucsiFresh&&!elden_pd_contract(pd.source_pdos,pd.pdo_count,pd.rdo,&contract)&&(contract.type==0||contract.type==3)&&contract.exact_voltage&&"
@@ -184,26 +283,54 @@ def client():
                 }
                 bool fccTimedOut=false;
                 if(fccLimPending&&fccLimDeadline&&now>=fccLimDeadline){fccLimPending=0;fccLimDeadline=0;fccTimedOut=true;}
-                if(efccFsm.efcc_enabled&&bootMode==2&&poll.up&&bootstrap.phase==EldenPdBootDone&&bootstrap.restored&&notify.registered&&!notify.quarantined&&!fccLimPending&&!icl.pending){
-                    bool wantEval=false;uint32_t reqVal=ELDEN_CHG_RESTORE_MAX_UA;unsigned nextStep=fccLimStep;
-                    if(input.stop&&fccLimDirty){wantEval=true;reqVal=ELDEN_CHG_RESTORE_MAX_UA;nextStep=4;}
-                    else if(fccTimedOut&&fccLimDirty){wantEval=true;reqVal=ELDEN_CHG_RESTORE_MAX_UA;nextStep=4;}
-                    else if(!input.stop){
-                        if(fccLimStep==0&&poll.committed.cycle>=31){wantEval=true;reqVal=ELDEN_CHG_BYPASS_0_UA;nextStep=1;}
-                        else if(fccLimStep==1&&poll.committed.cycle>=fccLimNextCycle){wantEval=true;reqVal=ELDEN_CHG_BYPASS_50MA_UA;nextStep=2;}
-                        else if(fccLimStep==2&&poll.committed.cycle>=fccLimNextCycle){wantEval=true;reqVal=ELDEN_CHG_BYPASS_100MA_UA;nextStep=3;}
-                        else if(fccLimStep==3&&poll.committed.cycle>=fccLimNextCycle){wantEval=true;reqVal=ELDEN_CHG_RESTORE_MAX_UA;nextStep=4;}
-                    }
-                    if(wantEval){
+                if(prop28RestorePending&&prop28RestoreDeadline&&now>=prop28RestoreDeadline){prop28RestorePending=0;prop28RestoreDeadline=0;}
+                if(efccFsm.efcc_enabled&&poll.up&&notify.registered&&!notify.quarantined&&!fccLimPending&&!prop28RestorePending&&!icl.pending){
+                    if(efccFsm.restore_fcc_pending){
+                        uint8_t fccReq[24];memset(fccReq,0,sizeof(fccReq));
+                        uint32_t words[6]={ELDEN_CHARGE_OWNER,1u,0x31u,0u,10u,ELDEN_CHG_RESTORE_MAX_UA};
+                        memcpy(fccReq,words,sizeof(fccReq));
+                        if(!sheng_adsp_send_epoch(channel,seen,fccReq,sizeof(fccReq))){
+                            fccLimPending=1;fccLimSentVal=ELDEN_CHG_RESTORE_MAX_UA;
+                            clock_interval_to_deadline(1000,kMillisecondScale,&fccLimDeadline);
+                            report("\\nELDEN_FCC_LIM send=1 act=restore val=%u fault=0x%x cycle=%u\\n",
+                                ELDEN_CHG_RESTORE_MAX_UA,efccFsm.last_fault_mask,poll.committed.cycle);
+                        }
+                    }else if(efccFsm.restore_prop28_pending){
+                        uint8_t r28[24];memset(r28,0,sizeof(r28));
+                        uint32_t words[6]={ELDEN_CHARGE_OWNER,1u,0x61u,0u,28u,1u};
+                        memcpy(r28,words,sizeof(r28));
+                        if(!sheng_adsp_send_epoch(channel,seen,r28,sizeof(r28))){
+                            prop28RestorePending=1;
+                            clock_interval_to_deadline(1000,kMillisecondScale,&prop28RestoreDeadline);
+                            report("\\nELDEN_FCC_RESTORE_28 send=1 fault=0x%x cycle=%u\\n",
+                                efccFsm.last_fault_mask,poll.committed.cycle);
+                        }
+                    }else if(bootMode==2&&bootstrap.phase==EldenPdBootDone&&bootstrap.restored&&
+                             poll.committed.cycle>=25&&(poll.committed.cycle!=fccEvalCycle||input.stop||fccTimedOut)){
+                        fccEvalCycle=poll.committed.cycle;
+                        uint32_t vBat=poll.committed.value[EldenChargeVoltage].raw/1000u;
+                        uint32_t vFg1=poll.committed.value[EldenChargeFg1Voltage].raw/1000u;
+                        uint32_t vFg2=poll.committed.value[EldenChargeFg2Voltage].raw/1000u;
+                        uint32_t minCellMv=vBat;
+                        if(vFg1<minCellMv)minCellMv=vFg1;
+                        if(vFg2<minCellMv)minCellMv=vFg2;
+                        uint32_t d12=absDiffU32(vFg1,vFg2),d1b=absDiffU32(vFg1,vBat),d2b=absDiffU32(vFg2,vBat);
+                        uint32_t maxDelta=d12;
+                        if(d1b>maxDelta)maxDelta=d1b;
+                        if(d2b>maxDelta)maxDelta=d2b;
                         EldenChargerEvent ev={};
                         ev.glink_up=poll.up;
                         ev.wls_online=(poll.committed.value[EldenChargeWlsOnline].raw==1u);
                         ev.long_usb_online=(poll.committed.value[EldenChargeUsb1Online].raw==1u);
                         ev.cmd_timeout=fccTimedOut;
+                        ev.watchdog_timeout=(input.deadline_seconds>0u&&input.deadline_seconds<30u);
                         ev.request_spoof_900ma=false;
                         ev.temp_mc=(int32_t)poll.committed.value[EldenChargeTemperature].signed_value*10;
                         ev.soc_pct=(uint8_t)((poll.committed.value[EldenChargeCapacity].raw+50u)/100u);
-                        ev.requested_fcc_ua=reqVal;
+                        ev.min_cell_mv=minCellMv;
+                        ev.cell_delta_mv=maxDelta;
+                        ev.requested_fcc_ua=ELDEN_CHG_RESTORE_MAX_UA;
+                        if(input.stop){ev.watchdog_timeout=true;}
                         uint32_t wantVal=ELDEN_CHG_RESTORE_MAX_UA;
                         EldenChgAction act=elden_chg_fsm_step(&efccFsm,&ev,&wantVal);
                         if(act==EldenChgActionWriteProp10||act==EldenChgActionRestore13A){
@@ -211,15 +338,16 @@ def client():
                             uint32_t words[6]={ELDEN_CHARGE_OWNER,1u,0x31u,0u,10u,wantVal};
                             memcpy(fccReq,words,sizeof(fccReq));
                             if(!sheng_adsp_send_epoch(channel,seen,fccReq,sizeof(fccReq))){
-                                fccLimPending=1;fccLimSentVal=wantVal;fccLimStep=(act==EldenChgActionRestore13A)?4u:nextStep;fccLimNextCycle=poll.committed.cycle+5;
+                                fccLimPending=1;fccLimSentVal=wantVal;
                                 clock_interval_to_deadline(1000,kMillisecondScale,&fccLimDeadline);
-                                report("\\nELDEN_FCC_LIM send=1 act=%u step=%u val=%u writes=%u restores=%u cycle=%u\\n",
-                                    (unsigned)act,fccLimStep,wantVal,efccFsm.writes_count,efccFsm.restores_count,poll.committed.cycle);
+                                report("\\nELDEN_FCC_LIM send=1 act=%u val=%u fault=0x%x writes=%u restores=%u single=%u cycle=%u\\n",
+                                    (unsigned)act,wantVal,efccFsm.last_fault_mask,efccFsm.writes_count,efccFsm.restores_count,
+                                    (unsigned)bootstrap.single_short_pd,poll.committed.cycle);
                             }
                         }
                     }
                 }
-                __atomic_store_n(&bootstrapStopped,(unsigned)(input.stop&&action.stop_ready&&(!fccLimDirty||!poll.up)&&!fccLimPending),__ATOMIC_RELEASE);"""
+                __atomic_store_n(&bootstrapStopped,(unsigned)(input.stop&&action.stop_ready&&((!fccLimDirty&&!efccFsm.restore_fcc_pending&&!efccFsm.restore_prop28_pending)||!poll.up)&&!fccLimPending&&!prop28RestorePending),__ATOMIC_RELEASE);"""
     text = replace(text, old_stop, new_stop)
 
     old_call = """            bool writeFresh=fresh&&(!icl.sdp_only||(ucsiCommittedExpiry&&now<ucsiCommittedExpiry&&
@@ -299,7 +427,9 @@ def client():
     text = replace(text, old_poll_tx, new_poll_tx)
     text = replace(
         text,
-        "assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||",
-        "assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||healthProbe.pending||healthProbe.active||",
+        "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready))?5:50,kMillisecondScale);",
+        "        const bool pmicBusy=(poll.pending||healthProbe.pending||healthProbe.active||ucsi.pending||ucsi.polling||notify.pending||icl.pending||fccLimPending||prop28RestorePending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready));\n"
+        "        const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);\n"
+        "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?5:(screenOff?500:50),kMillisecondScale);",
     )
     return text.encode("utf-8")

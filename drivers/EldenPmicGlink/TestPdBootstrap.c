@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PdBootstrap.h"
+#include "PdCompletion.h"
 #include <assert.h>
 #include <stdio.h>
 static unsigned checks;
@@ -37,10 +38,63 @@ int main(void){
         switch(f){case 0:fresh=false;break;case 1:ufresh=false;break;case 2:notify=false;break;case 3:budget=100000;break;
         case 4:r.cycle=3;break;case 5:r.epoch=2;break;case 6:r.valid=0;break;case 7:v.port[0].source=true;break;
         case 8:v.port[1].pdos_consistent=false;break;case 9:v.port[1].source_pdos[1]=0;break;case 10:v.port[1].pdo_count=8;break;
-        case 11:r.value[EldenChargeUsbMax].raw=100000;break;case 12:r.value[EldenChargeCapacity].raw=3999;break;
-        case 13:r.value[EldenChargeTemperature].signed_value=4000;break;case 14:r.value[EldenChargeEnabled].raw=0;break;
-        case 15:r.value[EldenChargeInputSuspended].raw=1;break;case 16:r.value[EldenChargeFg2Voltage].raw=3500000;break;}
+        case 11:r.value[EldenChargeUsbMax].raw=100000;break;case 12:r.value[EldenChargeCapacity].raw=999;break;
+        case 13:r.value[EldenChargeTemperature].signed_value=4201;break;case 14:r.value[EldenChargeEnabled].raw=0;break;
+        case 15:r.value[EldenChargeInputSuspended].raw=1;break;case 16:r.value[EldenChargeFg2Voltage].raw=3490000;break;}
         CHECK(!elden_pd_boot_qualified(&r,&v,fresh,ufresh,notify,budget));
+    }
+    /* H35e exact boundary checks: 10% SOC, 3.50V..4.50V, 10.0C..42.0C, <=200mV dual-cell delta, PPS 9V APDO */
+    {
+        EldenChargeRawSnapshot r=raw;EldenUcsiSnapshot v=u;
+        r.value[EldenChargeCapacity].raw=1000;
+        r.value[EldenChargeVoltage].raw=r.value[EldenChargeFg1Voltage].raw=r.value[EldenChargeFg2Voltage].raw=3500000;
+        r.value[EldenChargeTemperature].signed_value=1000;
+        CHECK(elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        r.value[EldenChargeTemperature].signed_value=999;
+        CHECK(!elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        r.value[EldenChargeTemperature].signed_value=4200;
+        CHECK(elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        r.value[EldenChargeVoltage].raw=3700000;
+        r.value[EldenChargeFg1Voltage].raw=3600000;
+        r.value[EldenChargeFg2Voltage].raw=3800000;
+        CHECK(elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        r.value[EldenChargeFg1Voltage].raw=3599500;
+        r.value[EldenChargeFg2Voltage].raw=3800500;
+        CHECK(!elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        /* PPS APDO (type=3, SPR 3.3V-11V/5A): (3<<30)|(110<<17)|(33<<8)|100 */
+        r=raw;v.port[1].pdo_count=1;v.port[1].source_pdos[0]=(3u<<30)|(110u<<17)|(33u<<8)|100u;
+        CHECK(elden_pd_boot_qualified(&r,&v,true,true,true,500000));
+        /* Short-edge single-port PD (long edge unplugged) */
+        EldenChargeRawSnapshot sr=raw;EldenUcsiSnapshot sv=u;
+        sv.port[0].connected=false;sv.port[0].usb=false;sv.port[0].power_mode=0;
+        sr.value[EldenChargeUsb1Online].raw=0;
+        sr.value[EldenChargeWlsOnline].raw=1;
+        sr.value[EldenChargeWlsVoltage].raw=9000000;
+        sr.value[EldenChargeCapacity].raw=3200;
+        sr.value[EldenChargeVoltage].raw=sr.value[EldenChargeFg1Voltage].raw=sr.value[EldenChargeFg2Voltage].raw=3742000;
+        sr.value[EldenChargeEnabled].raw=0; /* allowed during bypass */
+        CHECK(!elden_pd_boot_qualified(&sr,&sv,true,true,true,500000));
+        CHECK(elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sr.value[EldenChargeCapacity].raw=999;CHECK(!elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sr.value[EldenChargeCapacity].raw=1000;sr.value[EldenChargeVoltage].raw=3490000;
+        CHECK(!elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sr.value[EldenChargeVoltage].raw=3700000;sr.value[EldenChargeFg1Voltage].raw=3599000;sr.value[EldenChargeFg2Voltage].raw=3800000;
+        CHECK(!elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sr.value[EldenChargeFg1Voltage].raw=3700000;sr.value[EldenChargeFg2Voltage].raw=3700000;
+        sr.value[EldenChargeTemperature].signed_value=4201;CHECK(!elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sr.value[EldenChargeTemperature].signed_value=4200;
+        sv.port[0].connected=true;CHECK(!elden_pd_boot_single_short_qualified(&sr,&sv,true,true,true));
+        sv.port[0].connected=false;
+        /* Single-port PD fast-path skips thermal pulse and UsbIcl 500mA requirement */
+        EldenPdBootstrap ss;EldenPdBootInput si={0};EldenPdBootAction sa;
+        elden_pd_boot_init(&ss,2,0);
+        si.epoch=1;si.cycle=4;si.deadline_seconds=240;si.link_up=true;si.qualified=true;
+        si.raw_fresh=true;si.high_voltage=true;si.single_short_pd=true;
+        si.icl_owned=false;si.icl_applied=0;si.icl_observed=0;si.pulse=EldenPulseOff;
+        sa=step(&ss,&si);CHECK(!sa.request_pulse&&!sa.suspend_icl&&ss.phase==EldenPdBootWait);
+        si.now_ms=3000;si.cycle=5;
+        sa=step(&ss,&si);CHECK(!sa.request_pulse&&!sa.suspend_icl&&ss.phase==EldenPdBootDone&&ss.restored&&ss.single_short_pd&&sa.stop_ready);
+        CHECK(elden_pd_completion_state(&ss,&si)==EldenPdReady);
     }
     for(unsigned f=0;f<9;f++){
         i=input();elden_pd_boot_init(&s,2,0);

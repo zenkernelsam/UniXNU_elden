@@ -27,6 +27,8 @@ volatile int32_t elden_battery_stats[10];
 volatile int32_t elden_battery_ac_connected=-1;
 extern volatile uint32_t elden_ucsi_stats[10] __attribute__((weak_import));
 extern volatile uint32_t elden_ucsi_ports[2][6] __attribute__((weak_import));
+extern volatile uint32_t elden_bypass_active_mode __attribute__((weak_import));
+extern volatile uint32_t elden_bypass_efcc_ua __attribute__((weak_import));
 void elden_tsens_probe(void) __attribute__((weak_import));
 void elden_tsens_level_probe(void) __attribute__((weak_import));
 void elden_tsens_level_tick(void) __attribute__((weak_import));
@@ -226,6 +228,10 @@ public:
         number("EldenBatteryUnitsProfile",contract.profile);
         number("EldenBatterySampleAgeMs",(int64_t)ageMs,64);
         number("EldenBatteryCurrentMultiplier",contract.current_multiplier);
+        const uint32_t bpMode=(&elden_bypass_active_mode!=nullptr)?__atomic_load_n(&elden_bypass_active_mode,__ATOMIC_ACQUIRE):0u;
+        const uint32_t efccUa=(&elden_bypass_efcc_ua!=nullptr)?__atomic_load_n(&elden_bypass_efcc_ua,__ATOMIC_ACQUIRE):13000000u;
+        number("EldenBypassMode",bpMode);
+        number("EldenBypassEfccUa",efccUa);
         optional("EldenAdapterType",ap.valid,ap.type);
         optional("EldenAdapterVoltageMv",ap.valid && ap.mv>0,ap.mv);
         optional("EldenAdapterCurrentMa",ap.valid && ap.ma>0,ap.ma);
@@ -311,6 +317,11 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
         char text[176];snprintf(text,sizeof(text),"\nELDEN_BATTERY held epoch=%u cycle=%u reason=%d confirmations=%u\n",raw->epoch,raw->cycle,rc,batteryReadiness.confirmations);
         report(text);return;
     }
+    const uint32_t bpMode=(&elden_bypass_active_mode!=nullptr)?__atomic_load_n(&elden_bypass_active_mode,__ATOMIC_ACQUIRE):0u;
+    const uint32_t efccUa=(&elden_bypass_efcc_ua!=nullptr)?__atomic_load_n(&elden_bypass_efcc_ua,__ATOMIC_ACQUIRE):13000000u;
+    if(bpMode!=0u && s.external) {
+        s.charging=false;
+    }
     cacheTemperature(&s,age_ms);
     if(elden_tsens_level_tick)elden_tsens_level_tick();
     bool firstDataOnly=!battery&&elden_battery_stats[0]!=4;
@@ -330,6 +341,18 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
         "\nELDEN_BATTERY published cycle=%u percent=%d mv=%d ma=%d temp-centi-C=%d external=%u raw-ext=%u net-charging=%u usb-type=%d usb-mv=%d usb-ma=%d ibus-ma=%d usb-w=%d usb-mw=%d pd=%u cycles=%d design=%d full=%d max_cap_pct=%d writes=0\n",
         s.cycle,s.percent,s.voltage_mv,s.current_ma,s.temperature_centi_c,(unsigned)s.external,(unsigned)s.external,(unsigned)s.charging,ap.type,ap.mv,ap.ma,ap.totalIbus,ap.watts,ap.mw,(unsigned)ap.pd,cycles,design,full,maxCapPct);
     report(text);
+    const int fg1Mv=hasRaw(*raw,EldenChargeFg1Voltage)?(int)(raw->value[EldenChargeFg1Voltage].raw/1000u):-1;
+    const int fg2Mv=hasRaw(*raw,EldenChargeFg2Voltage)?(int)(raw->value[EldenChargeFg2Voltage].raw/1000u):-1;
+    const int fg1Ma=hasRaw(*raw,EldenChargeFg1Current)?(int)signedRaw(raw->value[EldenChargeFg1Current].raw):0;
+    const int fg2Ma=hasRaw(*raw,EldenChargeFg2Current)?(int)signedRaw(raw->value[EldenChargeFg2Current].raw):0;
+    const int wlsMv=hasRaw(*raw,EldenChargeWlsVoltage)?(int)(raw->value[EldenChargeWlsVoltage].raw/1000u):-1;
+    const int wlsUa=hasRaw(*raw,EldenChargeWlsCurrent)?(int)signedRaw(raw->value[EldenChargeWlsCurrent].raw):0;
+    const int usbMv=hasRaw(*raw,EldenChargeUsbVoltage)?(int)(raw->value[EldenChargeUsbVoltage].raw/1000u):-1;
+    const int usbUa=hasRaw(*raw,EldenChargeUsbCurrent)?(int)signedRaw(raw->value[EldenChargeUsbCurrent].raw):0;
+    char diag[256];snprintf(diag,sizeof(diag),
+        "\nELDEN_BATTERY_DIAG cycle=%u fg1_mv=%d fg2_mv=%d fg1_ma=%d fg2_ma=%d wls_mv=%d wls_ua=%d usb_mv=%d usb_ua=%d bp_mode=%u efcc_ua=%u\n",
+        s.cycle,fg1Mv,fg2Mv,fg1Ma,fg2Ma,wlsMv,wlsUa,usbMv,usbUa,bpMode,efccUa);
+    report(diag);
 }
 extern "C" void elden_battery_runtime_unavailable(uint32_t epoch,int reason) {
     elden_battery_gate_reset(&batteryReadiness);

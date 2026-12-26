@@ -1,4 +1,19 @@
-# 充电当前状态 · 2026-11-29
+# 充电当前状态 · 2026-12-26
+
+## `[H35e]-110g` 纯离线电源/短边单口 PD/旁路安全加固（2026-12-26，`hardware_qualified: false`）
+
+基于 `main @ 9c17a26`（`[H35d]-110g` + `W51-S37c`）完成 100% 纯离线改造、ASan/UBSan 单测与 2 枚 AVB 签名镜像构建（**0 刷机 / 0 ADB / 0 Fastboot / 0 COM13 / 未改 `_relay\LOCK.json`**；严守 TB322FC 铁律：禁直写 SC8541/SC7603/MM8013/AW35615 寄存器、禁发 UCSI `SET_SINK_PATH`、禁假造 `900 mA` `USB_ICL`、禁假设 `/sys/class/power_supply/battery/bypass_setting`）：
+
+- **`PdBootstrap.{h,c}` / `PdCompletion.h` / `UsbIcl.c`**：准入门禁由 `40% / 3.8V / <40°C` 安全对齐至 `SOC >= 10% (1000)`、`V/FG1/FG2 >= 3.5V (3500000)`、`10.0°C <= T <= 42.0°C`、双电芯压差 `<= 200 mV`；支持 Fixed 9V 与 SPR PPS 9V APDO；新增 `elden_pd_boot_single_short_qualified()` 区分短边单口 PD 与双口同插，短边单口免除长边在线、热脉冲与 `UsbIcl 500 mA` 门槛；`UsbIcl.c` 补齐 `|FG1 - FG2| <= 200 mV` 检查。
+- **`EldenChargerEfccFsm.{h,c}` / `PdHighIclSource.py`**：新增 `elden_bypass_arbitrate()` 互斥仲裁器（`efcc=1` 与 `elden-charge-control=1` 同配时强制单路径优先 `efcc` 并打印 `ELDEN_BYPASS_ARB`，禁双写）；支持短边单口 PD 旁路与 `efcc-stop=20/efcc-resume=15` 滞回；任一故障（GLINK 断链、适配器拔出、命令/看门狗超时、`<10°C` 或 `>=42°C`、单电芯 `<3.5V`/`>4.5V`、压差 `>200 mV`、`SOC < 10%`）无条件置位 `restore_fcc_pending` + `restore_prop28_pending` 并持续回滚 `BATT_CHG_CTRL_LIM = 13,000,000 µA` + `SET prop=28 = 1`（`ELDEN_FCC_RESTORE_28`）直至 ADSP `ret=0` ACK；`ChargePolicy` 同步支持短边单口与故障自动回滚 `EldenChargeStock`。
+- **`BatteryRuntime.cpp`**：旁路激活（`bpMode != 0 && external`）时强制上报 `ExternalConnected=true`、`AppleRawExternalConnected=true`、`IsCharging=false`，发布 `EldenBypassMode`/`EldenBypassEfccUa`，并追加串口诊断行 `ELDEN_BATTERY_DIAG cycle=... fg1_mv=... fg2_mv=... fg1_ma=... fg2_ma=... wls_mv=... wls_ua=... usb_mv=... usb_ua=... bp_mode=... efcc_ua=...`。
+- **主机 ASan/UBSan 单测（WSL `Ubuntu-22.04` + `setarch x86_64 -R`，全绿）**：`test_pd_bootstrap`（334 checks）、`test_usb_icl` / `test_usb_icl_gen`（各 80 checks）、`test_charger_efcc_fsm`（10,000 次 `efcc=0` fuzz + 仲裁真值表 + 8 故障回滚 + 单口滞回）、`test_charge_policy_base`（146 checks）、`test_charge_policy_link`（192 checks）、`test_battery_snapshot`（72 checks）、`test_goal14_offline`（8/8）。
+- **2 枚 AVB 签名镜像（复用 `W51-S37c`，`Prelink 30/30`、`mod_init=824 B`、`0 FP/SIMD`、`CpuPerfSurvey.o` 0 分支跳数据段、`AVB 1738713600/0/3`、`AVB=OK READBACK=OK`）**：
+  - 标准版（`efcc=0`）：`edl_work\stage7-fullstack-h35e-110g\boot-signed-h35e-110g-165hz-full.img`（`session=36d8e7c17efd42be`，`sha256=1ee4c62b82b2a7ec46c69255da80d8d4f8145cc17780e48b519c3d536c5d79a7`）
+  - 旁路试验版（`efcc=1 efcc-stop=20 efcc-resume=15`）：`edl_work\stage7-fullstack-h35e-110g\boot-signed-h35e-110g-165hz-bypass-trial.img`（`session=657dd47408f2cb02`，`sha256=718cf3e8b7a9f589557489aba62990df5fd47988456c4061bda58b5e5b7eb427`）
+- **实机验真检查表**：[H35E-LIVE-VERIFICATION-CHECKLIST.md](H35E-LIVE-VERIFICATION-CHECKLIST.md)（待 `HA2A1PT2` 空闲后按表验真）。
+
+---
 
 ## Stage 2 最新实机诊断与修复（2026-11-29，基于 Wi-Fi r98 基线）
 

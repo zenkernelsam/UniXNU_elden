@@ -59,5 +59,24 @@ int main(void){
     uint8_t ack[24]={0};put(ack,32778);put(ack+4,1);put(ack+8,0x61);
     CHECK(elden_charge_policy_receive(&s,ack,sizeof(ack))==1&&s.phase==EldenPolicyWaitEnable);
     elden_charge_policy_observe(&s,12,5000,0);CHECK(s.applied_mode==EldenChargeBypass);
+#ifdef ELDEN_TEST_LINK_SOURCE
+    /* H35e: GLINK disconnect while in manual bypass forces restore to Stock + SET28=1 on reconnect */
+    init(&s);CHECK(elden_charge_policy_select(&s,EldenChargeBypass)==0);
+    request(&s,0x61,28,0);CHECK(s.manual_inhibit_possible);
+    elden_charge_policy_link(&s,false);
+    CHECK(s.requested_mode==EldenChargeStock&&s.manual_inhibit_possible);
+    elden_charge_policy_link(&s,true);
+    request(&s,0x60,29,0);CHECK(reply(&s,95100,0)==1);
+    request(&s,0x60,30,0);CHECK(reply(&s,176080,0)==1);
+    elden_charge_policy_observe(&s,10,5000,0);
+    request(&s,0x61,29,95100);CHECK(reply(&s,0,0)==1);
+    request(&s,0x60,29,0);CHECK(reply(&s,95100,0)==1);
+    elden_charge_policy_observe(&s,12,5000,0);
+    CHECK(s.phase==EldenPolicySetEnable&&s.target_enable==1);
+    request(&s,0x61,28,1);CHECK(s.manual_inhibit_possible);
+    CHECK(reply(&s,0,0)==1&&!s.manual_inhibit_possible);
+    elden_charge_policy_observe(&s,14,5000,1);
+    CHECK(s.applied_mode==EldenChargeStock&&s.phase==EldenPolicyReady);
+#endif
     printf("ChargePolicy: %u checks passed\n",checks);return 0;
 }

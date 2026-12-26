@@ -81,5 +81,19 @@ int main(void){
     r.cycle=10;r.value[EldenChargeUsbLimit].raw=0;CHECK(!elden_usb_icl_next(&s,&r,&u,true,true,500000,out));
     r.value[EldenChargeUsbLimit].raw=300000;CHECK(!elden_usb_icl_next(&s,&r,&u,true,true,500000,out));
     r.value[EldenChargeUsbLimit].raw=2000;CHECK(elden_usb_icl_next(&s,&r,&u,true,true,500000,out)==24);CHECK(ack(&s,0)==1);
+    /* H35e: dual-cell >200mV delta rejected; fake 900mA SDP rejected; single short-edge PD defers */
+    r=baseline();u=ports();
+    elden_usb_icl_init(&s);elden_usb_icl_link(&s,true);
+    r.value[EldenChargeVoltage].raw=3700000;
+    r.value[EldenChargeFg1Voltage].raw=3599500;
+    r.value[EldenChargeFg2Voltage].raw=3800500;
+    CHECK(!elden_usb_icl_next(&s,&r,&u,true,true,500000,out));
+    r=baseline();
+    CHECK(!elden_usb_icl_next(&s,&r,&u,true,true,900000,out));
+    elden_usb_icl_init(&s);elden_usb_icl_sdp_only(&s,true);elden_usb_icl_link(&s,true);
+    u.port[0].connected=false;u.port[0].usb=false;u.port[0].power_mode=0;
+    u.port[1].status_valid=u.port[1].connected=true;u.port[1].power_mode=3;
+    r.value[EldenChargeUsbOnline].raw=0;r.value[EldenChargeWlsOnline].raw=1;r.value[EldenChargeWlsVoltage].raw=9000000;
+    CHECK(!elden_usb_icl_next(&s,&r,&u,true,true,500000,out)&&s.deferred);
     printf("UsbIcl: %u checks passed\n",checks);return 0;
 }

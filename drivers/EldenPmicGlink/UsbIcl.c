@@ -42,6 +42,10 @@ int elden_usb_icl_next(EldenUsbIcl *s,const EldenChargeRawSnapshot *raw,
             uint32_t v=raw->value[i].raw,b=raw->value[EldenChargeVoltage].raw;
             if(v<3500000||v>4500000||(v>b?v-b:b-v)>200000)allowed=false;
         }
+        if(allowed){
+            uint32_t v1=raw->value[EldenChargeFg1Voltage].raw,v2=raw->value[EldenChargeFg2Voltage].raw;
+            if((v1>v2?v1-v2:v2-v1)>200000)allowed=false;
+        }
     }
     if(allowed&&budget==500000){
         uint32_t limit=raw->value[EldenChargeUsbLimit].raw;
