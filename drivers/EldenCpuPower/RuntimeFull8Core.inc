@@ -20,8 +20,18 @@ static int32_t govLastCpuMc[3];
 static uint8_t govPerfMode;
 static uint8_t govPrimeSmooth = 1u;
 static uint8_t govSilverSmooth = 0u;
+static uint8_t govPrimeDamped = 0u;
+static uint32_t govDampedRelMs = 1000u;
+static uint8_t govScTurbo = 0u;
+static uint32_t govMcCap1Khz = 3801600u;
+static uint32_t govScTurboGateMc = 85000u;
+static uint8_t govFastMode = 0u;
 static uint32_t govPrimeDwellMs = 240u;
 static uint64_t govThermalStepMs[2];
+static uint64_t govDampedRelStepMs;
+static int32_t govDampedPrevMc;
+static elden_cpufreq::WorkloadSplit govWorkloadSplit;
+static uint32_t govScTurboHits, govMcCapHits;
 static uint8_t govLastBusyPct[8];
 static uint32_t govLastProbeCpu, govLastProbeMhz;
 static void governorDumpCpuIds(void) {
@@ -288,6 +298,12 @@ static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
             domMc = cpussMc;
         }
         if (domMc == ELDEN_TSENS_THERMAL_NONE) continue;
+        if (d == 1u && govPrimeDamped != 0u) {
+            outCapKhz[d] = elden_cpufreq::dampedPrimeThermalCap(
+                domMc, &govThermalStage[d], &govDampedPrevMc, nowMs,
+                &govThermalStepMs[d], &govDampedRelStepMs, govDampedRelMs);
+            continue;
+        }
         if (d == 1u && govPrimeSmooth != 0u) {
             outCapKhz[d] = elden_cpufreq::primeSmoothThermalCap(domMc, &govThermalStage[d], nowMs, &govThermalStepMs[d], govPrimeDwellMs);
             continue;
@@ -427,7 +443,30 @@ static void governorFull8Worker(void) {
         unsigned dwellArg = 240u;
         PE_parse_boot_argn("elden-prime-dwell-ms", &dwellArg, sizeof(dwellArg));
         govPrimeDwellMs = (dwellArg <= 2000u) ? dwellArg : 240u;
+        unsigned dampedArg = 0u;
+        PE_parse_boot_argn("elden-prime-damped", &dampedArg, sizeof(dampedArg));
+        govPrimeDamped = (dampedArg != 0u) ? 1u : 0u;
+        unsigned relArg = 1000u;
+        PE_parse_boot_argn("elden-damped-rel-ms", &relArg, sizeof(relArg));
+        govDampedRelMs = (relArg >= 100u && relArg <= 5000u) ? relArg : 1000u;
+        unsigned scTurboArg = 0u;
+        PE_parse_boot_argn("elden-sc-turbo", &scTurboArg, sizeof(scTurboArg));
+        govScTurbo = (scTurboArg <= 2u) ? (uint8_t)scTurboArg : 0u;
+        unsigned mcCap1Arg = 3801600u;
+        PE_parse_boot_argn("elden-mc-cap1", &mcCap1Arg, sizeof(mcCap1Arg));
+        govMcCap1Khz = (mcCap1Arg >= 1401600u && mcCap1Arg <= 4320000u) ? mcCap1Arg : 3801600u;
+        unsigned scGateArg = 85000u;
+        PE_parse_boot_argn("elden-sc-turbo-c", &scGateArg, sizeof(scGateArg));
+        govScTurboGateMc = (scGateArg >= 60000u && scGateArg <= 85000u) ? scGateArg : 85000u;
+        unsigned fastArg = 0u;
+        PE_parse_boot_argn("elden-gov-fast", &fastArg, sizeof(fastArg));
+        govFastMode = (fastArg != 0u) ? 1u : 0u;
         govThermalStepMs[0] = govThermalStepMs[1] = 0ULL;
+        govDampedRelStepMs = 0ULL;
+        govDampedPrevMc = 0;
+        govWorkloadSplit = {};
+        govScTurboHits = 0u;
+        govMcCapHits = 0u;
         governorDumpCpuIds();
         governorDumpDrv2BcamsReadOnly();
         govLastProbeCpu = 0u; govLastProbeMhz = 0u;
@@ -435,6 +474,9 @@ static void governorFull8Worker(void) {
         unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;
         PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
         PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
+        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u dwell_ms=%u cap1=%u\n",
+            (unsigned)govScTurbo, govMcCap1Khz, govScTurboGateMc / 1000u,
+            (unsigned)govPrimeDamped, govDampedRelMs, (unsigned)govFastMode, govPrimeDwellMs, cap1Khz);
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
@@ -479,7 +521,14 @@ static void governorFull8Worker(void) {
             bool lastLowered = false, reportedLoweredCap = false;
             uint32_t lastTransient = 0;
             while (!elden_cpufreq::terminal(&governorControl)) {
-                IOSleep(20); uint64_t at = counter(nullptr);
+                unsigned sleepMs = 20u;
+                if (govFastMode != 0u) {
+                    bool anyBusy = false;
+                    for (unsigned i = 0u; i < 8u; ++i) if (govLastBusyPct[i] >= 40u) { anyBusy = true; break; }
+                    /* Keep busy cadence strictly above 10 ms tick floor (governorWindows rejects <10 ms). */
+                    if (anyBusy) sleepMs = 12u;
+                }
+                IOSleep(sleepMs); uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;
@@ -497,6 +546,18 @@ static void governorFull8Worker(void) {
                     for (unsigned cpu = 0; cpu < 8u; ++cpu) {
                         const auto &cw = input.cpu[cpu];
                         govLastBusyPct[cpu] = cw.span ? (uint8_t)((cw.busy * 100ULL) / cw.span) : 0u;
+                    }
+                    if (govScTurbo != 0u) {
+                        int32_t pMc = govLastCpuMc[1];
+                        if (govLastCpuMc[2] > pMc) pMc = govLastCpuMc[2];
+                        const uint32_t scCap = (govScTurbo == 2u) ? 4089600u : 4320000u;
+                        const bool isSc = elden_cpufreq::classifyScTurboMode(
+                            govLastBusyPct, pMc, (int32_t)govScTurboGateMc, &govWorkloadSplit);
+                        const uint32_t wlCap = isSc ? scCap : govMcCap1Khz;
+                        if (isSc) ++govScTurboHits; else ++govMcCapHits;
+                        if (input.thermalCapKhz[1] == 0u || wlCap < input.thermalCapKhz[1]) {
+                            input.thermalCapKhz[1] = wlCap;
+                        }
                     }
                 }
                 for (unsigned cpu = 0; cpu < 8; ++cpu) previous[cpu] = current[cpu];
@@ -559,8 +620,9 @@ release:
             __atomic_store_n(&sm8750_cpucp_owner, 0u, __ATOMIC_RELEASE);
             owned = false;
         }
-        report("\nELDEN_CPU_GOV mode=4 release clean=%u held=%u transfers=%llu\n",
-            clean ? 1u : 0u, owned ? 1u : 0u, governorControl.perf.channel.transfers);
+        report("\nELDEN_CPU_GOV mode=4 release clean=%u held=%u transfers=%llu sc_hits=%u mc_hits=%u\n",
+            clean ? 1u : 0u, owned ? 1u : 0u, governorControl.perf.channel.transfers,
+            govScTurboHits, govMcCapHits);
     }
 done:
     __atomic_store_n(&governorRun, clean && !owned ? 2u : 3u, __ATOMIC_RELEASE);

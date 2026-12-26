@@ -125,6 +125,124 @@ static inline uint32_t silverSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
     if(ioStage)*ioStage=next;
     return kSilverSmoothCap[next];
 }
+/* Phase 3 (Wave 3A opt-in: elden-sc-turbo=1/2): MrCashmere-inspired SC/MC workload split.
+ * Returns true when Prime is active (>=50%) and Silver is light (avg<25%, <=1 core >=50%),
+ * and die temp is strictly below gateMc (default 85.0 C). Exit requires 2 heavy MC windows. */
+struct WorkloadSplit {
+    bool scActive;
+    uint8_t exitStreak;
+};
+static inline bool classifyScTurboMode(const uint8_t busyPct[8],int32_t primeMc,
+                                       int32_t gateMc,WorkloadSplit *st){
+    if(!busyPct||!st)return false;
+    unsigned silverSum=0u,silverHot=0u;
+    for(unsigned c=0u;c<6u;++c){
+        silverSum+=busyPct[c];
+        if(busyPct[c]>=50u)++silverHot;
+    }
+    const unsigned silverAvg=silverSum/6u;
+    const unsigned primeMax=(busyPct[6]>=busyPct[7])?busyPct[6]:busyPct[7];
+    const bool mcHeavy=(silverHot>=2u)||(silverAvg>=30u);
+    const bool scLook=(primeMax>=50u)&&(silverHot<=1u)&&(silverAvg<25u);
+    if(mcHeavy){
+        if(++st->exitStreak>=2u){st->scActive=false;st->exitStreak=2u;}
+    }else if(scLook){
+        st->scActive=true;
+        st->exitStreak=0u;
+    }else{
+        st->exitStreak=0u;
+    }
+    return st->scActive && (primeMc<gateMc);
+}
+/* Phase 3 (Wave 3B opt-in: elden-prime-damped=1): Anti-windup damped 6-stage Prime thermal
+ * controller inspired by chenyuhao0628 ThermalEnvelope.h (Pitfall #13 85.0 C onset & 102.0 C
+ * emergency clamp strictly preserved). */
+static inline uint32_t dampedPrimeThermalCap(int32_t domMc,uint8_t *ioStage,
+                                             int32_t *ioPrevMc,uint64_t nowMs,
+                                             uint64_t *ioStepUpMs,uint64_t *ioRelMs,
+                                             uint64_t relCooldownMs=1000ULL){
+    static const uint32_t kPrimeCap[7]={
+        0u, 3801600u, 3513600u, 3072000u, 2649600u, 2246400u, 1401600u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    int trend=0; /* -1 dropping, 0 stable, +1 raising */
+    if(ioPrevMc){
+        if(*ioPrevMc==0){
+            *ioPrevMc=domMc;
+        }else if(domMc>=*ioPrevMc+500){
+            trend=1; *ioPrevMc=domMc;
+        }else if(domMc<=*ioPrevMc-500){
+            trend=-1; *ioPrevMc=domMc;
+        }
+    }
+    uint8_t next=cur;
+    if(domMc>=102000){
+        /* Unconditional emergency clamp (1401.6 MHz). */
+        next=6u;
+        if(ioStepUpMs)*ioStepUpMs=nowMs;
+        if(ioRelMs)*ioRelMs=nowMs;
+    }else if(domMc>=85000){
+        if(ioRelMs)*ioRelMs=nowMs;
+        const int32_t excess=domMc-85000;
+        if(cur==0u){
+            next=(excess>=5000)?2u:1u;
+            if(ioStepUpMs)*ioStepUpMs=nowMs;
+        }else if(trend<0){
+            /* Dropping temperature >= 85 C: hold flat, never release prematurely. */
+            next=cur;
+        }else if(domMc>=96000){
+            if(cur<5u)next=5u;
+            if(ioStepUpMs)*ioStepUpMs=nowMs;
+        }else if(excess>=5000){
+            /* >= 90 C: urgent defense below 95-102 C redline. */
+            const uint8_t add=(trend>0)?2u:1u;
+            const uint64_t upDwell=250ULL;
+            if(!ioStepUpMs||*ioStepUpMs==0ULL||nowMs<*ioStepUpMs||(nowMs-*ioStepUpMs)>=upDwell){
+                next=(uint8_t)((cur+add>5u)?5u:(cur+add));
+                if(ioStepUpMs)*ioStepUpMs=nowMs;
+            }
+        }else{
+            /* [85, 88) C -> 1000 ms dwell (+1 raising); [88, 90) C -> 500 ms dwell (+1). */
+            const uint64_t upDwell=(excess>=3000)?500ULL:1000ULL;
+            const bool wantStep=(trend>0)||(excess>=3000);
+            const bool dwellOk=!ioStepUpMs||*ioStepUpMs==0ULL||nowMs<*ioStepUpMs||(nowMs-*ioStepUpMs)>=upDwell;
+            if(wantStep&&dwellOk&&cur<5u){
+                next=(uint8_t)(cur+1u);
+                if(ioStepUpMs)*ioStepUpMs=nowMs;
+            }
+        }
+    }else if(domMc>82000){
+        /* (82, 85) C deadband: hold equilibrium flat (zero sawtooth!). */
+        if(cur>0u&&ioRelMs)*ioRelMs=nowMs;
+        next=cur;
+    }else if(domMc>=80000){
+        /* [80, 82] C inside hysteresis: gentle -1 per relCooldownMs, never on raising. */
+        if(cur>0u){
+            if(trend>0){
+                if(ioRelMs)*ioRelMs=nowMs;
+            }else if(!ioRelMs||nowMs<*ioRelMs||(nowMs-*ioRelMs)>=relCooldownMs){
+                next=(uint8_t)(cur-1u);
+                if(ioRelMs)*ioRelMs=nowMs;
+            }
+        }
+    }else if(domMc>=60000){
+        /* [60, 80) C sub-hysteresis: smooth -1 per 500 ms (no bang-bang cliff). */
+        if(cur>0u){
+            if(trend>0){
+                if(ioRelMs)*ioRelMs=nowMs;
+            }else if(!ioRelMs||nowMs<*ioRelMs||(nowMs-*ioRelMs)>=500ULL){
+                next=(uint8_t)(cur-1u);
+                if(ioRelMs)*ioRelMs=nowMs;
+            }
+        }
+    }else{
+        /* Deeply cool (< 60 C): clear immediately. */
+        next=0u;
+        if(ioRelMs)*ioRelMs=nowMs;
+    }
+    if(ioStage)*ioStage=next;
+    return kPrimeCap[next];
+}
 static inline uint64_t now(const Control *c){return c->perf.channel.io.now(c->perf.channel.io.context);}
 static inline bool terminal(const Control *c){return c->phase==Stopped||c->phase==Held||c->phase==Refused;}
 static inline void fail(Control *c,Failure failure,scmi::Result result={}){

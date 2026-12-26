@@ -11,6 +11,7 @@
 //   6. G14-M1a: sched_clutch bounded interactivity delta, clamped intervals, pair ageout.
 
 #include <assert.h>
+#include <memory>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 #define ELDEN_DPU_DIRECT_HOST_TEST 1
 #include "drivers/EldenCpuPower/GovernorControl.h"
 #include "drivers/EldenGpu/EldenGpuDcvsPolicy.h"
+#include "drivers/EldenGpu/EldenSm8750Llcc.h"
 #include "drivers/EldenThermal/EldenTsensSymbols.h"
 #include "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h"
 #include "drivers/EldenWifi/portable/station/upstream/WifiDp.h"
@@ -694,11 +696,91 @@ void test_phase2_prime_smooth_thermal_ladder() {
     printf("PASS Phase2 prime/silver smooth thermal ladders + asymmetric 240ms dwell\n");
 }
 
+void test_phase3_sc_mc_split_damped_and_htw() {
+    // 1. Wave 3A: SC/MC workload split (<85 C gate + 2-window MC exit hysteresis)
+    elden_cpufreq::WorkloadSplit ws = {};
+    const uint8_t scBusy[8] = {5, 5, 5, 5, 5, 5, 100, 52};
+    const uint8_t mcBusy[8] = {100, 100, 100, 100, 100, 100, 100, 100};
+    assert(elden_cpufreq::classifyScTurboMode(scBusy, 79000, 85000, &ws) == true);
+    assert(elden_cpufreq::classifyScTurboMode(scBusy, 85000, 85000, &ws) == false); // strict <85 C
+    assert(elden_cpufreq::classifyScTurboMode(mcBusy, 70000, 85000, &ws) == true);  // 1st MC window (hysteresis)
+    assert(elden_cpufreq::classifyScTurboMode(mcBusy, 70000, 85000, &ws) == false); // 2nd MC window exits SC
+    assert(elden_cpufreq::classifyScTurboMode(scBusy, 70000, 85000, &ws) == true);  // immediate SC re-entry
+
+    // 2. Wave 3B: Anti-windup damped Prime thermal controller
+    uint8_t st = 0u; int32_t prev = 0; uint64_t upMs = 0ULL, relMs = 0ULL;
+    assert(elden_cpufreq::dampedPrimeThermalCap(84000, &st, &prev, 1000, &upMs, &relMs) == 0u && st == 0u);
+    assert(elden_cpufreq::dampedPrimeThermalCap(85500, &st, &prev, 1100, &upMs, &relMs) == 3801600u && st == 1u);
+    // [85, 88) raising within 1000 ms dwell -> MUST hold stage 1!
+    assert(elden_cpufreq::dampedPrimeThermalCap(86500, &st, &prev, 1600, &upMs, &relMs) == 3801600u && st == 1u);
+    // Past 1000 ms dwell -> steps +1 to stage 2!
+    assert(elden_cpufreq::dampedPrimeThermalCap(87200, &st, &prev, 2200, &upMs, &relMs) == 3513600u && st == 2u);
+    // Dropping while >= 85 C -> MUST hold stage 2 (never release prematurely)!
+    assert(elden_cpufreq::dampedPrimeThermalCap(86000, &st, &prev, 4000, &upMs, &relMs) == 3513600u && st == 2u);
+    // (82, 85) C deadband -> holds stage 2 flat (zero sawtooth)!
+    assert(elden_cpufreq::dampedPrimeThermalCap(83500, &st, &prev, 6000, &upMs, &relMs) == 3513600u && st == 2u);
+    // >= 90 C raising -> urgent +2 step (2 -> 4)!
+    assert(elden_cpufreq::dampedPrimeThermalCap(90500, &st, &prev, 6500, &upMs, &relMs) == 2649600u && st == 4u);
+    // >= 96 C -> fast clamp stage 5!
+    assert(elden_cpufreq::dampedPrimeThermalCap(96500, &st, &prev, 6600, &upMs, &relMs) == 2246400u && st == 5u);
+    // >= 102 C -> unconditional emergency clamp stage 6 (1401.6 MHz)!
+    assert(elden_cpufreq::dampedPrimeThermalCap(102000, &st, &prev, 6620, &upMs, &relMs) == 1401600u && st == 6u);
+    // [80, 82] C release cooldown 1000 ms -> holds until elapsed, then -1
+    assert(elden_cpufreq::dampedPrimeThermalCap(81000, &st, &prev, 7000, &upMs, &relMs, 1000ULL) == 1401600u && st == 6u);
+    assert(elden_cpufreq::dampedPrimeThermalCap(81000, &st, &prev, 7620, &upMs, &relMs, 1000ULL) == 2246400u && st == 5u);
+    // [60, 80) C sub-hysteresis -> -1 per 500 ms
+    assert(elden_cpufreq::dampedPrimeThermalCap(75000, &st, &prev, 8150, &upMs, &relMs, 1000ULL) == 2649600u && st == 4u);
+    // < 60 C -> immediate clear to stage 0
+    assert(elden_cpufreq::dampedPrimeThermalCap(59000, &st, &prev, 8200, &upMs, &relMs, 1000ULL) == 0u && st == 0u);
+
+    // 3. Wave 3D: LLCC sliceMask=0x2 activates ONLY SCID 11 (HTW), leaving SCID 9 off & ISLAND1 intact
+    struct MockLlcc {
+        uint32_t regs[3][0x100000 / 4] = {};
+    };
+    static auto mock_llcc_rd = [](void *ck, unsigned blk, uint32_t off, uint32_t *val) -> int {
+        auto *ml = static_cast<MockLlcc *>(ck);
+        if (blk == EldenLlccChannel0 && off == EldenLlccCommonStatus0) { *val = 4u << 28; return 0; }
+        if (blk == EldenLlccBroadcastOr && off == EldenLlccCommonHwInfo) { *val = EldenLlccVersion6; return 0; }
+        const uint32_t i12a0 = EldenLlccAttr0Base + EldenLlccAttrStride * EldenLlccSliceIsland1;
+        const uint32_t i12a1 = EldenLlccAttr1Base + EldenLlccAttrStride * EldenLlccSliceIsland1;
+        if (off == i12a0) { *val = 0x1234u; return 0; }
+        if (off == i12a1) { *val = 0x7FFFFFFFu; return 0; }
+        if (off < sizeof(ml->regs[0])) { *val = ml->regs[blk][off / 4u]; return 0; }
+        *val = 0u; return 0;
+    };
+    static auto mock_llcc_wr = [](void *ck, unsigned blk, uint32_t off, uint32_t val) -> int {
+        auto *ml = static_cast<MockLlcc *>(ck);
+        if (off < sizeof(ml->regs[0])) {
+            ml->regs[blk][off / 4u] = val;
+            // Mirror ACT_CTRL trigger into STATUS on both AND and OR blocks.
+            if (off == EldenLlccSliceGpuHtw * EldenLlccActCtrlStride && (val & EldenLlccActTrig)) {
+                const uint32_t stOff = (off + EldenLlccStatusOffset) / 4u;
+                ml->regs[EldenLlccBroadcastAnd][stOff] = EldenLlccStatusActive | EldenLlccStatusActDone;
+                ml->regs[EldenLlccBroadcastOr][stOff] = EldenLlccStatusActive | EldenLlccStatusActDone;
+            }
+        }
+        return 0;
+    };
+    static auto mock_llcc_delay = [](void *, unsigned) -> int { return 0; };
+    auto ml = std::make_unique<MockLlcc>();
+    EldenLlccIo lio = {ml.get(), mock_llcc_rd, mock_llcc_wr, mock_llcc_delay};
+    EldenLlccState lst = {};
+    assert(elden_llcc_enable_gpu_slices(&lio, &lst, 0x2u, 0u) == EldenLlccOk);
+    assert(lst.island_preserved == 1u);
+    assert(elden_llcc_active_gpu_scid(&lst) == 0u);  // SCID 9 MUST stay OFF!
+    assert(elden_llcc_active_gpu_htw(&lst) == 1u);   // SCID 11 MUST be ON!
+    assert((lst.active & (1ull << EldenLlccSliceGpu)) == 0ull);
+    assert((lst.active & (1ull << EldenLlccSliceGpuHtw)) != 0ull);
+    assert(ml->regs[EldenLlccBroadcastOr][EldenLlccWrsEn / 4u] == 0u);
+    printf("PASS Phase3 Wave 3A (SC/MC split) + 3B (damped anti-windup) + 3D (SCID 11 HTW-only)\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
     test_g14_gb2_scmi_fastchannel();
     test_g14_gb2_perf_mode_and_floor_backoff();
     test_phase2_prime_smooth_thermal_ladder();
+    test_phase3_sc_mc_split_damped_and_htw();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();
