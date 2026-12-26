@@ -295,24 +295,41 @@ bool ArmDTPlatform::configure (IOService *provider)
     platformStageReset ();
   }
 
-  // G14-UX (default-OFF opt-in): elden-model=ipad8,9 overrides root DT model/compatible
-  // so hw.machine=iPad8,9 and hw.model=J417AP natively (enabling Stage Manager support
+  // G14-UX (default-OFF opt-in): elden-model=ipad8,9|ipad13,4 overrides root DT model/compatible
+  // so hw.machine and hw.model match natively (enabling 120Hz game tiers & Stage Manager support
   // without process injection). When unset, 0 mutations -> default iPad7,1 preserved.
   {
     char modelArg[32] = {};
-    if (PE_parse_boot_argn ("elden-model", modelArg, sizeof (modelArg)) &&
-        strcmp (modelArg, "ipad8,9") == 0) {
-      static const char kModel[] = "iPad8,9";
-      static const char kCompat[] = "J417AP\0iPad8,9\0ARM64";
-      OSData *mData = OSData::withBytes (kModel, sizeof (kModel));
-      OSData *cData = OSData::withBytes (kCompat, sizeof (kCompat));
-      if (mData && cData) {
-        provider->setProperty ("model", mData);
-        provider->setProperty ("compatible", cData);
-        IOLog ("ELDEN_UX model_override=iPad8,9 board=J417AP (opt-in elden-model=ipad8,9)\n");
+    if (PE_parse_boot_argn ("elden-model", modelArg, sizeof (modelArg))) {
+      const char *mStr = nullptr;
+      size_t mLen = 0;
+      const char *cStr = nullptr;
+      size_t cLen = 0;
+      const char *boardStr = nullptr;
+      if (strcmp (modelArg, "ipad8,9") == 0) {
+        static const char kModel89[] = "iPad8,9";
+        static const char kCompat89[] = "J417AP\0iPad8,9\0ARM64";
+        mStr = kModel89; mLen = sizeof (kModel89);
+        cStr = kCompat89; cLen = sizeof (kCompat89);
+        boardStr = "J417AP";
+      } else if (strcmp (modelArg, "ipad13,4") == 0) {
+        static const char kModel134[] = "iPad13,4";
+        static const char kCompat134[] = "J517AP\0iPad13,4\0ARM64";
+        mStr = kModel134; mLen = sizeof (kModel134);
+        cStr = kCompat134; cLen = sizeof (kCompat134);
+        boardStr = "J517AP";
       }
-      if (mData) { mData->release (); }
-      if (cData) { cData->release (); }
+      if (mStr && cStr) {
+        OSData *mData = OSData::withBytes (mStr, (unsigned int)mLen);
+        OSData *cData = OSData::withBytes (cStr, (unsigned int)cLen);
+        if (mData && cData) {
+          provider->setProperty ("model", mData);
+          provider->setProperty ("compatible", cData);
+          IOLog ("ELDEN_UX model_override=%s board=%s (opt-in elden-model=%s)\n", mStr, boardStr, modelArg);
+        }
+        if (mData) { mData->release (); }
+        if (cData) { cData->release (); }
+      }
     }
   }
 

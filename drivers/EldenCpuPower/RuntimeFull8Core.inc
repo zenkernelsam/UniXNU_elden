@@ -15,7 +15,140 @@ struct ScmiCl5Guard {
 };
 static uint32_t govPeakKhz[2], govMinKhz[2];
 static uint8_t govThermalStage;
+static uint8_t govPerfMode;
+static uint8_t govLastBusyPct[8];
+static uint32_t govLastProbeCpu, govLastProbeMhz;
+static uint32_t governorFull8MeasureMhz(uint64_t hz) {
+#if defined(__aarch64__)
+    if (!hz) return 0u;
+    uint64_t bestDt = UINT64_MAX;
+    for (unsigned trial = 0u; trial < 3u; ++trial) {
+        uint64_t t0 = 0ULL, t1 = 0ULL, acc = 0ULL, cnt = 12500ULL;
+        __asm__ volatile(
+            "isb\n\t"
+            "mrs %0, cntvct_el0\n\t"
+            "1:\n\t"
+            "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t"
+            "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t"
+            "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t"
+            "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t" "add %2, %2, #1\n\t"
+            "subs %3, %3, #1\n\t"
+            "b.ne 1b\n\t"
+            "isb\n\t"
+            "mrs %1, cntvct_el0\n\t"
+            : "=&r"(t0), "=&r"(t1), "+r"(acc), "+r"(cnt)
+            :
+            : "cc", "memory");
+        if (t1 > t0 && (t1 - t0) < bestDt) bestDt = t1 - t0;
+    }
+    if (!bestDt || bestDt == UINT64_MAX) return 0u;
+    /* 12500 * 16 = 200,000 serial 1-cycle integer adds (pure scalar, 0 FP/SIMD).
+     * MHz = (200000 * hz) / (bestDt * 1000000) = (hz / 5) / bestDt. */
+    return (uint32_t)((hz / 5ULL) / bestDt);
+#else
+    (void)hz;
+    return 0u;
+#endif
+}
+static inline uint32_t governorFull8CurrentCpu(void) {
+#if defined(__aarch64__)
+    uint64_t mpidr = 0ULL;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    /* SM8750P MPIDR: Silver cpu0..5 = Aff2:0 Aff1:0..5, Prime cpu6..7 = Aff2:1 Aff1:0..1. */
+    const uint32_t aff2 = (uint32_t)((mpidr >> 16) & 0xFFu);
+    const uint32_t aff1 = (uint32_t)((mpidr >> 8) & 0xFFu);
+    return (aff2 ? 6u : 0u) + aff1;
+#else
+    return 0u;
+#endif
+}
 static volatile uint64_t govLastTsensSampleUs;
+static uint64_t govLastBattOkTicks;
+static int govLastBattTemp;
+static uint32_t govLastBattEpoch, govBattGraceHits;
+static Window govFcPages[4];
+static uint64_t govFcPagePhys[4];
+static unsigned govFcPageCount;
+static uintptr_t govFcGetVa[2], govFcSetVa[2];
+static bool govFcReady[2];
+static uintptr_t governorFull8MapFcWord(uint64_t physAddr) {
+    if (!physAddr || (physAddr & 3ULL)) return 0;
+    const uint64_t page = physAddr & ~0xFFFULL;
+    const uint64_t off = physAddr & 0xFFFULL;
+    for (unsigned i = 0; i < govFcPageCount; ++i) {
+        if (govFcPagePhys[i] == page && govFcPages[i].address) {
+            return govFcPages[i].address + (uintptr_t)off;
+        }
+    }
+    if (govFcPageCount >= 4u) return 0;
+    Window w = {};
+    if (!map(w, page, 0x1000u)) return 0;
+    govFcPages[govFcPageCount] = w;
+    govFcPagePhys[govFcPageCount] = page;
+    ++govFcPageCount;
+    return w.address + (uintptr_t)off;
+}
+static void governorFull8UnmapFcPages(void) {
+    for (unsigned i = 0; i < govFcPageCount; ++i) unmap(govFcPages[i]);
+    govFcPageCount = 0u;
+    govFcGetVa[0] = govFcGetVa[1] = 0u;
+    govFcSetVa[0] = govFcSetVa[1] = 0u;
+    govFcReady[0] = govFcReady[1] = false;
+}
+static uint32_t governorFull8FcGet(void *, unsigned d) {
+    return (d < 2u && govFcGetVa[d]) ? load(govFcGetVa[d]) : 0u;
+}
+static void governorFull8FcSet(void *, unsigned d, uint32_t value) {
+    if (d < 2u && govFcSetVa[d]) store(govFcSetVa[d], value);
+}
+static bool governorFull8Message(void *ctx, uint32_t protocol, uint32_t message) {
+    /* Read-only SCMI FastChannel discovery (PROTOCOL_MESSAGE_ATTRIBUTES=0x2,
+     * PERF_DESCRIBE_FASTCHANNEL=0xB) for SM8750P NCC0/NCC1 telemetry. */
+    if (protocol == scmi::kPerf && (message == 2u || message == 0xBu)) return true;
+    return governorMessage(ctx, protocol, message);
+}
+static void governorFull8ProbeFastChannels(scmi::Perf *perf, const uint32_t origIdx[2], bool enableMmio) {
+    if (!perf) return;
+    for (unsigned d = 0; d < 2u; ++d) {
+        const scmi::Domain &dom = perf->domain[d];
+        const unsigned hasDomFc = (dom.flags & (1u << 27)) ? 1u : 0u;
+        const uint8_t msgs[2] = { scmi::kLevelGet, scmi::kLevelSet };
+        uint64_t getChan = 0, setChan = 0;
+        bool getNoDb = false, setNoDb = false;
+        for (unsigned mi = 0; mi < 2u; ++mi) {
+            uint32_t maTx = msgs[mi], maRx[1] = {0}, maBytes = 0;
+            scmi::Result mr = scmi::transfer(&perf->channel, scmi::kPerf, 2u, &maTx, 1u, maRx, 1u, &maBytes);
+            uint32_t fcTx[2] = { d, msgs[mi] }, fcRx[11] = {0}, fcBytes = 0;
+            scmi::Result fr = scmi::transfer(&perf->channel, scmi::kPerf, 0xBu, fcTx, 2u, fcRx, 11u, &fcBytes);
+            uint64_t chanAddr = (uint64_t)fcRx[2] | ((uint64_t)fcRx[3] << 32);
+            const bool valid = scmi::ok(mr) && (maRx[0] & 1u) && scmi::ok(fr) &&
+                               fcBytes >= 20u && fcRx[4] == 4u && chanAddr != 0ULL && !(fcRx[0] & 1u);
+            if (mi == 0u && valid) { getChan = chanAddr; getNoDb = true; }
+            if (mi == 1u && valid) { setChan = chanAddr; setNoDb = true; }
+            report("\nELDEN_CPU_GOV mode=4 fc-probe domain=%u dom_fc=%u msg=%u mattr_err=%u/%d mattr=0x%x fc_err=%u/%d attr=0x%x rate=%u chan=0x%llx sz=%u valid=%u\n",
+                d, hasDomFc, (unsigned)msgs[mi],
+                (unsigned)mr.error, mr.status, maRx[0],
+                (unsigned)fr.error, fr.status, fcRx[0], fcRx[1] & 0xfffffu,
+                (unsigned long long)chanAddr, fcRx[4], valid ? 1u : 0u);
+        }
+        if (enableMmio && hasDomFc && getNoDb && setNoDb && getChan && setChan) {
+            uintptr_t gva = governorFull8MapFcWord(getChan);
+            uintptr_t sva = governorFull8MapFcWord(setChan);
+            uint32_t fcRaw = gva ? load(gva) : 0u;
+            uint32_t fcIdx = 0u;
+            const uint32_t mbIdx = origIdx[d];
+            const uint32_t mbRaw = (mbIdx < dom.count) ? dom.levels[mbIdx].value : 0u;
+            const bool idxOk = gva && sva && scmi::levelIndex(dom, fcRaw, &fcIdx) && (fcIdx == mbIdx);
+            if (idxOk) {
+                govFcGetVa[d] = gva;
+                govFcSetVa[d] = sva;
+                govFcReady[d] = true;
+            }
+            report("\nELDEN_CPU_GOV mode=4 fc-init domain=%u get_raw=0x%x get_idx=%u mb_raw=0x%x mb_idx=%u enabled=%u\n",
+                d, fcRaw, fcIdx, mbRaw, mbIdx, idxOk ? 1u : 0u);
+        }
+    }
+}
 static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     outCapKhz[0] = 0u; outCapKhz[1] = 0u;
     int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
@@ -53,9 +186,31 @@ static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr
         !elden_recovery_armed() || native_owner_data_status || !elden_init_exec_accepted ||
         elden_recovery_deadline_remaining() < 15) return false;
     int temperature = 0; uint32_t e = 0, cycle = 0;
-    /* G14-E10 / G14-GB2: Align battery cutoff with unified 45.0 C gate. */
-    if (!elden_battery_temperature_get(&temperature, &e, &cycle) || !e || !cycle ||
-        temperature < 500 || temperature > 4500 || (expectedEpoch && expectedEpoch != e)) return false;
+    /* G14-E10 / G14-GB2: Align battery cutoff with unified 45.0 C gate.
+     * On transient PMIC/AC debounce cache expiry (!elden_battery_temperature_get),
+     * hold up to 30 s grace ONLY when an earlier valid in-range sample exists for
+     * the same epoch. Any valid reading outside [5.0, 45.0] C fails closed immediately. */
+    if (!elden_battery_temperature_get(&temperature, &e, &cycle)) {
+        const uint64_t hz = counterFrequency();
+        const uint64_t nowTicks = counter(nullptr);
+        if (expectedEpoch && hz && govLastBattEpoch == expectedEpoch &&
+            govLastBattTemp >= 500 && govLastBattTemp <= 4500 &&
+            govLastBattOkTicks && nowTicks >= govLastBattOkTicks &&
+            (nowTicks - govLastBattOkTicks) <= 30ULL * hz) {
+            if (++govBattGraceHits <= 4u) {
+                report("\nELDEN_CPU_GOV mode=4 batt-grace hit=%u age-ms=%llu last-temp=%d epoch=%u\n",
+                    govBattGraceHits, (unsigned long long)((nowTicks - govLastBattOkTicks) / (hz / 1000ULL)),
+                    govLastBattTemp, govLastBattEpoch);
+            }
+            if (epoch) *epoch = expectedEpoch;
+            return true;
+        }
+        return false;
+    }
+    if (!e || !cycle || temperature < 500 || temperature > 4500 || (expectedEpoch && expectedEpoch != e)) return false;
+    govLastBattOkTicks = counter(nullptr);
+    govLastBattTemp = temperature;
+    govLastBattEpoch = e;
     if (epoch) *epoch = e;
     return true;
 }
@@ -70,14 +225,16 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
     const auto &c = governorControl;
     uint32_t cur0 = c.governor.domain[0].khz[c.governor.domain[0].level];
     uint32_t cur1 = c.governor.domain[1].khz[c.governor.domain[1].level];
-    report("\nELDEN_CPU_GOV mode=4 phase=%s elapsed-ms=%llu state=%u error=%u scmi=%u/%d windows=%u sets=%u confirmed=%u restore=%u/%u levels=%u,%u table-khz=%u,%u peak-khz=%u,%u min-khz=%u,%u caps=%u,%u screen=%u lowered=%u transient=%u\n",
+    report("\nELDEN_CPU_GOV m=4 %s t=%llu s=%u e=%u w=%u sc=%u/%u fc=%u/%u r=%u/%u lv=%u,%u k=%u,%u pk=%u,%u pr=%u ts=%u pc=%u pm=%u b8=%u,%u,%u,%u,%u,%u,%u,%u\n",
         phase, (counter(nullptr) - started) / (hz / 1000), (unsigned)c.phase, (unsigned)c.failure,
-        (unsigned)c.error.error, c.error.status, c.windows, c.sets, c.confirmations,
+        c.windows, c.sets, c.confirmations,
+        c.fcSets, c.fcConfirms,
         c.restoreConfirmed, c.restoreSets,
         c.governor.domain[0].level, c.governor.domain[1].level,
-        cur0, cur1, govPeakKhz[0], govPeakKhz[1], govMinKhz[0], govMinKhz[1],
-        c.ceiling[0], c.ceiling[1],
-        c.governor.screenOff ? 1u : 0u, c.governor.lowered ? 1u : 0u, c.transientErrors);
+        cur0, cur1, govPeakKhz[0], govPeakKhz[1],
+        (unsigned)govPerfMode, (unsigned)govThermalStage, govLastProbeCpu, govLastProbeMhz,
+        (unsigned)govLastBusyPct[0], (unsigned)govLastBusyPct[1], (unsigned)govLastBusyPct[2], (unsigned)govLastBusyPct[3],
+        (unsigned)govLastBusyPct[4], (unsigned)govLastBusyPct[5], (unsigned)govLastBusyPct[6], (unsigned)govLastBusyPct[7]);
 }
 static void governorFull8Worker(void) {
     unsigned idle = 0;
@@ -85,6 +242,10 @@ static void governorFull8Worker(void) {
     bool owned = false, clean = true; uint32_t epoch = 0;
     EldenCpuTicks previous[8] = {}, current[8] = {};
     unsigned wait = 0;
+    govLastBattOkTicks = 0ULL;
+    govLastBattTemp = 0;
+    govLastBattEpoch = 0u;
+    govBattGraceHits = 0u;
     for (; wait < 2400 && !__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE); ++wait) {
         if (governorFull8Ready(0, &epoch) && elden_recovery_deadline_remaining() >= 60 && sampleLoads(previous)) break;
         IOSleep(100);
@@ -116,11 +277,16 @@ static void governorFull8Worker(void) {
             report("\nELDEN_CPU_GOV mode=4 refused timebase\n");
             goto release;
         }
-        scmi::Io io = {nullptr, read, write, ring, counter, pause, governorThreadAllowed, hz, 30, governorMessage};
+        scmi::Io io = {nullptr, read, write, ring, counter, pause, governorThreadAllowed, hz, 30, governorFull8Message};
         /* G14-GB2: Full SM8750P performance ceilings (Silver 3532.8 MHz, Prime 4320.0 MHz)
          * guarded by 85 C passive TSENS thermal ceiling; override via elden-cpu-cap0/cap1. */
         unsigned soffCap = 1;
         PE_parse_boot_argn("elden-screenoff-cap", &soffCap, sizeof(soffCap));
+        unsigned perfArg = 0;
+        PE_parse_boot_argn("elden-cpu-perf", &perfArg, sizeof(perfArg));
+        govPerfMode = (perfArg == 1u) ? 1u : 0u;
+        govLastProbeCpu = 0u; govLastProbeMhz = 0u;
+        for (unsigned i = 0; i < 8u; ++i) govLastBusyPct[i] = 0u;
         unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;
         PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
         PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
@@ -129,7 +295,7 @@ static void governorFull8Worker(void) {
         govMinKhz[0] = govMinKhz[1] = 0u;
         govThermalStage = 0u;
         govLastTsensSampleUs = 0ULL;
-        const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true};
+        const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true, govPerfMode != 0u};
         bool initialized = false;
         {
             ScmiCl5Guard scmiGuard;
@@ -146,6 +312,19 @@ static void governorFull8Worker(void) {
                 report("\nELDEN_CPU_GOV mode=4 domain=%u name=%s levels=%u orig=%u(%u) cap=%u(%u) sustained=%u\n",
                     d, dom.name, dom.count, governorControl.original[d], origKhz,
                     governorControl.ceiling[d], ceilKhz, dom.sustainedKhz);
+            }
+            {
+                ScmiCl5Guard scmiGuard;
+                unsigned fcEnable = 1u;
+                PE_parse_boot_argn("elden-cpu-fc", &fcEnable, sizeof(fcEnable));
+                governorFull8ProbeFastChannels(&governorControl.perf, governorControl.original, fcEnable != 0u);
+                if (govFcReady[0] || govFcReady[1]) {
+                    governorControl.fcCtx = nullptr;
+                    governorControl.fcGet = governorFull8FcGet;
+                    governorControl.fcSet = governorFull8FcSet;
+                    governorControl.fcActive[0] = govFcReady[0];
+                    governorControl.fcActive[1] = govFcReady[1];
+                }
             }
         }
         governorFull8Report(initialized ? "active" : "refused", started, hz);
@@ -168,6 +347,11 @@ static void governorFull8Worker(void) {
                 if (!sampleLoads(current) || !governorWindows(previous, current, hz, tick, input.cpu)) {
                     elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
                     input.stop = true;
+                } else {
+                    for (unsigned cpu = 0; cpu < 8u; ++cpu) {
+                        const auto &cw = input.cpu[cpu];
+                        govLastBusyPct[cpu] = cw.span ? (uint8_t)((cw.busy * 100ULL) / cw.span) : 0u;
+                    }
                 }
                 for (unsigned cpu = 0; cpu < 8; ++cpu) previous[cpu] = current[cpu];
                 if (input.stop || !input.ready || governorControl.stopping) {
@@ -209,6 +393,8 @@ static void governorFull8Worker(void) {
                     governorFull8Report("screenoff-capped", started, hz);
                 }
                 if (at - printed >= 5 * hz) {
+                    govLastProbeCpu = governorFull8CurrentCpu();
+                    govLastProbeMhz = governorFull8MeasureMhz(hz);
                     governorFull8Report("running", started, hz);
                     printed = at;
                 }
@@ -222,6 +408,7 @@ release:
         bool free = clean && (!governorControl.perf.channel.transfers || (shared.address && (read(nullptr, scmi::kChannelStatus) & scmi::kChannelFree)));
         clean = clean && free;
         if (clean) {
+            governorFull8UnmapFcPages();
             unmap(shared); unmap(tx);
             __atomic_store_n(&sm8750_cpucp_owner, 0u, __ATOMIC_RELEASE);
             owned = false;

@@ -10,7 +10,7 @@ namespace elden_cpufreq {
 enum Phase {Cold, Running, Confirming, Restoring, Stopped, Held, Refused};
 enum Failure {None, Configuration, Probe, Capabilities, Readback, Transport,
     Rejected, ConfirmationTimeout, ReadinessLost, InvalidWindow, Clock,FirmwareError};
-struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;bool tolerateTransient=false;};
+struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;bool tolerateTransient=false;bool perfMode=false;};
 struct Input {
     bool ready,stop;
     uint32_t touches;
@@ -34,6 +34,17 @@ struct Control {
     uint32_t transientErrors,lastErrDomain,lastErrTarget,lastErrKhz;
     uint8_t lastErrMsg,lastErrError;
     int32_t lastErrStatus;
+    /* Wave 2: Optional verified SM8750P SCMI FastChannel MMIO (doorbell-free 4B GET/SET). */
+    void *fcCtx;
+    uint32_t (*fcGet)(void *ctx,unsigned d);
+    void (*fcSet)(void *ctx,unsigned d,uint32_t value);
+    bool fcActive[2];
+    uint32_t fcSets,fcConfirms;
+    /* Wave 2 (G14-GB2): Opt-in foreground performance governor profile (elden-cpu-perf=1).
+     * Never overrides thermalCapKhz (85 C passive wall) or screen-off caps. */
+    bool perfMode;
+    uint32_t perfFloor[2];
+    uint64_t perfHoldUntil[2];
 };
 
 static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
@@ -58,6 +69,9 @@ static inline void recordTransient(Control *c,unsigned d,unsigned target,const s
 static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bool ready){
     if(c->phase!=Cold)return false;
     c->tolerateTransient=cfg.tolerateTransient;
+    c->perfMode=cfg.perfMode;
+    c->perfFloor[0]=c->perfFloor[1]=0u;
+    c->perfHoldUntil[0]=c->perfHoldUntil[1]=0ULL;
     if(!ready||!io.now||!io.allowed||!io.allowMessage||!io.read32||!io.write32||!io.ring||
        io.hz<1000000||io.hz>100000000||!io.timeoutMs||io.timeoutMs>30){
         c->phase=Refused;fail(c,Configuration);return false;
@@ -97,6 +111,11 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         domain.floor=cpufreq::clip(domain.floor,cap);domain.touch=cpufreq::clip(domain.touch,cap);
         domain.gpu=cpufreq::clip(domain.gpu,cap);domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
+        if(c->perfMode){
+            /* Keep idle floor low (0 -> normal governorStep) to avoid burning battery/thermals
+             * at idle; rely on 1-window >=50% busy jump to ceiling + 400 ms hold for bursts. */
+            c->perfFloor[d]=0u;
+        }
     }
     c->lastNow=now(c);c->phase=Running;return true;
 }
@@ -111,7 +130,19 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     }
     if(now(c)<c->nextSet[d])return false;
     if(restore)c->restoreAttempted[d]=true;
-    bool wasDirty=c->dirty[d];c->dirty[d]=true;c->permitSet=true;
+    bool wasDirty=c->dirty[d];c->dirty[d]=true;
+    if(c->fcActive[d]&&c->fcSet){
+        c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
+        ++c->sets;++c->fcSets;if(restore)++c->restoreSets;
+        uint64_t at=now(c),rate=(uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
+        const uint64_t minGap=cpufreq::ticks(c->perf.channel.io.hz,2);
+        if(rate<minGap)rate=minGap;
+        c->nextSet[d]=at+rate;
+        c->pendingDomain=d;c->pendingTarget=target;c->pendingRestore=restore;c->observed=UINT32_MAX;
+        c->pendingDeadline=at+cpufreq::ticks(c->perf.channel.io.hz,500);
+        c->nextRead=at+minGap;c->phase=Confirming;return true;
+    }
+    c->permitSet=true;
     scmi::Result result=scmi::levelSet(&c->perf,d,target);
     c->permitSet=false;
     ++c->sets;if(restore)++c->restoreSets;
@@ -151,6 +182,37 @@ static inline void restoreNext(Control *c){
 }
 static inline void confirm(Control *c){
     uint64_t at=now(c);if(at<c->nextRead)return;
+    if(c->fcActive[c->pendingDomain]&&c->fcGet){
+        unsigned d=c->pendingDomain;
+        uint32_t raw=c->fcGet(c->fcCtx,d),index=0;
+        c->nextRead=at+cpufreq::ticks(c->perf.channel.io.hz,2);
+        if(scmi::levelIndex(c->perf.domain[d],raw,&index)){
+            c->observed=index;
+            if(index==c->pendingTarget){
+                cpufreq::governorSet(&c->governor,d,index,at);c->requested[d]=index;
+                if(c->pendingRestore){c->dirty[d]=false;++c->restoreConfirmed;}
+                else {++c->confirmations;++c->fcConfirms;c->nextDomain=1u-d;}
+                if(c->stopping)restoreNext(c);else c->phase=Running;
+                return;
+            }
+        }
+        if(at>=c->pendingDeadline){
+            if(c->tolerateTransient&&!c->pendingRestore){
+                if(c->observed<c->perf.domain[d].count){
+                    cpufreq::governorSet(&c->governor,d,c->observed,at);c->requested[d]=c->observed;
+                }
+                c->nextDomain=1u-d;
+                /* Wave 2 fix: When firmware clamps above a lower target (e.g. NCC1 level=0->1),
+                 * back off 5 s instead of retrying every 40 ms and starving NCC0 stepping. */
+                const uint64_t backMs=(c->observed<c->perf.domain[d].count&&c->pendingTarget<c->observed)?5000u:40u;
+                c->nextSet[d]=at+cpufreq::ticks(c->perf.channel.io.hz,backMs);
+                if(c->stopping)restoreNext(c);else c->phase=Running;
+                return;
+            }
+            fail(c,ConfirmationTimeout);c->phase=Held;
+        }
+        return;
+    }
     if(at>c->pendingDeadline){
         if(c->tolerateTransient&&!c->pendingRestore){
             /* R2-CPU-01: Never adopt unconfirmed pendingTarget or fabricate confirmation count on timeout. */
@@ -240,6 +302,23 @@ static inline void step(Control *c,const Input &input){
     }
     uint32_t target[2]={};
     cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
+    if(c->perfMode&&!c->governor.lowered){
+        const uint64_t holdTicks=cpufreq::ticks(c->perf.channel.io.hz,400);
+        for(unsigned d=0;d<2;++d){
+            const unsigned cStart=(d==0u)?0u:6u,cEnd=(d==0u)?6u:8u;
+            bool busyHalf=false;
+            for(unsigned cpu=cStart;cpu<cEnd;++cpu){
+                const cpufreq::CpuWindow &w=input.cpu[cpu];
+                if(w.span&&w.busy*2ULL>=w.span){busyHalf=true;break;}
+            }
+            if(busyHalf)c->perfHoldUntil[d]=at+holdTicks;
+            if(at<c->perfHoldUntil[d]){
+                if(target[d]<c->ceiling[d])target[d]=c->ceiling[d];
+            }else if(target[d]<c->perfFloor[d]){
+                target[d]=c->perfFloor[d];
+            }
+        }
+    }
     for(unsigned d=0;d<2;++d){
         if(input.thermalCapKhz[d]>0u){
             const uint32_t tcap=cpufreq::capIndex(c->perf.domain[d],input.thermalCapKhz[d]);
