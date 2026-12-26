@@ -5,6 +5,7 @@
  * guarded by live TSENS 85 C passive thermal ceiling (with 3 C hysteresis)
  * and <= 45.0 C battery thermal cutoff. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+extern "C" int32_t arm64_icache_pipt_state __attribute__((weak_import));
 extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
 #define ELDEN_TSENS_SYM_ATTR __attribute__((weak_import))
 #include "EldenTsensSymbols.h"
@@ -17,8 +18,119 @@ static uint32_t govPeakKhz[2], govMinKhz[2];
 static uint8_t govThermalStage[2];
 static int32_t govLastCpuMc[3];
 static uint8_t govPerfMode;
+static uint8_t govPrimeSmooth = 1u;
+static uint8_t govSilverSmooth = 0u;
+static uint32_t govPrimeDwellMs = 240u;
+static uint64_t govThermalStepMs[2];
 static uint8_t govLastBusyPct[8];
 static uint32_t govLastProbeCpu, govLastProbeMhz;
+static void governorDumpCpuIds(void) {
+#if defined(__aarch64__)
+    uint64_t midr=0, isar0=0, isar1=0, isar2=0, pfr0=0, pfr1=0;
+    uint64_t mmfr0=0, mmfr1=0, mmfr2=0, ctr=0, sctlr=0, tcr=0, mair=0, actlr=0;
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(isar1));
+    __asm__ volatile("mrs %0, id_aa64isar2_el1" : "=r"(isar2));
+    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1));
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+    __asm__ volatile("mrs %0, id_aa64mmfr2_el1" : "=r"(mmfr2));
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
+    __asm__ volatile("mrs %0, mair_el1" : "=r"(mair));
+    __asm__ volatile("mrs %0, actlr_el1" : "=r"(actlr));
+    const int32_t pipt = (&arm64_icache_pipt_state != nullptr) ? arm64_icache_pipt_state : -99;
+    report("\nELDEN_CPU_ID midr=0x%llx isar0=0x%llx isar1=0x%llx isar2=0x%llx pfr0=0x%llx pfr1=0x%llx\n",
+        (unsigned long long)midr, (unsigned long long)isar0, (unsigned long long)isar1,
+        (unsigned long long)isar2, (unsigned long long)pfr0, (unsigned long long)pfr1);
+    report("\nELDEN_CPU_SYS mmfr0=0x%llx mmfr1=0x%llx mmfr2=0x%llx ctr=0x%llx sctlr=0x%llx tcr=0x%llx mair=0x%llx actlr=0x%llx pipt=%d\n",
+        (unsigned long long)mmfr0, (unsigned long long)mmfr1, (unsigned long long)mmfr2,
+        (unsigned long long)ctr, (unsigned long long)sctlr, (unsigned long long)tcr,
+        (unsigned long long)mair, (unsigned long long)actlr, (int)pipt);
+#endif
+}
+static void governorDumpDrv2BcamsReadOnly(void) {
+    Window dbWin = {}, rscWin = {};
+    if (!map(dbWin, 0x81C60000ULL, 0x20000u) || !map(rscWin, 0x16520000ULL, 0x10000u)) {
+        if (dbWin.address) unmap(dbWin);
+        if (rscWin.address) unmap(rscWin);
+        report("\nELDEN_DRV2_BCM map-fail\n");
+        return;
+    }
+    const uintptr_t dbBase = dbWin.address;
+    const uint32_t magic = load(dbBase + 4u);
+    static const char kNames[5][4] = { {'S','H','0',0}, {'S','H','1',0}, {'M','C','0',0}, {'A','C','V',0}, {'C','N','0',0} };
+    uint32_t addrs[5] = {}, units[5] = {};
+    uint16_t widths[5] = {};
+    uint8_t vcds[5] = {};
+    if (magic == 0x0C0330DBu) {
+        for (unsigned s = 0; s < 8u; ++s) {
+            const uint32_t hdrOff = 8u + s * 16u;
+            const uint32_t h0 = load(dbBase + hdrOff);
+            const uint32_t h1 = load(dbBase + hdrOff + 4u);
+            const uint16_t slvId = (uint16_t)(h0 & 0xFFFFu);
+            if (!slvId) break;
+            if (slvId != 5u) continue;
+            const uint32_t tableOff = 144u + ((h0 >> 16) & 0xFFFFu);
+            const uint32_t dataOff = 144u + (h1 & 0xFFFFu);
+            const uint32_t cnt = (h1 >> 16) & 0xFFFFu;
+            for (unsigned e = 0; e < cnt; ++e) {
+                const uint32_t eo = tableOff + e * 24u;
+                if (eo + 24u > 0x20000u) break;
+                const uint32_t w0 = load(dbBase + eo), w1 = load(dbBase + eo + 4u);
+                const uint32_t addr = load(dbBase + eo + 16u);
+                const uint32_t wAux = load(dbBase + eo + 20u);
+                const uint32_t aLen = wAux & 0xFFFFu;
+                const uint32_t aOff = dataOff + ((wAux >> 16) & 0xFFFFu);
+                char nm[8];
+                nm[0]=(char)(w0&0xff); nm[1]=(char)((w0>>8)&0xff); nm[2]=(char)((w0>>16)&0xff); nm[3]=(char)((w0>>24)&0xff);
+                nm[4]=(char)(w1&0xff); nm[5]=(char)((w1>>8)&0xff); nm[6]=(char)((w1>>16)&0xff); nm[7]=(char)((w1>>24)&0xff);
+                for (unsigned k = 0; k < 5u; ++k) {
+                    if (nm[0]==kNames[k][0] && nm[1]==kNames[k][1] && nm[2]==kNames[k][2] && !nm[3] && !nm[4] && !nm[5] && !nm[6] && !nm[7]) {
+                        addrs[k] = addr;
+                        if (aLen >= 8u && aOff + 8u <= 0x20000u) {
+                            units[k] = load(dbBase + aOff);
+                            const uint32_t aux1 = load(dbBase + aOff + 4u);
+                            widths[k] = (uint16_t)(aux1 & 0xFFFFu);
+                            vcds[k] = (uint8_t)((aux1 >> 16) & 0xFFu);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uintptr_t rsc = rscWin.address;
+    const uint32_t hw = load(rsc);
+    const uint32_t major = (hw >> 16) & 0xFFu;
+    const uint32_t ctrlOff = (major == 2u) ? 0x14u : 0x24u;
+    const uint32_t msgOff = (major == 2u) ? 0x30u : 0x34u;
+    const uint32_t stride = (major == 2u) ? 20u : 24u;
+    report("\nELDEN_DRV2_BCM magic=0x%x hw=0x%x SH0=0x%x(u=%u,w=%u,v=%u) SH1=0x%x(u=%u,w=%u,v=%u) MC0=0x%x(u=%u,w=%u,v=%u) ACV=0x%x CN0=0x%x\n",
+        magic, hw, addrs[0], units[0], widths[0], vcds[0], addrs[1], units[1], widths[1], vcds[1],
+        addrs[2], units[2], widths[2], vcds[2], addrs[3], addrs[4]);
+    for (unsigned slot = 0; slot < 3u; ++slot) {
+        const uint32_t b = 0xD00u + slot * 0x2A0u;
+        const uint32_t ctl = load(rsc + b + ctrlOff);
+        for (unsigned i = 0; i < 16u; ++i) {
+            const uint32_t at = b + msgOff + i * stride;
+            if (at + 12u > 0x10000u) break;
+            const uint32_t addr = load(rsc + at + 4u);
+            const uint32_t data = load(rsc + at + 8u);
+            if (!addr) continue;
+            for (unsigned k = 0; k < 5u; ++k) {
+                if (addrs[k] && addr == addrs[k]) {
+                    report("\nELDEN_DRV2_TCS slot=%u ctl=0x%x i=%u %c%c%c addr=0x%x data=0x%x\n",
+                        slot, ctl, i, kNames[k][0], kNames[k][1], kNames[k][2], addr, data);
+                }
+            }
+        }
+    }
+    unmap(rscWin);
+    unmap(dbWin);
+}
 static uint32_t governorFull8MeasureMhz(uint64_t hz) {
 #if defined(__aarch64__)
     if (!hz) return 0u;
@@ -153,12 +265,16 @@ static void governorFull8ProbeFastChannels(scmi::Perf *perf, const uint32_t orig
 static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     outCapKhz[0] = 0u; outCapKhz[1] = 0u;
     int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
-    /* Refresh TSENS every 60 ms (not 500 ms) so passive 85 C stages catch fast spikes before 104 C. */
-    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs, 60000ULL)) return;
+    int32_t lastMax = govLastCpuMc[0];
+    if (govLastCpuMc[1] > lastMax) lastMax = govLastCpuMc[1];
+    if (govLastCpuMc[2] > lastMax) lastMax = govLastCpuMc[2];
+    /* Refresh TSENS every 20 ms when approaching 85 C (>=78 C), else 60 ms. */
+    const uint64_t maxAgeUs = (lastMax >= 78000) ? 20000ULL : 60000ULL;
+    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs, maxAgeUs)) return;
     for (unsigned g = 0; g < 3u; ++g) govLastCpuMc[g] = groups[g];
     const int32_t cpussMc = (groups[2] != ELDEN_TSENS_THERMAL_NONE && groups[2] >= -40000 && groups[2] <= 150000)
         ? groups[2] : ELDEN_TSENS_THERMAL_NONE;
-    /* Per-domain 4-stage passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling).
+    /* Per-domain passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling).
      * NCC0 (Silver) tracks max(CPU_D0, CPUSS); NCC1 (Prime) tracks max(CPU_D1, CPUSS). */
     static const uint32_t kStageCap[2][5] = {
         { 0u, 3072000u, 2745600u, 2000000u, 1200000u },
@@ -172,6 +288,14 @@ static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
             domMc = cpussMc;
         }
         if (domMc == ELDEN_TSENS_THERMAL_NONE) continue;
+        if (d == 1u && govPrimeSmooth != 0u) {
+            outCapKhz[d] = elden_cpufreq::primeSmoothThermalCap(domMc, &govThermalStage[d], nowMs, &govThermalStepMs[d], govPrimeDwellMs);
+            continue;
+        }
+        if (d == 0u && govSilverSmooth != 0u) {
+            outCapKhz[d] = elden_cpufreq::silverSmoothThermalCap(domMc, &govThermalStage[d], nowMs, &govThermalStepMs[d], govPrimeDwellMs);
+            continue;
+        }
         const uint8_t cur = govThermalStage[d];
         const int32_t t1 = (cur >= 1u) ? 82000 : 85000;
         const int32_t t2 = (cur >= 2u) ? 87000 : 90000;
@@ -294,6 +418,18 @@ static void governorFull8Worker(void) {
         unsigned perfArg = 0;
         PE_parse_boot_argn("elden-cpu-perf", &perfArg, sizeof(perfArg));
         govPerfMode = (perfArg == 1u) ? 1u : 0u;
+        unsigned smoothArg = 1u;
+        PE_parse_boot_argn("elden-prime-smooth", &smoothArg, sizeof(smoothArg));
+        govPrimeSmooth = (smoothArg != 0u) ? 1u : 0u;
+        unsigned silSmoothArg = 0u;
+        PE_parse_boot_argn("elden-silver-smooth", &silSmoothArg, sizeof(silSmoothArg));
+        govSilverSmooth = (silSmoothArg != 0u) ? 1u : 0u;
+        unsigned dwellArg = 240u;
+        PE_parse_boot_argn("elden-prime-dwell-ms", &dwellArg, sizeof(dwellArg));
+        govPrimeDwellMs = (dwellArg <= 2000u) ? dwellArg : 240u;
+        govThermalStepMs[0] = govThermalStepMs[1] = 0ULL;
+        governorDumpCpuIds();
+        governorDumpDrv2BcamsReadOnly();
         govLastProbeCpu = 0u; govLastProbeMhz = 0u;
         for (unsigned i = 0; i < 8u; ++i) govLastBusyPct[i] = 0u;
         unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;

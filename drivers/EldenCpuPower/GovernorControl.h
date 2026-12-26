@@ -51,6 +51,80 @@ static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
     return elden_cpu_perf_query(protocol,message)||
         (c&&c->permitSet&&protocol==scmi::kPerf&&message==scmi::kLevelSet);
 }
+/* Phase 2 (Track B): Smooth 6-stage HA2A1PT2 NCC1 (Prime) passive thermal ladder
+ * with asymmetric anti-oscillation dwell (instant step-down to lower freq on heat,
+ * bounded 1-stage-per-upDwellMs step-up on cooling).
+ * Strictly preserves 85.0 C passive onset and 102.0 C emergency clamp (1401.6 MHz). */
+static inline uint32_t primeSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
+                                             uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
+                                             uint64_t upDwellMs=0ULL){
+    static const uint32_t kPrimeSmoothCap[7]={
+        0u, 3801600u, 3513600u, 3072000u, 2649600u, 2246400u, 1401600u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    const int32_t t1=(cur>=1u)?82000:85000;
+    const int32_t t2=(cur>=2u)?85000:88000;
+    const int32_t t3=(cur>=3u)?89000:92000;
+    const int32_t t4=(cur>=4u)?93000:96000;
+    const int32_t t5=(cur>=5u)?96000:99000;
+    const int32_t t6=(cur>=6u)?99000:102000;
+    uint8_t next=0u;
+    if(domMc>=t6)next=6u;
+    else if(domMc>=t5)next=5u;
+    else if(domMc>=t4)next=4u;
+    else if(domMc>=t3)next=3u;
+    else if(domMc>=t2)next=2u;
+    else if(domMc>=t1)next=1u;
+    if(upDwellMs>0ULL && ioStepMs){
+        if(next>cur){
+            *ioStepMs=nowMs;
+        }else if(next<cur){
+            if(nowMs<*ioStepMs || (nowMs-*ioStepMs)<upDwellMs){
+                next=cur;
+            }else{
+                next=(uint8_t)(cur-1u);
+                *ioStepMs=nowMs;
+            }
+        }
+    }
+    if(ioStage)*ioStage=next;
+    return kPrimeSmoothCap[next];
+}
+/* Phase 2 (Track B/C opt-in: elden-silver-smooth=1): Smooth 5-stage HA2A1PT2 NCC0 (Silver)
+ * ladder preserving 85.0 C passive onset and 102.0 C emergency clamp (1200 MHz). */
+static inline uint32_t silverSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
+                                              uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
+                                              uint64_t upDwellMs=0ULL){
+    static const uint32_t kSilverSmoothCap[6]={
+        0u, 3321600u, 3072000u, 2745600u, 2227200u, 1200000u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    const int32_t t1=(cur>=1u)?82000:85000;
+    const int32_t t2=(cur>=2u)?86000:89000;
+    const int32_t t3=(cur>=3u)?90000:93000;
+    const int32_t t4=(cur>=4u)?94000:97000;
+    const int32_t t5=(cur>=5u)?99000:102000;
+    uint8_t next=0u;
+    if(domMc>=t5)next=5u;
+    else if(domMc>=t4)next=4u;
+    else if(domMc>=t3)next=3u;
+    else if(domMc>=t2)next=2u;
+    else if(domMc>=t1)next=1u;
+    if(upDwellMs>0ULL && ioStepMs){
+        if(next>cur){
+            *ioStepMs=nowMs;
+        }else if(next<cur){
+            if(nowMs<*ioStepMs || (nowMs-*ioStepMs)<upDwellMs){
+                next=cur;
+            }else{
+                next=(uint8_t)(cur-1u);
+                *ioStepMs=nowMs;
+            }
+        }
+    }
+    if(ioStage)*ioStage=next;
+    return kSilverSmoothCap[next];
+}
 static inline uint64_t now(const Control *c){return c->perf.channel.io.now(c->perf.channel.io.context);}
 static inline bool terminal(const Control *c){return c->phase==Stopped||c->phase==Held||c->phase==Refused;}
 static inline void fail(Control *c,Failure failure,scmi::Result result={}){

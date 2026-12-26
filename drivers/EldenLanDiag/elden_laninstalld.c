@@ -1145,6 +1145,80 @@ static void handle_client(int cfd) {
         return;
     }
 
+    if (strcmp(target, "/sysinfo") == 0 && strcmp(method, "GET") == 0) {
+        static const char *const kStrKeys[] = {
+            "hw.machine", "hw.model", "kern.osversion", "kern.version", NULL
+        };
+        static const char *const kNumKeys[] = {
+            "hw.ncpu", "hw.activecpu", "hw.physicalcpu", "hw.logicalcpu",
+            "hw.pagesize", "hw.cachelinesize", "hw.l1icachesize", "hw.l1dcachesize",
+            "hw.l2cachesize", "hw.memsize", "hw.cpufamily", "hw.cpusubfamily",
+            "hw.cpufrequency", "hw.cpufrequency_max",
+            "hw.optional.arm64", "hw.optional.floatingpoint", "hw.optional.neon",
+            "hw.optional.neon_hpfp", "hw.optional.neon_fp16", "hw.optional.AdvSIMD",
+            "hw.optional.AdvSIMD_HPFPCvt", "hw.optional.armv8_1_atomics",
+            "hw.optional.armv8_2_fhm", "hw.optional.armv8_2_sha512",
+            "hw.optional.armv8_2_sha3", "hw.optional.armv8_3_compnum",
+            "hw.optional.armv8_crc32", "hw.optional.armv8_gpi",
+            "hw.optional.ucnormal_mem", "hw.optional.ptrauth",
+            "hw.optional.arm.FEAT_FlagM", "hw.optional.arm.FEAT_FlagM2",
+            "hw.optional.arm.FEAT_FHM", "hw.optional.arm.FEAT_DotProd",
+            "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_RDM",
+            "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_LSE2",
+            "hw.optional.arm.FEAT_SHA256", "hw.optional.arm.FEAT_SHA512",
+            "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_AES",
+            "hw.optional.arm.FEAT_PMULL", "hw.optional.arm.FEAT_SPECRES",
+            "hw.optional.arm.FEAT_SB", "hw.optional.arm.FEAT_FRINTTS",
+            "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_LRCPC2",
+            "hw.optional.arm.FEAT_FCMA", "hw.optional.arm.FEAT_JSCVT",
+            "hw.optional.arm.FEAT_PAuth", "hw.optional.arm.FEAT_PAuth2",
+            "hw.optional.arm.FEAT_FPAC", "hw.optional.arm.FEAT_DPB",
+            "hw.optional.arm.FEAT_DPB2", "hw.optional.arm.FEAT_BF16",
+            "hw.optional.arm.FEAT_I8MM", "hw.optional.arm.FEAT_RPRES",
+            "hw.optional.arm.FEAT_ECV", "hw.optional.arm.FEAT_AFP",
+            "hw.optional.arm.FEAT_CSV2", "hw.optional.arm.FEAT_CSV3",
+            "hw.optional.arm.FEAT_DIT", "hw.optional.arm.FEAT_FP16",
+            "hw.optional.arm.FEAT_SSBS", "hw.optional.arm.FEAT_BTI",
+            "hw.optional.arm.FP_SyncExceptions", NULL
+        };
+        char *buf = (char *)malloc(16384);
+        if (!buf) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0;
+        append_fmt(buf, 16384, &pos, "{\"ok\":true");
+        for (int i = 0; kStrKeys[i]; i++) {
+            char val[256] = {0}, esc[512];
+            size_t len = sizeof(val) - 1;
+            if (sysctlbyname(kStrKeys[i], val, &len, NULL, 0) == 0) {
+                json_escape(val, esc, sizeof(esc));
+                append_fmt(buf, 16384, &pos, ",\"%s\":\"%s\"", kStrKeys[i], esc);
+            }
+        }
+        for (int i = 0; kNumKeys[i]; i++) {
+            int64_t v = 0;
+            size_t len = sizeof(v);
+            if (sysctlbyname(kNumKeys[i], &v, &len, NULL, 0) == 0) {
+                if (len == 4) {
+                    int32_t v32 = 0;
+                    memcpy(&v32, &v, 4);
+                    append_fmt(buf, 16384, &pos, ",\"%s\":%d", kNumKeys[i], (int)v32);
+                } else {
+                    append_fmt(buf, 16384, &pos, ",\"%s\":%lld", kNumKeys[i], (long long)v);
+                }
+            } else {
+                append_fmt(buf, 16384, &pos, ",\"%s\":null", kNumKeys[i]);
+            }
+        }
+        append_fmt(buf, 16384, &pos, "}\n");
+        send_http_json(cfd, 200, "OK", buf);
+        free(buf);
+        close(cfd);
+        return;
+    }
+
     if (strcmp(target, "/apps") == 0 && strcmp(method, "GET") == 0) {
         char *buf = (char *)calloc(1, 65536);
         if (!buf) {

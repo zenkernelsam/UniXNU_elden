@@ -656,10 +656,49 @@ void test_g14_gb2_perf_mode_and_floor_backoff() {
     printf("PASS G14-GB2 perfMode (idle<=orig, 1-win peak, 85C override) + NCC1 5s clamp backoff\n");
 }
 
+void test_phase2_prime_smooth_thermal_ladder() {
+    uint8_t st = 0u;
+    assert(elden_cpufreq::primeSmoothThermalCap(84999, &st) == 0u && st == 0u);
+    assert(elden_cpufreq::primeSmoothThermalCap(85000, &st) == 3801600u && st == 1u);
+    assert(elden_cpufreq::primeSmoothThermalCap(83000, &st) == 3801600u && st == 1u);
+    assert(elden_cpufreq::primeSmoothThermalCap(88000, &st) == 3513600u && st == 2u);
+    assert(elden_cpufreq::primeSmoothThermalCap(92000, &st) == 3072000u && st == 3u);
+    assert(elden_cpufreq::primeSmoothThermalCap(96000, &st) == 2649600u && st == 4u);
+    assert(elden_cpufreq::primeSmoothThermalCap(99000, &st) == 2246400u && st == 5u);
+    assert(elden_cpufreq::primeSmoothThermalCap(102000, &st) == 1401600u && st == 6u);
+    // Cooling hysteresis (3.0 C per step, smooth monotonic glide down from emergency clamp)
+    assert(elden_cpufreq::primeSmoothThermalCap(99500, &st) == 1401600u && st == 6u);
+    assert(elden_cpufreq::primeSmoothThermalCap(98500, &st) == 2246400u && st == 5u);
+    assert(elden_cpufreq::primeSmoothThermalCap(95500, &st) == 2649600u && st == 4u);
+    assert(elden_cpufreq::primeSmoothThermalCap(92500, &st) == 3072000u && st == 3u);
+    assert(elden_cpufreq::primeSmoothThermalCap(88500, &st) == 3513600u && st == 2u);
+    assert(elden_cpufreq::primeSmoothThermalCap(84500, &st) == 3801600u && st == 1u);
+    assert(elden_cpufreq::primeSmoothThermalCap(81999, &st) == 0u && st == 0u);
+    // Verify asymmetric anti-oscillation dwell: instant drop on heat, 1-step-per-240ms rise on cool.
+    uint64_t stepMs = 0ULL;
+    st = 0u;
+    assert(elden_cpufreq::primeSmoothThermalCap(102500, &st, 1000ULL, &stepMs, 240ULL) == 1401600u && st == 6u);
+    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1100ULL, &stepMs, 240ULL) == 1401600u && st == 6u);
+    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1240ULL, &stepMs, 240ULL) == 2246400u && st == 5u);
+    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1400ULL, &stepMs, 240ULL) == 2246400u && st == 5u);
+    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1480ULL, &stepMs, 240ULL) == 2649600u && st == 4u);
+    // Silver smooth 5-stage ladder
+    uint8_t sSt = 0u;
+    uint64_t sStepMs = 0ULL;
+    assert(elden_cpufreq::silverSmoothThermalCap(84999, &sSt, 1000ULL, &sStepMs, 240ULL) == 0u && sSt == 0u);
+    assert(elden_cpufreq::silverSmoothThermalCap(85000, &sSt, 1020ULL, &sStepMs, 240ULL) == 3321600u && sSt == 1u);
+    assert(elden_cpufreq::silverSmoothThermalCap(89000, &sSt, 1040ULL, &sStepMs, 240ULL) == 3072000u && sSt == 2u);
+    assert(elden_cpufreq::silverSmoothThermalCap(102000, &sSt, 1060ULL, &sStepMs, 240ULL) == 1200000u && sSt == 5u);
+    assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1200ULL, &sStepMs, 240ULL) == 1200000u && sSt == 5u);
+    assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1300ULL, &sStepMs, 240ULL) == 2227200u && sSt == 4u);
+    printf("PASS Phase2 prime/silver smooth thermal ladders + asymmetric 240ms dwell\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
     test_g14_gb2_scmi_fastchannel();
     test_g14_gb2_perf_mode_and_floor_backoff();
+    test_phase2_prime_smooth_thermal_ladder();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();

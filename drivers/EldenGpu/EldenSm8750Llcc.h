@@ -330,15 +330,16 @@ static inline EldenLlccStatus elden_llcc_activate_slice(const EldenLlccIo *io, E
     return EldenLlccOk;
 }
 
-static inline EldenLlccStatus elden_llcc_enable_gpu(const EldenLlccIo *io, EldenLlccState *st) {
+static inline EldenLlccStatus elden_llcc_enable_gpu_opts(const EldenLlccIo *io, EldenLlccState *st,
+                                                         uint32_t writeAlloc) {
     if (!st || !io || !io->read32 || !io->write32 || !io->delay_us) return EldenLlccArgument;
     EldenLlccStatus first = EldenLlccOk;
     if (!st->probed) {
         first = elden_llcc_probe(io, st);
         if (first != EldenLlccOk) return first;
     }
-    static const EldenLlccSliceConfig kSlices[2] = {
-        {EldenLlccSliceGpu, EldenLlccGpuMaxCapKib, 1u, 1u, 0xFFFFFFFFu, 0u, 1u, 1u},
+    const EldenLlccSliceConfig kSlices[2] = {
+        {EldenLlccSliceGpu, EldenLlccGpuMaxCapKib, 1u, 1u, 0xFFFFFFFFu, 0u, writeAlloc ? 1u : 0u, writeAlloc ? 1u : 0u},
         {EldenLlccSliceGpuHtw, EldenLlccGpuHtwMaxCapKib, 1u, 1u, 0xFFFFFFFFu, 0u, 0u, 0u},
     };
     for (unsigned i = 0u; i < 2u; ++i) {
@@ -365,6 +366,10 @@ static inline EldenLlccStatus elden_llcc_enable_gpu(const EldenLlccIo *io, Elden
     }
     st->island_preserved = 1u;
     return first;
+}
+
+static inline EldenLlccStatus elden_llcc_enable_gpu(const EldenLlccIo *io, EldenLlccState *st) {
+    return elden_llcc_enable_gpu_opts(io, st, 1u);
 }
 
 static inline uint32_t elden_llcc_active_gpu_scid(const EldenLlccState *st) {
