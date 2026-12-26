@@ -14,7 +14,8 @@ struct ScmiCl5Guard {
     ~ScmiCl5Guard() { if (elden_psci_inhibit_cl5) elden_psci_inhibit_cl5(-1); }
 };
 static uint32_t govPeakKhz[2], govMinKhz[2];
-static uint8_t govThermalStage;
+static uint8_t govThermalStage[2];
+static int32_t govLastCpuMc[3];
 static uint8_t govPerfMode;
 static uint8_t govLastBusyPct[8];
 static uint32_t govLastProbeCpu, govLastProbeMhz;
@@ -153,30 +154,35 @@ static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     outCapKhz[0] = 0u; outCapKhz[1] = 0u;
     int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
     if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs)) return;
-    int32_t maxCpuMc = ELDEN_TSENS_THERMAL_NONE;
-    for (unsigned g = 0; g < 3u; ++g) { /* CPU_D0, CPU_D1, CPUSS */
-        const int32_t mc = groups[g];
-        if (mc != ELDEN_TSENS_THERMAL_NONE && mc >= -40000 && mc <= 150000 && mc > maxCpuMc) {
-            maxCpuMc = mc;
+    for (unsigned g = 0; g < 3u; ++g) govLastCpuMc[g] = groups[g];
+    const int32_t cpussMc = (groups[2] != ELDEN_TSENS_THERMAL_NONE && groups[2] >= -40000 && groups[2] <= 150000)
+        ? groups[2] : ELDEN_TSENS_THERMAL_NONE;
+    /* Per-domain 4-stage passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling).
+     * NCC0 (Silver) tracks max(CPU_D0, CPUSS); NCC1 (Prime) tracks max(CPU_D1, CPUSS). */
+    static const uint32_t kStageCap[2][5] = {
+        { 0u, 3072000u, 2745600u, 2000000u, 1200000u },
+        { 0u, 3532800u, 3072000u, 2400000u, 1500000u },
+    };
+    for (unsigned d = 0u; d < 2u; ++d) {
+        const int32_t domRaw = groups[d];
+        int32_t domMc = (domRaw != ELDEN_TSENS_THERMAL_NONE && domRaw >= -40000 && domRaw <= 150000)
+            ? domRaw : ELDEN_TSENS_THERMAL_NONE;
+        if (cpussMc != ELDEN_TSENS_THERMAL_NONE && (domMc == ELDEN_TSENS_THERMAL_NONE || cpussMc > domMc)) {
+            domMc = cpussMc;
         }
-    }
-    if (maxCpuMc == ELDEN_TSENS_THERMAL_NONE) return;
-    /* 4-stage passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling). */
-    const int32_t t1 = (govThermalStage >= 1u) ? 82000 : 85000;
-    const int32_t t2 = (govThermalStage >= 2u) ? 87000 : 90000;
-    const int32_t t3 = (govThermalStage >= 3u) ? 92000 : 95000;
-    const int32_t t4 = (govThermalStage >= 4u) ? 99000 : 102000;
-    if (maxCpuMc >= t4) govThermalStage = 4u;
-    else if (maxCpuMc >= t3) govThermalStage = 3u;
-    else if (maxCpuMc >= t2) govThermalStage = 2u;
-    else if (maxCpuMc >= t1) govThermalStage = 1u;
-    else govThermalStage = 0u;
-    switch (govThermalStage) {
-        case 1u: outCapKhz[0] = 3072000u; outCapKhz[1] = 3532800u; break;
-        case 2u: outCapKhz[0] = 2745600u; outCapKhz[1] = 3072000u; break;
-        case 3u: outCapKhz[0] = 2000000u; outCapKhz[1] = 2400000u; break;
-        case 4u: outCapKhz[0] = 1200000u; outCapKhz[1] = 1500000u; break;
-        default: break;
+        if (domMc == ELDEN_TSENS_THERMAL_NONE) continue;
+        const uint8_t cur = govThermalStage[d];
+        const int32_t t1 = (cur >= 1u) ? 82000 : 85000;
+        const int32_t t2 = (cur >= 2u) ? 87000 : 90000;
+        const int32_t t3 = (cur >= 3u) ? 92000 : 95000;
+        const int32_t t4 = (cur >= 4u) ? 99000 : 102000;
+        uint8_t next = 0u;
+        if (domMc >= t4) next = 4u;
+        else if (domMc >= t3) next = 3u;
+        else if (domMc >= t2) next = 2u;
+        else if (domMc >= t1) next = 1u;
+        govThermalStage[d] = next;
+        outCapKhz[d] = kStageCap[d][next];
     }
 }
 static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr) {
@@ -225,14 +231,16 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
     const auto &c = governorControl;
     uint32_t cur0 = c.governor.domain[0].khz[c.governor.domain[0].level];
     uint32_t cur1 = c.governor.domain[1].khz[c.governor.domain[1].level];
-    report("\nELDEN_CPU_GOV m=4 %s t=%llu s=%u e=%u w=%u sc=%u/%u fc=%u/%u r=%u/%u lv=%u,%u k=%u,%u pk=%u,%u pr=%u ts=%u pc=%u pm=%u b8=%u,%u,%u,%u,%u,%u,%u,%u\n",
+    report("\nELDEN_CPU_GOV m=4 %s t=%llu s=%u e=%u w=%u sc=%u/%u fc=%u/%u r=%u/%u lv=%u,%u k=%u,%u pk=%u,%u pr=%u ts=%u,%u tc=%d,%d,%d pc=%u pm=%u b8=%u,%u,%u,%u,%u,%u,%u,%u\n",
         phase, (counter(nullptr) - started) / (hz / 1000), (unsigned)c.phase, (unsigned)c.failure,
         c.windows, c.sets, c.confirmations,
         c.fcSets, c.fcConfirms,
         c.restoreConfirmed, c.restoreSets,
         c.governor.domain[0].level, c.governor.domain[1].level,
         cur0, cur1, govPeakKhz[0], govPeakKhz[1],
-        (unsigned)govPerfMode, (unsigned)govThermalStage, govLastProbeCpu, govLastProbeMhz,
+        (unsigned)govPerfMode, (unsigned)govThermalStage[0], (unsigned)govThermalStage[1],
+        govLastCpuMc[0] / 1000, govLastCpuMc[1] / 1000, govLastCpuMc[2] / 1000,
+        govLastProbeCpu, govLastProbeMhz,
         (unsigned)govLastBusyPct[0], (unsigned)govLastBusyPct[1], (unsigned)govLastBusyPct[2], (unsigned)govLastBusyPct[3],
         (unsigned)govLastBusyPct[4], (unsigned)govLastBusyPct[5], (unsigned)govLastBusyPct[6], (unsigned)govLastBusyPct[7]);
 }
@@ -293,7 +301,8 @@ static void governorFull8Worker(void) {
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
-        govThermalStage = 0u;
+        govThermalStage[0] = govThermalStage[1] = 0u;
+        govLastCpuMc[0] = govLastCpuMc[1] = govLastCpuMc[2] = 0;
         govLastTsensSampleUs = 0ULL;
         const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true, govPerfMode != 0u};
         bool initialized = false;

@@ -165,7 +165,73 @@ void test_g14_gb2_cpu_dvfs() {
         elden_cpufreq::step(&ctrl, in);
     }
     assert(ctrl.governor.domain[1].khz[ctrl.governor.domain[1].level] <= 3072000u);
-    printf("PASS G14-GB2 CPU DVFS turbo 3532.8/4320.0 MHz + 8ms cadence + TSENS passive cap\n");
+
+    // Verify perfMode 80ms hold releases idle Silver while Prime hot-clamps independently
+    // (6-level mock table so kDefaultFloor=3 is below ceiling, matching 16-level hardware).
+    struct MockScmi6 : MockScmi {
+        static uint32_t tbl(unsigned d, uint32_t i) {
+            static const uint32_t k0[6] = {384000u, 691200u, 960000u, 1996800u, 2745600u, 3532800u};
+            static const uint32_t k1[6] = {1017600u, 1401600u, 1996800u, 2400000u, 3072000u, 4320000u};
+            return d ? k1[i] : k0[i];
+        }
+        static void ring6(void *ctx, uint32_t) {
+            auto *m = static_cast<MockScmi6 *>(ctx);
+            const uint32_t hdr = m->regs[scmi::kHeader / 4u];
+            const uint32_t proto = (hdr >> 10) & 0xFFu, msg = hdr & 0xFFu;
+            const uint32_t tx0 = m->regs[scmi::kPayload / 4u], tx1 = m->regs[scmi::kPayload / 4u + 1];
+            m->regs[scmi::kPayload / 4u] = 0;
+            if (proto == scmi::kPerf && msg == scmi::kDescribeLevels) {
+                m->regs[scmi::kLength / 4u] = 12 + 6 * 12;
+                m->regs[scmi::kPayload / 4u + 1] = 6u;
+                for (uint32_t i = 0; i < 6; ++i) {
+                    m->regs[scmi::kPayload / 4u + 2 + i * 3 + 0] = tbl(tx0, i);
+                    m->regs[scmi::kPayload / 4u + 2 + i * 3 + 1] = 100u + i;
+                    m->regs[scmi::kPayload / 4u + 2 + i * 3 + 2] = 1000u;
+                }
+                m->regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+            } else if (proto == scmi::kPerf && msg == scmi::kLevelGet) {
+                m->regs[scmi::kLength / 4u] = 12;
+                m->regs[scmi::kPayload / 4u + 1] = tbl(tx0, m->curLevel[tx0]);
+                m->regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+            } else if (proto == scmi::kPerf && msg == scmi::kLevelSet) {
+                for (uint32_t i = 0; i < 6; ++i) if (tbl(tx0, i) == tx1) m->curLevel[tx0] = i;
+                m->regs[scmi::kLength / 4u] = 8;
+                m->regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+            } else {
+                mock_ring(ctx, 0);
+            }
+        }
+    };
+    MockScmi6 m2;
+    m2.curLevel[0] = 3; m2.curLevel[1] = 0;
+    m2.regs[scmi::kChannelStatus / 4u] = scmi::kChannelFree;
+    elden_cpufreq::Control ctrl2 = {};
+    scmi::Io io2 = {&m2, mock_read32, mock_write32, MockScmi6::ring6, mock_now, mock_pause, mock_allowed, 19200000ULL, 30, mock_allow_msg};
+    elden_cpufreq::Config cfg2 = {{3532800u, 4320000u}, false, true, true, true};
+    assert(elden_cpufreq::initialize(&ctrl2, io2, cfg2, true));
+    // Single 100% burst on both domains -> holds ceiling
+    for (int iter = 0; iter < 4; ++iter) {
+        m2.t += cpufreq::ticks(19200000ULL, 20);
+        elden_cpufreq::Input in = {};
+        in.ready = true;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, 1000u, 1000u};
+        elden_cpufreq::step(&ctrl2, in);
+    }
+    assert(ctrl2.governor.domain[0].khz[ctrl2.governor.domain[0].level] == 3532800u);
+    // Drop Silver to idle and clamp Prime to 1500 MHz (per-domain TSENS stage 4) for 280ms (>80ms hold;
+    // accounting for alternating Confirming windows and kDownSpan=4 averaging).
+    for (int iter = 0; iter < 14; ++iter) {
+        m2.t += cpufreq::ticks(19200000ULL, 20);
+        elden_cpufreq::Input in = {};
+        in.ready = true;
+        in.thermalCapKhz[0] = 0u;
+        in.thermalCapKhz[1] = 1500000u;
+        for (unsigned c = 0; c < 8; ++c) in.cpu[c] = {c < 6 ? 0u : 1u, c < 6 ? 0u : 1000u, 1000u};
+        elden_cpufreq::step(&ctrl2, in);
+    }
+    assert(ctrl2.governor.domain[0].khz[ctrl2.governor.domain[0].level] < 3532800u);
+    assert(ctrl2.governor.domain[1].khz[ctrl2.governor.domain[1].level] <= 1500000u);
+    printf("PASS G14-GB2 CPU DVFS turbo 3532.8/4320.0 MHz + 8ms cadence + 80ms hold + per-domain TSENS cap\n");
 }
 
 // --- 2. G14-R4 GPU DCVS policy ---
