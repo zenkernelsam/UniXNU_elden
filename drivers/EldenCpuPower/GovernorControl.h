@@ -113,7 +113,7 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
         if(c->perfMode){
             /* Keep idle floor low (0 -> normal governorStep) to avoid burning battery/thermals
-             * at idle; rely on 1-window >=50% busy jump to ceiling + 400 ms hold for bursts. */
+             * at idle; rely on 1-window >=50% busy jump to ceiling + 80 ms hold for bursts. */
             c->perfFloor[d]=0u;
         }
     }
@@ -303,7 +303,7 @@ static inline void step(Control *c,const Input &input){
     uint32_t target[2]={};
     cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
     if(c->perfMode&&!c->governor.lowered){
-        const uint64_t holdTicks=cpufreq::ticks(c->perf.channel.io.hz,400);
+        const uint64_t holdTicks=cpufreq::ticks(c->perf.channel.io.hz,80);
         for(unsigned d=0;d<2;++d){
             const unsigned cStart=(d==0u)?0u:6u,cEnd=(d==0u)?6u:8u;
             bool busyHalf=false;
