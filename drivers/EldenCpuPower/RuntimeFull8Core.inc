@@ -153,7 +153,8 @@ static void governorFull8ProbeFastChannels(scmi::Perf *perf, const uint32_t orig
 static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     outCapKhz[0] = 0u; outCapKhz[1] = 0u;
     int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
-    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs)) return;
+    /* Refresh TSENS every 60 ms (not 500 ms) so passive 85 C stages catch fast spikes before 104 C. */
+    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs, 60000ULL)) return;
     for (unsigned g = 0; g < 3u; ++g) govLastCpuMc[g] = groups[g];
     const int32_t cpussMc = (groups[2] != ELDEN_TSENS_THERMAL_NONE && groups[2] >= -40000 && groups[2] <= 150000)
         ? groups[2] : ELDEN_TSENS_THERMAL_NONE;

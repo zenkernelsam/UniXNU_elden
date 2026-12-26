@@ -37,14 +37,15 @@ extern void elden_tsens_sample(void) ELDEN_TSENS_SYM_ATTR;
 /* Tear-free seqlock snapshot of elden_thermal_now[0..6].
  * Returns true when out[0..6] holds a consistent snapshot from a sampled TSENS
  * state (info[0] == 2u). When allowSample is true and info[0] != 2u or the
- * last sample timestamp is >= 500 ms stale (or moved backwards), triggers
- * elden_tsens_sample() before snapshotting.
+ * last sample timestamp is >= maxAgeUs stale (default 500 ms; or moved backwards),
+ * triggers elden_tsens_sample() before snapshotting.
  */
 static inline bool elden_tsens_read_groups_seqlock(
     int32_t out[ELDEN_TSENS_THERMAL_GROUPS],
     bool allowSample,
     uint64_t nowUs,
-    volatile uint64_t *lastSampleUs) {
+    volatile uint64_t *lastSampleUs,
+    uint64_t maxAgeUs = 500000ULL) {
     const volatile uint32_t *tinfo = elden_thermal_info;
     const volatile int32_t *tnow = elden_thermal_now;
     if (!out || !tinfo || !tnow) return false;
@@ -54,7 +55,7 @@ static inline bool elden_tsens_read_groups_seqlock(
             ? __atomic_load_n(lastSampleUs, __ATOMIC_ACQUIRE)
             : 0ULL;
         const bool stale = (tinfo[0] != 2u) || !lastUs || (nowUs < lastUs) ||
-                           ((nowUs - lastUs) >= 500000ULL);
+                           ((nowUs - lastUs) >= maxAgeUs);
         if (stale) {
             void (*tsample)(void) = elden_tsens_sample;
             if (tsample) tsample();
