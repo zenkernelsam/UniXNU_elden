@@ -558,6 +558,78 @@ static inline uint32_t elden_gpu_dcvs_select_bw(uint32_t want_opp,
     return bw;
 }
 
+/*
+ * Goal 14.2-Perf-B: Baldur gpu_ui_floor_ex recalibrated to SM8750 Adreno 830 14-OPP table.
+ * Replaces fixed A840 MHz constants with explicit SM8750 OPP table lookup (display floor,
+ * AC interactive floor, wake floor, peak OPP) and 64 ms battery quiet expiration.
+ */
+struct elden_gpu_ui_window {
+    uint64_t last_submit_ns;
+    uint64_t ui_until_ns;
+    uint64_t wake_until_ns;
+    uint64_t peak_until_ns;
+    uint64_t display_until_ns;
+    uint32_t streak;
+};
+static inline uint32_t elden_gpu_ui_floor_sm8750(struct elden_gpu_ui_window *ui,
+                                                 const uint32_t *mhz_table,
+                                                 uint32_t top_level,
+                                                 uint64_t now_ns,
+                                                 uint32_t kicks,
+                                                 uint32_t submitted,
+                                                 uint32_t depth,
+                                                 uint64_t head_ns,
+                                                 int heavy,
+                                                 int on_battery)
+{
+    if (!ui || !mhz_table || top_level < 1U) return 0U;
+    const uint64_t kGapNs = 90000000ULL;
+    const uint64_t kUiHoldNs = 250000000ULL;
+    const uint64_t kWakeNs = 120000000ULL;
+    const uint64_t kDispHoldNs = 500000000ULL;
+    const uint64_t kBattQuietNs = 64000000ULL;
+    const uint32_t peak_hz = mhz_table[top_level];
+    const uint32_t ui_hz = mhz_table[(top_level >= 8U) ? 8U : top_level];
+    const uint32_t wake_hz = mhz_table[(top_level >= 6U) ? 6U : top_level];
+    const uint32_t ac_disp_hz = mhz_table[(top_level >= 6U) ? 6U : top_level];
+    const uint32_t ac_idle_hz = mhz_table[(top_level >= 5U) ? 5U : top_level];
+
+    if (submitted) {
+        const int sparse = ((kicks & 4U) != 0U) && submitted <= 2U && depth <= 1U && !heavy;
+        const int repeat = ui->last_submit_ns && (now_ns - ui->last_submit_ns <= kGapNs) &&
+                           ((kicks & 8U) == 0U) && !sparse;
+        if (!repeat) ui->streak = 0U;
+        const uint32_t add = (submitted < 3U) ? submitted : 3U;
+        ui->streak = (ui->streak + add > 3U) ? 3U : (ui->streak + add);
+        const int light_start = on_battery && !depth && !heavy &&
+                                now_ns >= ui->ui_until_ns && now_ns >= ui->peak_until_ns &&
+                                (now_ns - ui->last_submit_ns < 100000000ULL);
+        if (repeat && ui->streak >= (light_start ? 3U : 2U)) {
+            ui->ui_until_ns = now_ns + kUiHoldNs;
+        }
+        ui->last_submit_ns = now_ns;
+        ui->wake_until_ns = now_ns + kWakeNs;
+    }
+    if ((kicks & 3U) != 0U) { /* TOUCH | DISPLAY */
+        ui->ui_until_ns = now_ns + kUiHoldNs;
+        ui->display_until_ns = now_ns + kDispHoldNs;
+    }
+    const int backlog = depth > ((kicks & 8U) ? 2U : 1U);
+    if (heavy || backlog || head_ns >= 5500000ULL) {
+        ui->peak_until_ns = now_ns + kWakeNs;
+    }
+    if (now_ns < ui->peak_until_ns) return peak_hz;
+    if (on_battery && !depth && now_ns < ui->ui_until_ns &&
+        now_ns - ui->last_submit_ns >= kBattQuietNs &&
+        (ui->ui_until_ns - now_ns) <= (kUiHoldNs - kBattQuietNs)) {
+        ui->ui_until_ns = 0ULL;
+    }
+    if (now_ns < ui->ui_until_ns) return ui_hz;
+    if (now_ns < ui->wake_until_ns) return wake_hz;
+    if (!on_battery) return (now_ns < ui->display_until_ns) ? ac_disp_hz : ac_idle_hz;
+    return 0U;
+}
+
 #ifdef __cplusplus
 }
 #endif

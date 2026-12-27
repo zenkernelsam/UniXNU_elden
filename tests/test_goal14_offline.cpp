@@ -25,6 +25,10 @@
 #include "drivers/EldenGpu/EldenGpuDcvsPolicy.h"
 #include "drivers/EldenGpu/EldenSm8750Llcc.h"
 #include "drivers/EldenThermal/EldenTsensSymbols.h"
+#include "patches/xnu/EldenTimebaseFastTrap.h"
+#include "patches/xnu/EldenRtclock19M2.h"
+#include "patches/xnu/EldenC4Retention.h"
+#include "patches/xnu/EldenBaldurEdge.h"
 #include "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h"
 #include "drivers/EldenWifi/portable/station/upstream/WifiDp.h"
 
@@ -881,6 +885,96 @@ static void test_phase5_wave5a_memcmp_and_pmap_af() {
     printf("PASS Phase5 Wave 5A (EldenMemcmp 0..40B/0..7 align + EldenPmapFastFault AF 0->1)\n");
 }
 
+static void test_goal142_perf_policies() {
+    // 1. Parameterized thermal profiles: legacy 85/102/45, daily 90/105/45, sprint 98/108/45.
+    const auto pLeg = elden_cpufreq::thermalProfileFor(0u);
+    const auto pDay = elden_cpufreq::thermalProfileFor(1u);
+    const auto pSpr = elden_cpufreq::thermalProfileFor(2u);
+    assert(pLeg.tripMc[0] == 85000 && pLeg.tripMc[3] == 102000 && pLeg.battMaxMc == 45000);
+    assert(pDay.tripMc[0] == 90000 && pDay.tripMc[3] == 105000 && pDay.battMaxMc == 45000);
+    assert(pSpr.tripMc[0] == 98000 && pSpr.tripMc[3] == 108000 && pSpr.battMaxMc == 45000);
+    uint8_t st = 0u;
+    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 97999, &st) == 0u && st == 0u);
+    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 98000, &st) == 4089600u && st == 1u);
+    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 96000, &st) == 4089600u && st == 1u); // 3 C hyst
+    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 108000, &st) == 1401600u && st == 4u);
+    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 94999, &st) == 0u && st == 0u);
+
+    // 2. 300 ms TSENS VALID=0 glitch filter + blind fail-safe.
+    elden_cpufreq::TsensGlitchFilter f = {};
+    bool blind = false;
+    assert(elden_cpufreq::tsensFilterUpdate(&f, true, 92000, 1000ULL, &blind) == 92000 && !blind);
+    assert(elden_cpufreq::tsensFilterUpdate(&f, false, 0, 1250ULL, &blind) == 92000 && !blind);
+    assert(elden_cpufreq::tsensFilterUpdate(&f, false, 0, 1301ULL, &blind) == 92000 && blind);
+    assert(elden_cpufreq::tsensFilterUpdate(&f, true, 99000, 1310ULL, &blind) == 99000 && !blind);
+
+    // 3. Screen-off polling backoff (250 -> 500 -> 1000 ms) & asymmetric DVFS (500 us / 5 ms).
+    assert(elden_cpufreq::governorPollIntervalMs(false, true, true, 0ULL) == 12u);
+    assert(elden_cpufreq::governorPollIntervalMs(false, false, true, 0ULL) == 20u);
+    assert(elden_cpufreq::governorPollIntervalMs(true, true, true, 500ULL) == 250u);
+    assert(elden_cpufreq::governorPollIntervalMs(true, true, true, 1500ULL) == 500u);
+    assert(elden_cpufreq::governorPollIntervalMs(true, true, true, 5000ULL) == 1000u);
+    assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 30u, true) == 9600ULL);   // 500 us
+    assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 30u, false) == 96000ULL); // 5 ms
+    assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 2000u, true) == 38400ULL);// respect FW 2ms
+
+    // 4. EL0 timebase fast-trap (5/4 bit-exactness, zero CNTVCTSS_EL0, kdebug CSC 0x0103).
+    uint8_t tf[64] = {};
+    assert(elden_fasttrap_classify(ELDEN_FASTTRAP_ESR_SVC64_SWI80, -3, true, 0, 0, tf, 0, 0, 5, 4) == EldenFastTrapScale5to4);
+    assert(elden_fasttrap_classify(ELDEN_FASTTRAP_ESR_SVC64_SWI80, -4, true, 1, 2, tf, 0, 0, 5, 4) == EldenFastTrapScale5to4);
+    tf[ELDEN_FASTTRAP_KDBG_SYNC_ARM_BYTE] |= (uint8_t)(1U << ELDEN_FASTTRAP_KDBG_SYNC_ARM_BIT);
+    assert(elden_fasttrap_classify(ELDEN_FASTTRAP_ESR_SVC64_SWI80, -3, true, 1, 2, tf, 0, 0, 5, 4) == EldenFastTrapFallback);
+    assert(elden_fasttrap_classify(ELDEN_FASTTRAP_ESR_SVC64_SWI80 ^ 1ULL, -3, true, 0, 0, tf, 0, 0, 5, 4) == EldenFastTrapFallback);
+    for (uint64_t c = 0ULL; c < 1024ULL; ++c) {
+        const uint64_t ref = (c / 4ULL) * 5ULL + ((c % 4ULL) * 5ULL) / 4ULL;
+        assert(elden_fasttrap_scale(c, 5, 4, 17ULL) == ref + 17ULL);
+    }
+
+    // 5. 19.2 MHz exact rtclock microtime (zero truncation drift).
+    uint64_t secs = 0ULL; uint32_t usecs = 0U;
+    elden_abstime_to_microtime_exact(19200000ULL - 1ULL, 19200000ULL, &secs, &usecs);
+    assert(secs == 0ULL && usecs == 999999U);
+    elden_abstime_to_microtime_exact(1920000ULL * 3ULL, 19200000ULL, &secs, &usecs);
+    assert(secs == 0ULL && usecs == 300000U); // 5,760,000 / 19,200,000 = 0.300000s
+    elden_abstime_to_microtime_exact(19200000ULL * 1000000ULL + 9600000ULL, 19200000ULL, &secs, &usecs);
+    assert(secs == 1000000ULL && usecs == 500000U);
+
+    // 6. Baldur PSCI C4 single-core retention (0xC0 mask, power_state=4, fail-closed, 50ms cap).
+    EldenC4State c4 = {};
+    assert(!elden_c4_prepare(&c4, 0x10000, -1, 19200000ULL, 0xC0U, true, true, true, false));
+    assert(elden_c4_prepare(&c4, 0x10001, 0, 19200000ULL, 0xC0U, true, true, true, false));
+    assert(ELDEN_PSCI_C4_POWER_STATE == 4ULL && ELDEN_C4_DEFAULT_MASK == 0xC0U);
+    assert(!elden_c4_can_enter(&c4, 0U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 500000ULL));
+    assert(elden_c4_can_enter(&c4, 6U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 20000ULL));
+    assert(!elden_c4_can_enter(&c4, 6U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 1000ULL));
+    elden_c4_record_result(&c4, 6U, 0);
+    assert(c4.returns[6] == 1ULL && c4.enabled == 1U);
+    elden_c4_record_result(&c4, 6U, -1); // Fail-closed permanently
+    assert(c4.errors == 1ULL && c4.enabled == 0U);
+    assert(elden_c4_spindump_wait_ms(500ULL) == 50ULL);
+
+    // 7. Baldur Edge + 96 ms TTL DEFAULT-QoS Prime promotion + P->E dst_load==0 bypass.
+    const uint64_t ttl = elden_baldur_edge_pack_ttl(1000ULL, 96000ULL, ELDEN_BALDUR_EDGE_MODE_AC);
+    assert(elden_baldur_edge_df_live(ttl, ELDEN_BALDUR_EDGE_MODE_AC, 50000ULL));
+    assert(!elden_baldur_edge_df_live(ttl, ELDEN_BALDUR_EDGE_MODE_BATT, 50000ULL));
+    assert(!elden_baldur_edge_df_live(ttl, ELDEN_BALDUR_EDGE_MODE_AC, 98000ULL));
+    assert(!elden_baldur_edge_want_prime(true, false, false, 0U, ELDEN_BUCKET_SHARE_FG, true, true));
+    assert(!elden_baldur_edge_want_prime(false, true, false, 0U, ELDEN_BUCKET_SHARE_FG, true, true));
+    assert(!elden_baldur_edge_want_prime(false, false, false, ELDEN_TG_FLAG_EFFICIENT, ELDEN_BUCKET_SHARE_FG, true, true));
+    assert(!elden_baldur_edge_want_prime(false, false, true, 0U, ELDEN_BUCKET_SHARE_DF, true, true));
+    assert(elden_baldur_edge_want_prime(false, false, false, 0U, ELDEN_BUCKET_SHARE_DF, true, true));
+    assert(!elden_baldur_edge_allow_p_to_e(ELDEN_BALDUR_EDGE_MODE_AC, ELDEN_BUCKET_SHARE_IN, 2U, 1U, false, true));
+    assert(elden_baldur_edge_allow_p_to_e(ELDEN_BALDUR_EDGE_MODE_AC, ELDEN_BUCKET_SHARE_IN, 2U, 2U, false, true));
+
+    // 8. SM8750 14-OPP gpu_ui_floor_ex recalibration.
+    const uint32_t opps[15] = {0, 195, 290, 355, 420, 480, 550, 620, 660, 740, 820, 895, 960, 1050, 1100};
+    struct elden_gpu_ui_window ui = {};
+    assert(elden_gpu_ui_floor_sm8750(&ui, opps, 14U, 1000000000ULL, 1U, 0U, 0U, 0ULL, 0, 1) == 660U);
+    assert(elden_gpu_ui_floor_sm8750(&ui, opps, 14U, 1005000000ULL, 0U, 1U, 0U, 6000000ULL, 0, 1) == 1100U);
+    assert(elden_gpu_ui_floor_sm8750(&ui, opps, 14U, 2000000000ULL, 0U, 0U, 0U, 0ULL, 0, 0) == 480U);
+    printf("PASS Goal14.2-Perf (98/108/45 vs 90/105/45, 300ms TSENS, 250->1000ms, 500us/5ms DVFS, fasttrap 5/4, 19.2MHz rtclock, C4 0xC0/50ms, Edge 96ms, SM8750 ui_floor)\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
     test_g14_gb2_scmi_fastchannel();
@@ -889,6 +983,7 @@ int main() {
     test_phase3_sc_mc_split_damped_and_htw();
     test_phase4_memlat_cpufamily_quiet();
     test_phase5_wave5a_memcmp_and_pmap_af();
+    test_goal142_perf_policies();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();

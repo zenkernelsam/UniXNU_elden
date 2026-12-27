@@ -41,11 +41,99 @@ struct Control {
     bool fcActive[2];
     uint32_t fcSets,fcConfirms;
     /* Wave 2 (G14-GB2): Opt-in foreground performance governor profile (elden-cpu-perf=1).
-     * Never overrides thermalCapKhz (85 C passive wall) or screen-off caps. */
+     * Never overrides thermalCapKhz (passive wall) or screen-off caps. */
     bool perfMode;
     uint32_t perfFloor[2];
     uint64_t perfHoldUntil[2];
+    /* Goal 14.2-Perf-A: Opt-in asymmetric DVFS (500 us up / 5 ms down) cutting SCMI thrash. */
+    bool asymDvfs;
 };
+
+/* Goal 14.2-Perf-A: Parameterized thermal profile preserving 45.0 C battery wall.
+ *   0 = Legacy safe floor (85 C passive / 102 C emergency)
+ *   1 = Daily merge default (90 C passive / 105 C emergency)
+ *   2 = Sprint high-burn (98 C passive / 108 C emergency, below 115-120 C HW cutoff) */
+struct ThermalProfile {
+    uint32_t id;
+    int32_t tripMc[4];       /* Stage 1..4 enter thresholds (mC) */
+    int32_t hystMc;          /* Hysteresis band (mC) */
+    int32_t battMaxMc;       /* Hard battery ceiling (always 45000 mC) */
+    uint32_t stageCapKhz[2][5];
+};
+static inline ThermalProfile thermalProfileFor(uint32_t id) {
+    if (id == 2u) {
+        return ThermalProfile{
+            2u, {98000, 101000, 104000, 108000}, 3000, 45000,
+            {{0u, 3321600u, 3072000u, 2227200u, 1200000u},
+             {0u, 4089600u, 3801600u, 3072000u, 1401600u}}
+        };
+    }
+    if (id == 1u) {
+        return ThermalProfile{
+            1u, {90000, 95000, 100000, 105000}, 3000, 45000,
+            {{0u, 3321600u, 2745600u, 2000000u, 1200000u},
+             {0u, 3801600u, 3513600u, 2649600u, 1401600u}}
+        };
+    }
+    return ThermalProfile{
+        0u, {85000, 90000, 95000, 102000}, 3000, 45000,
+        {{0u, 3072000u, 2745600u, 2000000u, 1200000u},
+         {0u, 3532800u, 3072000u, 2400000u, 1500000u}}
+    };
+}
+static inline uint32_t profileThermalCap(const ThermalProfile &p, unsigned d, int32_t domMc, uint8_t *ioStage) {
+    if (d >= 2u) return 0u;
+    const uint8_t cur = ioStage ? *ioStage : 0u;
+    const int32_t t1 = (cur >= 1u) ? (p.tripMc[0] - p.hystMc) : p.tripMc[0];
+    const int32_t t2 = (cur >= 2u) ? (p.tripMc[1] - p.hystMc) : p.tripMc[1];
+    const int32_t t3 = (cur >= 3u) ? (p.tripMc[2] - p.hystMc) : p.tripMc[2];
+    const int32_t t4 = (cur >= 4u) ? (p.tripMc[3] - p.hystMc) : p.tripMc[3];
+    uint8_t next = 0u;
+    if (domMc >= t4) next = 4u;
+    else if (domMc >= t3) next = 3u;
+    else if (domMc >= t2) next = 2u;
+    else if (domMc >= t1) next = 1u;
+    if (ioStage) *ioStage = next;
+    return p.stageCapKhz[d][next];
+}
+/* 300 ms TSENS VALID=0 / hotspot-dropout hold filter (never relaxes on glitch). */
+struct TsensGlitchFilter {
+    static constexpr uint64_t kHoldMs = 300ULL;
+    int32_t lastValidMc = 0;
+    uint64_t lastValidMs = 0ULL;
+    bool hasValid = false;
+    uint32_t holdCount = 0u;
+};
+static inline int32_t tsensFilterUpdate(TsensGlitchFilter *f, bool valid, int32_t sampleMc,
+                                        uint64_t nowMs, bool *outFailSafe) {
+    if (outFailSafe) *outFailSafe = false;
+    if (!f) return valid ? sampleMc : 0;
+    if (valid && sampleMc >= -40000 && sampleMc <= 150000) {
+        f->lastValidMc = sampleMc;
+        f->lastValidMs = nowMs;
+        f->hasValid = true;
+        return sampleMc;
+    }
+    ++f->holdCount;
+    if (f->hasValid && nowMs >= f->lastValidMs && (nowMs - f->lastValidMs) <= TsensGlitchFilter::kHoldMs) {
+        return f->lastValidMc;
+    }
+    if (outFailSafe) *outFailSafe = true;
+    return f->hasValid ? f->lastValidMc : 0;
+}
+/* Screen-off polling backoff (250 -> 500 -> 1000 ms) vs active 12/20 ms cadence. */
+static inline unsigned governorPollIntervalMs(bool screenOff, bool fastMode, bool anyBusy, uint64_t screenOffMs) {
+    if (!screenOff) return (fastMode && anyBusy) ? 12u : 20u;
+    if (screenOffMs >= 4000ULL) return 1000u;
+    if (screenOffMs >= 1000ULL) return 500u;
+    return 250u;
+}
+/* Asymmetric DVFS rate limit: 500 us ramp-up / 5 ms ramp-down (respects slower FW floor). */
+static inline uint64_t asymNextSetTicks(uint64_t hz, uint32_t fwRateLimitUs, bool raising) {
+    const uint64_t targetUs = raising ? 500ULL : 5000ULL;
+    const uint64_t effUs = (fwRateLimitUs > targetUs) ? (uint64_t)fwRateLimitUs : targetUs;
+    return (hz * effUs + 999999ULL) / 1000000ULL;
+}
 
 static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
     return elden_cpu_perf_query(protocol,message)||
@@ -324,21 +412,27 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     if(restore)c->restoreAttempted[d]=true;
     bool wasDirty=c->dirty[d];c->dirty[d]=true;
     if(c->fcActive[d]&&c->fcSet){
+        const bool raising=(target>c->governor.domain[d].level);
         c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
         ++c->sets;++c->fcSets;if(restore)++c->restoreSets;
-        uint64_t at=now(c),rate=(uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
-        const uint64_t minGap=cpufreq::ticks(c->perf.channel.io.hz,2);
+        uint64_t at=now(c),rate=c->asymDvfs
+            ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising)
+            : (uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
+        const uint64_t minGap=cpufreq::ticks(c->perf.channel.io.hz,c->asymDvfs?(raising?1u:2u):2u);
         if(rate<minGap)rate=minGap;
         c->nextSet[d]=at+rate;
         c->pendingDomain=d;c->pendingTarget=target;c->pendingRestore=restore;c->observed=UINT32_MAX;
         c->pendingDeadline=at+cpufreq::ticks(c->perf.channel.io.hz,500);
         c->nextRead=at+minGap;c->phase=Confirming;return true;
     }
+    const bool raising=(target>c->governor.domain[d].level);
     c->permitSet=true;
     scmi::Result result=scmi::levelSet(&c->perf,d,target);
     c->permitSet=false;
     ++c->sets;if(restore)++c->restoreSets;
-    uint64_t at=now(c),rate=(uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
+    uint64_t at=now(c),rate=c->asymDvfs
+        ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising)
+        : (uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
     c->nextSet[d]=at+rate;
     if(!scmi::ok(result)){
         bool transient=c->tolerateTransient&&!restore&&
