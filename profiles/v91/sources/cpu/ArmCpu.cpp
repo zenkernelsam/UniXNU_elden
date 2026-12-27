@@ -1411,7 +1411,7 @@ static void dbgSyncSendMask (void *, uint32_t mask)
     if (gSpiIpi) {
       spiIpiSend (gDist, slot & 7u);
     } else {
-      const uint64_t aff = gIdle.cpu[slot].mpidr;
+      const uint64_t aff = gIdle.cpu[slot].affinity;
       const uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
                            ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
       __asm__ volatile ("dsb ishst\n\t msr icc_sgi1r_el1, %0\n\t isb" :: "r" (sgi) : "memory");
