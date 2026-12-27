@@ -1128,17 +1128,22 @@ done:
             else if(error==EEXIST && reused){error=0;}
         }
     }
+    int ux_model_changed = 0;
     {
         extern volatile uint32_t native_data_persist_state;
         unsigned mg_clean = 0;
         (void)PE_parse_boot_argn("elden-mg-clean", &mg_clean, sizeof(mg_clean));
-        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9) via /private/var/db/.elden_model_state
+        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9 <-> ipad13,4) via /private/var/db/.elden_model_state
          * and auto-invalidate com.apple.MobileGestalt.plist ONLY on actual state transitions. */
         char want_model[32] = "default";
         {
             char marg[32] = {};
-            if (PE_parse_boot_argn("elden-model", marg, sizeof(marg)) && strcmp(marg, "ipad8,9") == 0) {
-                memcpy(want_model, "ipad8,9", 8);
+            if (PE_parse_boot_argn("elden-model", marg, sizeof(marg))) {
+                if (strcmp(marg, "ipad8,9") == 0) {
+                    memcpy(want_model, "ipad8,9", 8);
+                } else if (strcmp(marg, "ipad13,4") == 0) {
+                    memcpy(want_model, "ipad13,4-v6", 12);
+                }
             }
         }
         int model_changed = 0;
@@ -1191,8 +1196,68 @@ done:
         } else {
             printf("ELDEN_BOOT mobilegestalt cache cleanup skipped=1 (persistent) model=%s\n", want_model);
         }
+        ux_model_changed = model_changed;
+        if (model_changed) {
+            static const char sb_snaps[] = "/private/var/mobile/Library/SplashBoard/Snapshots";
+            static const char sb_snaps_old[] = "/private/var/mobile/Library/SplashBoard/Snapshots.pre-ux";
+            int sb_rn_err = copyout(sb_snaps, scratch, sizeof(sb_snaps));
+            if (!sb_rn_err) sb_rn_err = copyout(sb_snaps_old, scratch + 0x200, sizeof(sb_snaps_old));
+            if (!sb_rn_err) {
+                struct rename_args rn = {.from = scratch, .to = scratch + 0x200};
+                sb_rn_err = rename(p, &rn, &result);
+                if (sb_rn_err == ENOENT || sb_rn_err == EEXIST || sb_rn_err == ENOTEMPTY) sb_rn_err = 0;
+            }
+            printf("ELDEN_BOOT splashboard reset rename=%d\n", sb_rn_err);
+            /* Also reset containerized app SplashBoard snapshots (e.g., MobileSafari). */
+            static const char app_root[] = "/private/var/mobile/Containers/Data/Application";
+            uint8_t *cbuf = (uint8_t *)kalloc_data(2048 + 512, Z_WAITOK);
+            unsigned c_reset = 0u;
+            if (cbuf && copyout(app_root, scratch, sizeof(app_root)) == 0) {
+                char *pfrom = (char *)(cbuf + 2048);
+                char *pto = pfrom + 256;
+                int32_t dfd = -1, dres = 0;
+                struct open_args dop = {.path = scratch, .flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW, .mode = 0};
+                if (open(p, &dop, &dfd) == 0) {
+                    int64_t dpos = 0;
+                    int derr = copyout(&dpos, scratch + 0x200, sizeof(dpos));
+                    for (unsigned iter = 0; !derr && iter < 32; ++iter) {
+                        user_ssize_t dn = 0;
+                        struct getdirentries64_args dgd = {
+                            .fd = dfd, .buf = scratch + 0x210, .bufsize = 2048, .position = scratch + 0x200
+                        };
+                        derr = getdirentries64(p, &dgd, &dn);
+                        if (derr || dn <= 0 || dn > 2048) break;
+                        if (copyin(scratch + 0x210, cbuf, (size_t)dn)) break;
+                        size_t doff = 0;
+                        while (doff + 21 <= (size_t)dn) {
+                            uint16_t reclen = 0, namlen = 0;
+                            memcpy(&reclen, cbuf + doff + 16, sizeof(reclen));
+                            memcpy(&namlen, cbuf + doff + 18, sizeof(namlen));
+                            uint8_t dtype = cbuf[doff + 20];
+                            if (reclen < 21 || doff + reclen > (size_t)dn) break;
+                            if (dtype == 4 && namlen >= 32 && namlen < 64 && (size_t)namlen < (size_t)reclen - 21) {
+                                const char *nm = (const char *)(cbuf + doff + 21);
+                                int nf = snprintf(pfrom, 256, "%s/%.*s/Library/SplashBoard/Snapshots", app_root, (int)namlen, nm);
+                                int nt = snprintf(pto, 256, "%s/%.*s/Library/SplashBoard/Snapshots.pre-ux", app_root, (int)namlen, nm);
+                                if (nf > 0 && nf < 256 && nt > 0 && nt < 256 &&
+                                    copyout(pfrom, scratch, (size_t)nf + 1) == 0 &&
+                                    copyout(pto, scratch + 0x200, (size_t)nt + 1) == 0) {
+                                    struct rename_args crn = {.from = scratch, .to = scratch + 0x200};
+                                    if (rename(p, &crn, &dres) == 0) c_reset++;
+                                }
+                            }
+                            doff += reclen;
+                        }
+                    }
+                    struct close_args dcl = {.fd = dfd};
+                    (void)sys_close(p, &dcl, &dres);
+                }
+            }
+            if (cbuf) kfree_data(cbuf, 2048 + 512);
+            printf("ELDEN_BOOT container_splashboard_reset count=%u\n", c_reset);
+        }
     }
-    /* G14-UX (default-OFF opt-in): elden-stage-manager=0|1 writes/removes managed SBChamoisWindowingEnabled. */
+    /* G14-UX (default-OFF opt-in): elden-stage-manager=0|1 writes/removes managed SpringBoard + WindowManager Chamois prefs. */
     {
         unsigned sm_arg = 0u;
         if (PE_parse_boot_argn("elden-stage-manager", &sm_arg, sizeof(sm_arg))) {
@@ -1202,7 +1267,16 @@ done:
             static const char sm_body[] =
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 "<plist version=\"1.0\"><dict><key>SBChamoisWindowingEnabled</key><true/></dict></plist>\n";
+            static const char wm_plist[] = "/private/var/Managed Preferences/mobile/com.apple.WindowManager.plist";
+            static const char wm_body[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<plist version=\"1.0\"><dict>"
+                "<key>GloballyEnabled</key><true/>"
+                "<key>AutoHide</key><false/>"
+                "<key>AppWindowGroupingBehavior</key><integer>0</integer>"
+                "</dict></plist>\n";
             int sm_err = 0;
+            int wm_err = 0;
             int32_t smr = 0;
             if (sm_arg == 1u) {
                 if (copyout(sm_dir1, scratch, sizeof(sm_dir1)) == 0) {
@@ -1229,6 +1303,32 @@ done:
                         (void)sys_close(p, &smcl, &smr);
                     }
                 }
+                wm_err = copyout(wm_plist, scratch, sizeof(wm_plist));
+                if (!wm_err) {
+                    int32_t wmfd = -1;
+                    struct open_args wmop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                    wm_err = open(p, &wmop, &wmfd);
+                    if (!wm_err) {
+                        wm_err = copyout(wm_body, scratch + 0x200, sizeof(wm_body) - 1);
+                        if (!wm_err) {
+                            user_ssize_t wmw = 0;
+                            struct write_args wmwr = {.fd = wmfd, .cbuf = scratch + 0x200, .nbyte = sizeof(wm_body) - 1};
+                            wm_err = write(p, &wmwr, &wmw);
+                        }
+                        struct close_args wmcl = {.fd = wmfd};
+                        (void)sys_close(p, &wmcl, &smr);
+                    }
+                }
+                if (ux_model_changed) {
+                    static const char cc_plist[] = "/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist";
+                    int cc_err = copyout(cc_plist, scratch, sizeof(cc_plist));
+                    if (!cc_err) {
+                        struct unlink_args ccul = {.path = scratch};
+                        cc_err = unlink(p, &ccul, &smr);
+                        if (cc_err == ENOENT) cc_err = 0;
+                    }
+                    printf("ELDEN_UX cc_reset=%d\n", cc_err);
+                }
             } else {
                 sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
                 if (!sm_err) {
@@ -1236,8 +1336,14 @@ done:
                     sm_err = unlink(p, &smul, &smr);
                     if (sm_err == ENOENT) sm_err = 0;
                 }
+                wm_err = copyout(wm_plist, scratch, sizeof(wm_plist));
+                if (!wm_err) {
+                    struct unlink_args wmul = {.path = scratch};
+                    wm_err = unlink(p, &wmul, &smr);
+                    if (wm_err == ENOENT) wm_err = 0;
+                }
             }
-            printf("ELDEN_UX stage_manager=%u err=%d\n", sm_arg == 1u ? 1u : 0u, sm_err);
+            printf("ELDEN_UX stage_manager=%u err=%d wm_err=%d\n", sm_arg == 1u ? 1u : 0u, sm_err, wm_err);
         }
     }
     static const char tz_dir[] = "/private/var/db/timezone";

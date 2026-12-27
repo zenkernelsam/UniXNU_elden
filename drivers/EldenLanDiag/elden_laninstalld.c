@@ -29,7 +29,10 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <mach/mach_time.h>
+#include <mach-o/loader.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 
 #ifndef NET_RT_DUMP
 #define NET_RT_DUMP 1
@@ -67,6 +70,195 @@ typedef CFPropertyListRef (*fn_SCDynamicStoreCopyValue)(EldenSCDynamicStoreRef, 
 #define DATA_CONTAINERS_ROOT "/private/var/mobile/Containers/Data/Application"
 #define APPS_ROOT "/private/var/containers/Bundle/Application"
 #define DCIM_ROOT "/private/var/mobile/Media/DCIM/100APPLE"
+
+static void json_escape(const char *src, char *dst, size_t cap);
+static void append_fmt(char *out, size_t cap, size_t *pos, const char *fmt, ...);
+static void *g_iokit_h = NULL;
+
+static CFDictionaryRef read_plist_dict(const char *path, size_t max_bytes) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (size_t)st.st_size > max_bytes) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t r = read(fd, buf + got, sz - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != sz) { free(buf); return NULL; }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)sz);
+    free(buf);
+    if (!data) return NULL;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+    CFRelease(data);
+    if (!pl || CFGetTypeID(pl) != CFDictionaryGetTypeID()) {
+        if (pl) CFRelease(pl);
+        return NULL;
+    }
+    return (CFDictionaryRef)pl;
+}
+
+static void append_dict_filtered_json(char *out, size_t cap, size_t *pos, CFDictionaryRef dict, int mode);
+
+static void append_cf_json(char *out, size_t cap, size_t *pos, CFTypeRef v) {
+    if (!v) { append_fmt(out, cap, pos, "null"); return; }
+    CFTypeID tid = CFGetTypeID(v);
+    if (tid == CFBooleanGetTypeID()) {
+        append_fmt(out, cap, pos, CFBooleanGetValue((CFBooleanRef)v) ? "true" : "false");
+    } else if (tid == CFNumberGetTypeID()) {
+        long long lv = 0;
+        double dv = 0.0;
+        if (CFNumberIsFloatType((CFNumberRef)v) && CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &dv)) {
+            append_fmt(out, cap, pos, "%.4f", dv);
+        } else if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &lv)) {
+            append_fmt(out, cap, pos, "%lld", lv);
+        } else {
+            append_fmt(out, cap, pos, "null");
+        }
+    } else if (tid == CFStringGetTypeID()) {
+        char raw[512] = {0}, esc[1024] = {0};
+        CFStringGetCString((CFStringRef)v, raw, sizeof(raw), kCFStringEncodingUTF8);
+        json_escape(raw, esc, sizeof(esc));
+        append_fmt(out, cap, pos, "\"%s\"", esc);
+    } else if (tid == CFDataGetTypeID()) {
+        const UInt8 *p = CFDataGetBytePtr((CFDataRef)v);
+        CFIndex n = CFDataGetLength((CFDataRef)v);
+        if (n > 64) n = 64;
+        append_fmt(out, cap, pos, "\"");
+        for (CFIndex i = 0; i < n; ++i) append_fmt(out, cap, pos, "%02x", p[i]);
+        append_fmt(out, cap, pos, "\"");
+    } else if (tid == CFArrayGetTypeID()) {
+        CFIndex n = CFArrayGetCount((CFArrayRef)v);
+        if (n > 32) n = 32;
+        append_fmt(out, cap, pos, "[");
+        for (CFIndex i = 0; i < n; ++i) {
+            if (i) append_fmt(out, cap, pos, ",");
+            append_cf_json(out, cap, pos, CFArrayGetValueAtIndex((CFArrayRef)v, i));
+        }
+        append_fmt(out, cap, pos, "]");
+    } else if (tid == CFDictionaryGetTypeID()) {
+        append_dict_filtered_json(out, cap, pos, (CFDictionaryRef)v, 2);
+    } else {
+        append_fmt(out, cap, pos, "\"<cf>\"");
+    }
+}
+
+static void append_dict_keys_json(char *out, size_t cap, size_t *pos, CFDictionaryRef dict, const char *const *keys, size_t nkeys) {
+    append_fmt(out, cap, pos, "{");
+    int first = 1;
+    for (size_t i = 0; dict && i < nkeys; ++i) {
+        CFStringRef ks = CFStringCreateWithCString(kCFAllocatorDefault, keys[i], kCFStringEncodingUTF8);
+        if (!ks) continue;
+        const void *val = NULL;
+        if (CFDictionaryGetValueIfPresent(dict, ks, &val)) {
+            if (!first) append_fmt(out, cap, pos, ",");
+            first = 0;
+            append_fmt(out, cap, pos, "\"%s\":", keys[i]);
+            append_cf_json(out, cap, pos, val);
+        }
+        CFRelease(ks);
+    }
+    append_fmt(out, cap, pos, "}");
+}
+
+typedef struct {
+    char *out;
+    size_t cap;
+    size_t *pos;
+    int first;
+    int mode; /* 0 = Chamois/Stage/Window/SubType/Chip/Board/Product/Screen, 1 = SBChamois*, 2 = all */
+} UxDictCtx;
+
+static void ux_dict_cb(const void *key, const void *val, void *ctx_p) {
+    UxDictCtx *c = (UxDictCtx *)ctx_p;
+    if (*c->pos + 256 >= c->cap) return;
+    if (CFGetTypeID(key) != CFStringGetTypeID()) return;
+    char kbuf[256] = {0}, kesc[512] = {0};
+    if (!CFStringGetCString((CFStringRef)key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) return;
+    int take = 0;
+    if (c->mode == 2) take = 1;
+    else if (c->mode == 1) take = (strstr(kbuf, "Chamois") != NULL || strstr(kbuf, "Stage") != NULL ||
+                                   strstr(kbuf, "Window") != NULL || strstr(kbuf, "Zoom") != NULL ||
+                                   strstr(kbuf, "Classic") != NULL || strstr(kbuf, "Scale") != NULL);
+    else take = (strstr(kbuf, "Chamois") || strstr(kbuf, "Stage") || strstr(kbuf, "Window") ||
+                 strstr(kbuf, "SubType") || strstr(kbuf, "ChipID") || strstr(kbuf, "BoardId") ||
+                 strstr(kbuf, "ProductType") || strstr(kbuf, "HWModelStr") || strstr(kbuf, "DeviceClass") ||
+                 strstr(kbuf, "MainScreen") || strstr(kbuf, "Artwork"));
+    if (!take) return;
+    json_escape(kbuf, kesc, sizeof(kesc));
+    if (!c->first) append_fmt(c->out, c->cap, c->pos, ",");
+    c->first = 0;
+    append_fmt(c->out, c->cap, c->pos, "\"%s\":", kesc);
+    append_cf_json(c->out, c->cap, c->pos, val);
+}
+
+static void append_dict_filtered_json(char *out, size_t cap, size_t *pos, CFDictionaryRef dict, int mode) {
+    if (!dict) { append_fmt(out, cap, pos, "null"); return; }
+    append_fmt(out, cap, pos, "{");
+    UxDictCtx ctx = {out, cap, pos, 1, mode};
+    CFDictionaryApplyFunction(dict, ux_dict_cb, &ctx);
+    append_fmt(out, cap, pos, "}");
+}
+
+static void append_ioreg_props(char *out, size_t cap, size_t *pos, const char *path, const char *const *keys, size_t nkeys) {
+    if (!g_iokit_h) g_iokit_h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    typedef unsigned int (*fn_entry_from_path)(unsigned int, const char *);
+    typedef CFTypeRef (*fn_create_prop)(unsigned int, CFStringRef, CFAllocatorRef, unsigned int);
+    typedef int (*fn_obj_release)(unsigned int);
+    fn_entry_from_path p_from_path = g_iokit_h ? (fn_entry_from_path)dlsym(g_iokit_h, "IORegistryEntryFromPath") : NULL;
+    fn_create_prop p_create_prop = g_iokit_h ? (fn_create_prop)dlsym(g_iokit_h, "IORegistryEntryCreateCFProperty") : NULL;
+    fn_obj_release p_release = g_iokit_h ? (fn_obj_release)dlsym(g_iokit_h, "IOObjectRelease") : NULL;
+    if (!p_from_path || !p_create_prop || !p_release) { append_fmt(out, cap, pos, "null"); return; }
+    unsigned int entry = p_from_path(0, path);
+    if (!entry) { append_fmt(out, cap, pos, "null"); return; }
+    append_fmt(out, cap, pos, "{");
+    int first = 1;
+    for (size_t i = 0; i < nkeys; ++i) {
+        CFStringRef ks = CFStringCreateWithCString(kCFAllocatorDefault, keys[i], kCFStringEncodingUTF8);
+        if (!ks) continue;
+        CFTypeRef v = p_create_prop(entry, ks, kCFAllocatorDefault, 0);
+        if (v) {
+            if (!first) append_fmt(out, cap, pos, ",");
+            first = 0;
+            append_fmt(out, cap, pos, "\"%s\":", keys[i]);
+            append_cf_json(out, cap, pos, v);
+            CFRelease(v);
+        }
+        CFRelease(ks);
+    }
+    append_fmt(out, cap, pos, "}");
+    p_release(entry);
+}
+
+static void append_dir_listing(char *out, size_t cap, size_t *pos, const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (!d) { append_fmt(out, cap, pos, "{\"ok\":false,\"errno\":%d}", errno); return; }
+    append_fmt(out, cap, pos, "[");
+    int first = 1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && *pos + 256 < cap) {
+        if (e->d_name[0] == '.') continue;
+        char full[1024], esc[512];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, e->d_name);
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        json_escape(e->d_name, esc, sizeof(esc));
+        if (!first) append_fmt(out, cap, pos, ",");
+        first = 0;
+        append_fmt(out, cap, pos, "{\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"dir\":%s}",
+                   esc, (long long)st.st_size, (long long)st.st_mtime, S_ISDIR(st.st_mode) ? "true" : "false");
+    }
+    closedir(d);
+    append_fmt(out, cap, pos, "]");
+}
 
 static const char *dcim_content_type(const char *name) {
     const char *dot = strrchr(name, '.');
@@ -318,6 +510,7 @@ static void *ip_announcer_thread(void *arg) {
     return NULL;
 }
 
+
 static void *diag_udp_thread(void *arg) {
     (void)arg;
     int ufd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -351,6 +544,603 @@ static void *diag_udp_thread(void *arg) {
         pthread_mutex_unlock(&g_diag_mu);
     }
     return NULL;
+}
+
+/* ---- Goal 14 GB6 sprint lightweight UI automation endpoints (dlopen-only) ---- */
+typedef void *EldenHIDClientRef;
+typedef void *EldenHIDEventRef;
+typedef void *EldenIOSurfaceRef;
+typedef EldenHIDClientRef (*fn_IOHIDEventSystemClientCreateSimpleClient)(CFAllocatorRef);
+typedef EldenHIDClientRef (*fn_IOHIDEventSystemClientCreate)(CFAllocatorRef);
+typedef void (*fn_IOHIDEventSystemClientDispatchEvent)(EldenHIDClientRef, EldenHIDEventRef);
+typedef EldenHIDEventRef (*fn_IOHIDEventCreateKeyboardEvent)(CFAllocatorRef, uint64_t, uint16_t, uint16_t, Boolean, uint32_t);
+typedef EldenHIDEventRef (*fn_IOHIDEventCreateDigitizerFingerEvent)(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    double, double, double, double, double, Boolean, Boolean, uint32_t);
+typedef EldenHIDEventRef (*fn_IOHIDEventCreateDigitizerEvent)(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    uint32_t, uint32_t, double, double, double, double, double,
+    Boolean, Boolean, uint32_t);
+typedef void (*fn_IOHIDEventAppendEvent)(EldenHIDEventRef, EldenHIDEventRef);
+typedef int (*fn_SBSLaunchApplicationWithIdentifier)(CFStringRef, Boolean);
+typedef void (*fn_SBSUndimScreen)(void);
+typedef EldenIOSurfaceRef (*fn_IOSurfaceCreate)(CFDictionaryRef);
+typedef int (*fn_IOSurfaceLock)(EldenIOSurfaceRef, uint32_t, uint32_t *);
+typedef int (*fn_IOSurfaceUnlock)(EldenIOSurfaceRef, uint32_t, uint32_t *);
+typedef void *(*fn_IOSurfaceGetBaseAddress)(EldenIOSurfaceRef);
+typedef size_t (*fn_IOSurfaceGetBytesPerRow)(EldenIOSurfaceRef);
+typedef int (*fn_CARenderServerRenderDisplay)(int, CFStringRef, EldenIOSurfaceRef, int, int);
+
+/* Objective-C runtime types for FBSOpenApplicationService / explicit LSW (pure C + blocks). */
+typedef void *(*fn_objc_getClass)(const char *);
+typedef void *(*fn_sel_registerName)(const char *);
+typedef void *(*fn_msg_id)(void *, void *);
+typedef void *(*fn_msg_id_obj)(void *, void *, void *);
+typedef long (*fn_msg_long)(void *, void *);
+typedef const char *(*fn_msg_cstr)(void *, void *);
+typedef Boolean (*fn_msg_bool_obj)(void *, void *, void *);
+typedef void (*fn_msg_fbs_open)(void *, void *, void *, void *, void (^)(void *, void *));
+
+static pthread_mutex_t g_hid_mu = PTHREAD_MUTEX_INITIALIZER;
+/* g_iokit_h forward-declared at top */
+static void *g_sbs_h = NULL;
+static void *g_fbs_h = NULL;
+static void *g_objc_h = NULL;
+static void *g_iosurf_h = NULL;
+static void *g_qc_h = NULL;
+static EldenHIDClientRef g_hid_client = NULL;
+static fn_IOHIDEventSystemClientDispatchEvent g_hid_dispatch = NULL;
+static fn_IOHIDEventCreateKeyboardEvent g_hid_kbd = NULL;
+static fn_IOHIDEventCreateDigitizerFingerEvent g_hid_finger = NULL;
+static fn_IOHIDEventCreateDigitizerEvent g_hid_hand = NULL;
+static fn_IOHIDEventAppendEvent g_hid_append = NULL;
+static fn_SBSLaunchApplicationWithIdentifier g_sbs_launch = NULL;
+static fn_SBSUndimScreen g_sbs_undim = NULL;
+static fn_IOSurfaceCreate g_iosurf_create = NULL;
+static fn_IOSurfaceLock g_iosurf_lock = NULL;
+static fn_IOSurfaceUnlock g_iosurf_unlock = NULL;
+static fn_IOSurfaceGetBaseAddress g_iosurf_base = NULL;
+static fn_IOSurfaceGetBytesPerRow g_iosurf_bpr = NULL;
+static fn_CARenderServerRenderDisplay g_ca_render = NULL;
+
+static int ensure_hid_client(void) {
+    pthread_mutex_lock(&g_hid_mu);
+    if (!g_iokit_h) {
+        g_iokit_h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        if (g_iokit_h) {
+            g_hid_dispatch = (fn_IOHIDEventSystemClientDispatchEvent)dlsym(g_iokit_h, "IOHIDEventSystemClientDispatchEvent");
+            g_hid_kbd = (fn_IOHIDEventCreateKeyboardEvent)dlsym(g_iokit_h, "IOHIDEventCreateKeyboardEvent");
+            g_hid_finger = (fn_IOHIDEventCreateDigitizerFingerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerFingerEvent");
+            g_hid_hand = (fn_IOHIDEventCreateDigitizerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerEvent");
+            g_hid_append = (fn_IOHIDEventAppendEvent)dlsym(g_iokit_h, "IOHIDEventAppendEvent");
+            fn_IOHIDEventSystemClientCreateSimpleClient fn_simple =
+                (fn_IOHIDEventSystemClientCreateSimpleClient)dlsym(g_iokit_h, "IOHIDEventSystemClientCreateSimpleClient");
+            fn_IOHIDEventSystemClientCreate fn_create =
+                (fn_IOHIDEventSystemClientCreate)dlsym(g_iokit_h, "IOHIDEventSystemClientCreate");
+            if (fn_simple) g_hid_client = fn_simple(kCFAllocatorDefault);
+            if (!g_hid_client && fn_create) g_hid_client = fn_create(kCFAllocatorDefault);
+        }
+    }
+    int ok = (g_hid_client && g_hid_dispatch && g_hid_finger) ? 1 : 0;
+    pthread_mutex_unlock(&g_hid_mu);
+    return ok;
+}
+
+static void ensure_sbs(void) {
+    pthread_mutex_lock(&g_hid_mu);
+    if (!g_sbs_h) {
+        g_sbs_h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY);
+        if (g_sbs_h) {
+            g_sbs_launch = (fn_SBSLaunchApplicationWithIdentifier)dlsym(g_sbs_h, "SBSLaunchApplicationWithIdentifier");
+            g_sbs_undim = (fn_SBSUndimScreen)dlsym(g_sbs_h, "SBSUndimScreen");
+        }
+    }
+    pthread_mutex_unlock(&g_hid_mu);
+}
+
+static double clamp01(double v) {
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
+/* Convert user coordinates into physical portrait [0..1, 0..1] for IOHID digitizer events.
+ * coord=hid: x,y in 0..32767 (physical portrait, identical to COM13 HID).
+ * coord=norm (default): x,y in 0..1 in logical orientation (orient=landscape-right default:
+ *   phys_x = y, phys_y = 1.0 - x).
+ * coord=px: pixel coords in logical orientation (3040x1904 landscape or 1904x3040 portrait). */
+static void to_phys_norm(const char *coord, const char *orient, double ix, double iy, double *ox, double *oy) {
+    if (strcmp(coord, "hid") == 0) {
+        *ox = clamp01(ix / 32767.0);
+        *oy = clamp01(iy / 32767.0);
+        return;
+    }
+    double u = ix, v = iy;
+    if (strcmp(coord, "px") == 0) {
+        if (strcmp(orient, "portrait") == 0) {
+            u = ix / 1904.0;
+            v = iy / 3040.0;
+        } else {
+            u = ix / 3040.0;
+            v = iy / 1904.0;
+        }
+    }
+    u = clamp01(u);
+    v = clamp01(v);
+    if (strcmp(orient, "portrait") == 0) {
+        *ox = u;
+        *oy = v;
+    } else if (strcmp(orient, "landscape-left") == 0) {
+        *ox = 1.0 - v;
+        *oy = u;
+    } else {
+        /* landscape-right (default Y700 Elden boot orient=4) */
+        *ox = v;
+        *oy = 1.0 - u;
+    }
+}
+
+static int g_raw_finger = 0;
+
+static int dispatch_finger_event(uint32_t event_mask, double nx, double ny, Boolean range, Boolean touch) {
+    if (!ensure_hid_client()) return -1;
+    uint64_t ts = mach_absolute_time();
+    pthread_mutex_lock(&g_hid_mu);
+    EldenHIDEventRef finger = g_hid_finger(
+        kCFAllocatorDefault, ts,
+        1u, 2u, event_mask,
+        nx, ny, 0.0,
+        touch ? 1.0 : 0.0, 0.0,
+        range, touch, 0u);
+    int rc = -2;
+    if (finger) {
+        if (!g_raw_finger && g_hid_hand && g_hid_append) {
+            EldenHIDEventRef hand = g_hid_hand(
+                kCFAllocatorDefault, ts,
+                3u /* kIOHIDDigitizerTransducerTypeHand */, 0u, 0u,
+                event_mask, 0u,
+                nx, ny, 0.0, 0.0, 0.0,
+                range, touch, 0u);
+            if (hand) {
+                g_hid_append(hand, finger);
+                g_hid_dispatch(g_hid_client, hand);
+                CFRelease((CFTypeRef)hand);
+                CFRelease((CFTypeRef)finger);
+                rc = 0;
+            } else {
+                g_hid_dispatch(g_hid_client, finger);
+                CFRelease((CFTypeRef)finger);
+                rc = 0;
+            }
+        } else {
+            g_hid_dispatch(g_hid_client, finger);
+            CFRelease((CFTypeRef)finger);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_hid_mu);
+    return rc;
+}
+
+static int dispatch_key_tap(uint16_t page, uint16_t usage, useconds_t hold_us) {
+    if (!ensure_hid_client() || !g_hid_kbd) return -1;
+    pthread_mutex_lock(&g_hid_mu);
+    EldenHIDEventRef dn = g_hid_kbd(kCFAllocatorDefault, mach_absolute_time(), page, usage, true, 0u);
+    if (dn) { g_hid_dispatch(g_hid_client, dn); CFRelease((CFTypeRef)dn); }
+    pthread_mutex_unlock(&g_hid_mu);
+    usleep(hold_us);
+    pthread_mutex_lock(&g_hid_mu);
+    EldenHIDEventRef up = g_hid_kbd(kCFAllocatorDefault, mach_absolute_time(), page, usage, false, 0u);
+    if (up) { g_hid_dispatch(g_hid_client, up); CFRelease((CFTypeRef)up); }
+    pthread_mutex_unlock(&g_hid_mu);
+    return (dn && up) ? 0 : -2;
+}
+
+static int do_swipe_phys(double x1, double y1, double x2, double y2, int ms, int steps) {
+    if (steps < 2) steps = 2;
+    if (steps > 60) steps = 60;
+    if (ms < 40) ms = 40;
+    if (ms > 3000) ms = 3000;
+    /* kIOHIDDigitizerEventRange=1, kIOHIDDigitizerEventTouch=2, kIOHIDDigitizerEventPosition=4 */
+    if (dispatch_finger_event(7u, x1, y1, true, true) != 0) return -1;
+    useconds_t dt = (useconds_t)((ms * 1000) / steps);
+    for (int i = 1; i <= steps; i++) {
+        usleep(dt);
+        double t = (double)i / (double)steps;
+        double cx = x1 + (x2 - x1) * t;
+        double cy = y1 + (y2 - y1) * t;
+        if (dispatch_finger_event(4u, cx, cy, true, true) != 0) return -2;
+    }
+    usleep(30000);
+    return dispatch_finger_event(3u, x2, y2, false, false);
+}
+
+static int fbs_launch_app(CFStringRef cfid, long *out_code, char *out_domain, size_t dom_cap, char *out_desc, size_t desc_cap) {
+    *out_code = -1;
+    out_domain[0] = '\0';
+    out_desc[0] = '\0';
+    pthread_mutex_lock(&g_hid_mu);
+    if (!g_objc_h) g_objc_h = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    if (!g_fbs_h) g_fbs_h = dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_LAZY);
+    void *oh = g_objc_h;
+    void *fh = g_fbs_h;
+    pthread_mutex_unlock(&g_hid_mu);
+    if (!oh || !fh) { snprintf(out_desc, desc_cap, "dlopen_failed"); return -1; }
+    fn_objc_getClass get_cls = (fn_objc_getClass)dlsym(oh, "objc_getClass");
+    fn_sel_registerName reg_sel = (fn_sel_registerName)dlsym(oh, "sel_registerName");
+    fn_msg_id msg_id = (fn_msg_id)dlsym(oh, "objc_msgSend");
+    fn_msg_id_obj msg_id_obj = (fn_msg_id_obj)dlsym(oh, "objc_msgSend");
+    fn_msg_long msg_long = (fn_msg_long)dlsym(oh, "objc_msgSend");
+    fn_msg_cstr msg_cstr = (fn_msg_cstr)dlsym(oh, "objc_msgSend");
+    fn_msg_fbs_open msg_open = (fn_msg_fbs_open)dlsym(oh, "objc_msgSend");
+    if (!get_cls || !reg_sel || !msg_id || !msg_id_obj || !msg_long || !msg_cstr || !msg_open) {
+        snprintf(out_desc, desc_cap, "objc_sym_missing"); return -2;
+    }
+    void *svc_cls = get_cls("FBSOpenApplicationService");
+    void *svc = svc_cls ? msg_id(svc_cls, reg_sel("serviceWithDefaultShellEndpoint")) : NULL;
+    if (!svc) { snprintf(out_desc, desc_cap, "no_fbs_service"); return -3; }
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef *k_unlock = (CFStringRef *)dlsym(fh, "FBSOpenApplicationOptionKeyUnlockDevice");
+    CFStringRef *k_susp = (CFStringRef *)dlsym(fh, "FBSOpenApplicationOptionKeyActivateSuspended");
+    if (dict && k_unlock && *k_unlock) CFDictionarySetValue(dict, *k_unlock, kCFBooleanTrue);
+    if (dict && k_susp && *k_susp) CFDictionarySetValue(dict, *k_susp, kCFBooleanFalse);
+    void *opts_cls = get_cls("FBSOpenApplicationOptions");
+    void *opts = (opts_cls && dict) ? msg_id_obj(opts_cls, reg_sel("optionsWithDictionary:"), (void *)dict) : NULL;
+    if (dict) CFRelease(dict);
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    struct fbs_res {
+        int refs;
+        int done_rc;
+        long err_code;
+        char err_dom[96];
+        char err_msg[256];
+    };
+    struct fbs_res *res = (struct fbs_res *)calloc(1, sizeof(*res));
+    if (!res) {
+        *out_code = -12;
+        snprintf(out_desc, desc_cap, "oom");
+        return -12;
+    }
+    res->refs = 2;
+    res->done_rc = -99;
+    void *sel_dom = reg_sel("domain");
+    void *sel_code = reg_sel("code");
+    void *sel_desc = reg_sel("localizedDescription");
+    void *sel_utf8 = reg_sel("UTF8String");
+    msg_open(svc, reg_sel("openApplication:withOptions:completion:"), (void *)cfid, opts, ^(void *proc, void *err) {
+        (void)proc;
+        if (!err) {
+            res->done_rc = 0;
+        } else {
+            res->done_rc = 1;
+            res->err_code = msg_long(err, sel_code);
+            void *dstr = msg_id(err, sel_dom);
+            const char *ds = dstr ? msg_cstr(dstr, sel_utf8) : NULL;
+            if (ds) snprintf(res->err_dom, sizeof(res->err_dom), "%s", ds);
+            void *mstr = msg_id(err, sel_desc);
+            const char *ms = mstr ? msg_cstr(mstr, sel_utf8) : NULL;
+            if (ms) snprintf(res->err_msg, sizeof(res->err_msg), "%s", ms);
+        }
+        dispatch_semaphore_signal(sem);
+        if (__atomic_sub_fetch(&res->refs, 1, __ATOMIC_ACQ_REL) == 0) free(res);
+    });
+    long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 12LL * 1000000000LL));
+    if (timed_out != 0) {
+        *out_code = -110;
+        snprintf(out_desc, desc_cap, "fbs_timeout_12s");
+        if (__atomic_sub_fetch(&res->refs, 1, __ATOMIC_ACQ_REL) == 0) free(res);
+        return -110;
+    }
+    int done_rc = res->done_rc;
+    *out_code = res->err_code;
+    snprintf(out_domain, dom_cap, "%s", res->err_dom);
+    snprintf(out_desc, desc_cap, "%s", res->err_msg);
+    if (__atomic_sub_fetch(&res->refs, 1, __ATOMIC_ACQ_REL) == 0) free(res);
+    return done_rc;
+}
+
+static void handle_launch(int cfd, const char *query) {
+    char bundle_id[256] = {0}, req_method[16] = {0};
+    get_query_param(query, "bundle_id", bundle_id, sizeof(bundle_id));
+    get_query_param(query, "method", req_method, sizeof(req_method));
+    if (!req_method[0]) snprintf(req_method, sizeof(req_method), "auto");
+    if (!valid_bundle_id(bundle_id)) {
+        send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid bundle_id\"}\n");
+        return;
+    }
+    ensure_sbs();
+    CFStringRef cfid = CFStringCreateWithCString(kCFAllocatorDefault, bundle_id, kCFStringEncodingUTF8);
+    if (!cfid) {
+        send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"cfstring failed\"}\n");
+        return;
+    }
+    int rc = -1, sbs_rc = -1, fbs_rc = -1;
+    long fbs_code = 0;
+    char fbs_dom[96] = {0}, fbs_desc[256] = {0};
+    const char *method = "none";
+
+    if (strcmp(req_method, "auto") == 0 || strcmp(req_method, "sbs") == 0) {
+        if (g_sbs_launch) {
+            sbs_rc = g_sbs_launch(cfid, false);
+            rc = sbs_rc;
+            method = "sbs";
+        }
+    }
+    if ((strcmp(req_method, "fbs") == 0) || (strcmp(req_method, "auto") == 0 && rc != 0)) {
+        fbs_rc = fbs_launch_app(cfid, &fbs_code, fbs_dom, sizeof(fbs_dom), fbs_desc, sizeof(fbs_desc));
+        rc = fbs_rc;
+        method = "fbs";
+    }
+    if (strcmp(req_method, "lsw") == 0) {
+        pthread_mutex_lock(&g_hid_mu);
+        if (!g_objc_h) g_objc_h = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+        void *oh = g_objc_h;
+        pthread_mutex_unlock(&g_hid_mu);
+        rc = -2;
+        method = "lsw";
+        if (oh) {
+            fn_objc_getClass get_cls = (fn_objc_getClass)dlsym(oh, "objc_getClass");
+            fn_sel_registerName reg_sel = (fn_sel_registerName)dlsym(oh, "sel_registerName");
+            fn_msg_id msg_id = (fn_msg_id)dlsym(oh, "objc_msgSend");
+            fn_msg_bool_obj msg_open = (fn_msg_bool_obj)dlsym(oh, "objc_msgSend");
+            if (get_cls && reg_sel && msg_id && msg_open) {
+                void *cls = get_cls("LSApplicationWorkspace");
+                void *ws = cls ? msg_id(cls, reg_sel("defaultWorkspace")) : NULL;
+                if (ws) rc = msg_open(ws, reg_sel("openApplicationWithBundleID:"), (void *)cfid) ? 0 : 1;
+            }
+        }
+    }
+    CFRelease(cfid);
+    char esc[320], edom[128], edesc[384], resp[1280];
+    json_escape(bundle_id, esc, sizeof(esc));
+    json_escape(fbs_dom, edom, sizeof(edom));
+    json_escape(fbs_desc, edesc, sizeof(edesc));
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":%s,\"bundle_id\":\"%s\",\"rc\":%d,\"sbs_rc\":%d,\"fbs_rc\":%d,\"fbs_code\":%ld,\"fbs_domain\":\"%s\",\"fbs_desc\":\"%s\",\"method\":\"%s\"}\n",
+        rc == 0 ? "true" : "false", esc, rc, sbs_rc, fbs_rc, fbs_code, edom, edesc, method);
+    send_http_json(cfd, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", resp);
+}
+
+static void handle_unlock(int cfd, const char *query) {
+    char orient[32] = {0};
+    get_query_param(query, "orient", orient, sizeof(orient));
+    if (!orient[0]) snprintf(orient, sizeof(orient), "landscape-right");
+    ensure_sbs();
+    int undim = 0;
+    if (g_sbs_undim) {
+        g_sbs_undim();
+        undim = 1;
+    }
+    /* Consumer page 0x0C, Menu/Home 0x40 wake */
+    int krc = dispatch_key_tap(0x0Cu, 0x40u, 80000);
+    usleep(350000);
+    double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+    to_phys_norm("norm", orient, 0.5, 0.99, &x1, &y1);
+    to_phys_norm("norm", orient, 0.5, 0.42, &x2, &y2);
+    int src = do_swipe_phys(x1, y1, x2, y2, 320, 16);
+    usleep(250000);
+    int ok = (src == 0) ? 1 : 0;
+    char resp[384];
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":%s,\"undim\":%d,\"home_rc\":%d,\"swipe_rc\":%d,\"orient\":\"%s\"}\n",
+        ok ? "true" : "false", undim, krc, src, orient);
+    send_http_json(cfd, ok ? 200 : 501, ok ? "OK" : "Not Implemented", resp);
+}
+
+static void handle_tap(int cfd, const char *query) {
+    char xs[64] = {0}, ys[64] = {0}, coord[16] = {0}, orient[32] = {0}, mss[32] = {0}, raws[16] = {0};
+    get_query_param(query, "x", xs, sizeof(xs));
+    get_query_param(query, "y", ys, sizeof(ys));
+    get_query_param(query, "coord", coord, sizeof(coord));
+    get_query_param(query, "orient", orient, sizeof(orient));
+    get_query_param(query, "ms", mss, sizeof(mss));
+    get_query_param(query, "raw", raws, sizeof(raws));
+    if (!xs[0] || !ys[0]) {
+        send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing x or y\"}\n");
+        return;
+    }
+    if (!coord[0]) snprintf(coord, sizeof(coord), "hid");
+    if (!orient[0]) snprintf(orient, sizeof(orient), "landscape-right");
+    int hold_ms = mss[0] ? atoi(mss) : 60;
+    if (hold_ms < 10) hold_ms = 10;
+    if (hold_ms > 1000) hold_ms = 1000;
+    g_raw_finger = (raws[0] == '1') ? 1 : 0;
+    double ix = atof(xs), iy = atof(ys), nx = 0.0, ny = 0.0;
+    to_phys_norm(coord, orient, ix, iy, &nx, &ny);
+    int rc1 = dispatch_finger_event(7u, nx, ny, true, true);
+    usleep((useconds_t)(hold_ms * 1000));
+    int rc2 = (rc1 == 0) ? dispatch_finger_event(3u, nx, ny, false, false) : rc1;
+    g_raw_finger = 0;
+    char resp[384];
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":%s,\"rc\":%d,\"phys_x\":%.4f,\"phys_y\":%.4f,\"coord\":\"%s\",\"orient\":\"%s\",\"hand\":%d}\n",
+        (rc1 == 0 && rc2 == 0) ? "true" : "false", (rc1 != 0) ? rc1 : rc2, nx, ny, coord, orient, (raws[0] == '1') ? 0 : 1);
+    send_http_json(cfd, (rc1 == 0 && rc2 == 0) ? 200 : 501, (rc1 == 0 && rc2 == 0) ? "OK" : "Not Implemented", resp);
+}
+
+static void handle_swipe(int cfd, const char *query) {
+    char x1s[64] = {0}, y1s[64] = {0}, x2s[64] = {0}, y2s[64] = {0};
+    char coord[16] = {0}, orient[32] = {0}, mss[32] = {0}, stepss[32] = {0}, raws[16] = {0};
+    get_query_param(query, "x1", x1s, sizeof(x1s));
+    get_query_param(query, "y1", y1s, sizeof(y1s));
+    get_query_param(query, "x2", x2s, sizeof(x2s));
+    get_query_param(query, "y2", y2s, sizeof(y2s));
+    get_query_param(query, "coord", coord, sizeof(coord));
+    get_query_param(query, "orient", orient, sizeof(orient));
+    get_query_param(query, "ms", mss, sizeof(mss));
+    get_query_param(query, "steps", stepss, sizeof(stepss));
+    get_query_param(query, "raw", raws, sizeof(raws));
+    if (!x1s[0] || !y1s[0] || !x2s[0] || !y2s[0]) {
+        send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing swipe coords\"}\n");
+        return;
+    }
+    if (!coord[0]) snprintf(coord, sizeof(coord), "hid");
+    if (!orient[0]) snprintf(orient, sizeof(orient), "landscape-right");
+    int ms = mss[0] ? atoi(mss) : 300;
+    int steps = stepss[0] ? atoi(stepss) : 14;
+    g_raw_finger = (raws[0] == '1') ? 1 : 0;
+    double nx1 = 0.0, ny1 = 0.0, nx2 = 0.0, ny2 = 0.0;
+    to_phys_norm(coord, orient, atof(x1s), atof(y1s), &nx1, &ny1);
+    to_phys_norm(coord, orient, atof(x2s), atof(y2s), &nx2, &ny2);
+    int rc = do_swipe_phys(nx1, ny1, nx2, ny2, ms, steps);
+    g_raw_finger = 0;
+    char resp[384];
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":%s,\"rc\":%d,\"phys\":[%.4f,%.4f,%.4f,%.4f],\"hand\":%d}\n",
+        rc == 0 ? "true" : "false", rc, nx1, ny1, nx2, ny2, (raws[0] == '1') ? 0 : 1);
+    send_http_json(cfd, rc == 0 ? 200 : 501, rc == 0 ? "OK" : "Not Implemented", resp);
+}
+
+static EldenIOSurfaceRef create_capture_surface(int W, int H, int bpr, int sz, int *used_global) {
+    const int bpp = 4;
+    const int fmt = 0x42475241; /* 'BGRA' */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int want_global = (attempt == 0) ? 1 : 0;
+        CFStringRef keys[7] = {
+            CFSTR("IOSurfaceWidth"), CFSTR("IOSurfaceHeight"),
+            CFSTR("IOSurfaceBytesPerElement"), CFSTR("IOSurfaceBytesPerRow"),
+            CFSTR("IOSurfaceAllocSize"), CFSTR("IOSurfacePixelFormat"),
+            CFSTR("IOSurfaceIsGlobal")
+        };
+        int vals[6] = { W, H, bpp, bpr, sz, fmt };
+        CFTypeRef objs[7];
+        for (int i = 0; i < 6; i++) objs[i] = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vals[i]);
+        objs[6] = want_global ? kCFBooleanTrue : kCFBooleanFalse;
+        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault,
+            (const void **)keys, (const void **)objs, want_global ? 7 : 6,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        for (int i = 0; i < 6; i++) if (objs[i]) CFRelease(objs[i]);
+        if (!props) continue;
+        EldenIOSurfaceRef surf = g_iosurf_create(props);
+        CFRelease(props);
+        if (surf) {
+            if (used_global) *used_global = want_global;
+            return surf;
+        }
+    }
+    if (used_global) *used_global = -1;
+    return NULL;
+}
+
+static void handle_screen(int cfd, const char *query) {
+    char scales[16] = {0}, tests[16] = {0};
+    get_query_param(query, "scale", scales, sizeof(scales));
+    get_query_param(query, "test", tests, sizeof(tests));
+    int scale = scales[0] ? atoi(scales) : 4;
+    if (scale != 1 && scale != 2 && scale != 4) scale = 4;
+    int is_test = (tests[0] == '1');
+
+    pthread_mutex_lock(&g_hid_mu);
+    if (!g_iosurf_h) {
+        g_iosurf_h = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
+        if (g_iosurf_h) {
+            g_iosurf_create = (fn_IOSurfaceCreate)dlsym(g_iosurf_h, "IOSurfaceCreate");
+            g_iosurf_lock = (fn_IOSurfaceLock)dlsym(g_iosurf_h, "IOSurfaceLock");
+            g_iosurf_unlock = (fn_IOSurfaceUnlock)dlsym(g_iosurf_h, "IOSurfaceUnlock");
+            g_iosurf_base = (fn_IOSurfaceGetBaseAddress)dlsym(g_iosurf_h, "IOSurfaceGetBaseAddress");
+            g_iosurf_bpr = (fn_IOSurfaceGetBytesPerRow)dlsym(g_iosurf_h, "IOSurfaceGetBytesPerRow");
+        }
+    }
+    if (!g_qc_h) {
+        g_qc_h = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY);
+        if (g_qc_h) {
+            g_ca_render = (fn_CARenderServerRenderDisplay)dlsym(g_qc_h, "CARenderServerRenderDisplay");
+        }
+    }
+    pthread_mutex_unlock(&g_hid_mu);
+
+    if (!g_iosurf_create || !g_iosurf_lock || !g_iosurf_unlock || !g_iosurf_base || !g_iosurf_bpr || !g_ca_render) {
+        send_http_json(cfd, 501, "Not Implemented",
+            "{\"ok\":false,\"error\":\"screen_capture_unavailable\",\"fallback\":\"com13-frame-hd\"}\n");
+        return;
+    }
+
+    const int W = is_test ? 64 : 1904;
+    const int H = is_test ? 64 : 3040;
+    const int bpr = ((W * 4 + 63) & ~63);
+    const int sz = bpr * H;
+    int used_global = -1;
+    EldenIOSurfaceRef surf = create_capture_surface(W, H, bpr, sz, &used_global);
+    if (!surf) {
+        char err[256];
+        snprintf(err, sizeof(err),
+            "{\"ok\":false,\"error\":\"iosurface_create\",\"w\":%d,\"h\":%d,\"bpr\":%d,\"sz\":%d,\"errno\":%d}\n",
+            W, H, bpr, sz, errno);
+        send_http_json(cfd, 500, "Internal Server Error", err);
+        return;
+    }
+    int kr = g_ca_render(0, CFSTR("LCD"), surf, 0, 0);
+    if (is_test) {
+        int lrc = g_iosurf_lock(surf, 1u, NULL);
+        const void *base = g_iosurf_base(surf);
+        size_t src_bpr = g_iosurf_bpr(surf);
+        (void)g_iosurf_unlock(surf, 1u, NULL);
+        CFRelease((CFTypeRef)surf);
+        char resp[320];
+        snprintf(resp, sizeof(resp),
+            "{\"ok\":%s,\"test\":1,\"w\":%d,\"h\":%d,\"bpr\":%d,\"sz\":%d,\"global\":%d,\"ca_rc\":%d,\"lock_rc\":%d,\"base_ok\":%d,\"src_bpr\":%zu}\n",
+            kr == 0 ? "true" : "false", W, H, bpr, sz, used_global, kr, lrc, base ? 1 : 0, src_bpr);
+        send_http_json(cfd, kr == 0 ? 200 : 501, kr == 0 ? "OK" : "Not Implemented", resp);
+        return;
+    }
+    if (kr != 0) {
+        CFRelease((CFTypeRef)surf);
+        char err[224];
+        snprintf(err, sizeof(err),
+            "{\"ok\":false,\"error\":\"ca_render_failed\",\"rc\":%d,\"global\":%d,\"fallback\":\"com13-frame-hd\"}\n", kr, used_global);
+        send_http_json(cfd, 501, "Not Implemented", err);
+        return;
+    }
+    (void)g_iosurf_lock(surf, 1u /* readOnly */, NULL);
+    const uint8_t *base = (const uint8_t *)g_iosurf_base(surf);
+    size_t src_bpr = g_iosurf_bpr(surf);
+    const int ow = W / scale, oh = H / scale;
+    const size_t row_stride = ((size_t)ow * 3u + 3u) & ~3u;
+    const size_t pix_bytes = row_stride * (size_t)oh;
+    const size_t bmp_bytes = 54u + pix_bytes;
+    uint8_t *bmp = (uint8_t *)calloc(1, bmp_bytes);
+    if (bmp && base && src_bpr >= (size_t)W * 4u) {
+        bmp[0] = 'B'; bmp[1] = 'M';
+        uint32_t fsz = (uint32_t)bmp_bytes, off = 54u, ihdr = 40u, biw = (uint32_t)ow;
+        int32_t bih = -oh; /* top-down */
+        uint16_t planes = 1u, bpp24 = 24u;
+        uint32_t img_sz = (uint32_t)pix_bytes;
+        memcpy(bmp + 2, &fsz, 4);
+        memcpy(bmp + 10, &off, 4);
+        memcpy(bmp + 14, &ihdr, 4);
+        memcpy(bmp + 18, &biw, 4);
+        memcpy(bmp + 22, &bih, 4);
+        memcpy(bmp + 26, &planes, 2);
+        memcpy(bmp + 28, &bpp24, 2);
+        memcpy(bmp + 34, &img_sz, 4);
+        for (int y = 0; y < oh; y++) {
+            const uint8_t *sr = base + (size_t)(y * scale) * src_bpr;
+            uint8_t *dr = bmp + 54u + (size_t)y * row_stride;
+            for (int x = 0; x < ow; x++) {
+                const uint8_t *p = sr + (size_t)(x * scale) * 4u;
+                dr[x * 3 + 0] = p[0]; /* B */
+                dr[x * 3 + 1] = p[1]; /* G */
+                dr[x * 3 + 2] = p[2]; /* R */
+            }
+        }
+    }
+    (void)g_iosurf_unlock(surf, 1u, NULL);
+    CFRelease((CFTypeRef)surf);
+    if (!bmp) {
+        send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+        return;
+    }
+    char hdr_out[256];
+    int hlen = snprintf(hdr_out, sizeof(hdr_out),
+        "HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        bmp_bytes);
+    if (hlen > 0) (void)write_all(cfd, hdr_out, (size_t)hlen);
+    (void)write_all(cfd, bmp, bmp_bytes);
+    free(bmp);
+    (void)sz;
 }
 
 static void handle_gpu_diag(int cfd, const char *query) {
@@ -442,9 +1232,85 @@ static void handle_client(int cfd) {
         char ips[256], resp[1024];
         get_local_ipv4s(ips, sizeof(ips));
         snprintf(resp, sizeof(resp),
-            "{\"ok\":true,\"daemon\":\"elden-laninstalld\",\"mode\":\"mainline-diag\",\"ips\":\"%s\"}\n",
+            "{\"ok\":true,\"daemon\":\"elden-laninstalld\",\"mode\":\"mainline-diag\",\"automation\":true,\"ips\":\"%s\"}\n",
             ips);
         send_http_json(cfd, 200, "OK", resp);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/launch") == 0 && strcmp(method, "GET") == 0) {
+        handle_launch(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/unlock") == 0 && strcmp(method, "GET") == 0) {
+        handle_unlock(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/tap") == 0 && strcmp(method, "GET") == 0) {
+        handle_tap(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/swipe") == 0 && strcmp(method, "GET") == 0) {
+        handle_swipe(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/screen") == 0 && strcmp(method, "GET") == 0) {
+        handle_screen(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/proc") == 0 && strcmp(method, "GET") == 0) {
+        char q[128] = {0};
+        get_query_param(query, "q", q, sizeof(q));
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+        size_t sz = 0;
+        if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0 || sz > 8u * 1024u * 1024u) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"sysctl_size\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t alloc_sz = sz + 16384u;
+        struct kinfo_proc *procs = (struct kinfo_proc *)malloc(alloc_sz);
+        if (!procs || sysctl(mib, 4, procs, &alloc_sz, NULL, 0) != 0) {
+            free(procs);
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"sysctl_read\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t count = alloc_sz / sizeof(struct kinfo_proc);
+        char *buf = (char *)malloc(32768);
+        if (!buf) {
+            free(procs);
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0;
+        append_fmt(buf, 32768, &pos, "{\"ok\":true,\"procs\":[");
+        int first = 1;
+        for (size_t i = 0; i < count && pos < 31000; i++) {
+            const char *name = procs[i].kp_proc.p_comm;
+            if (q[0] && strcasestr(name, q) == NULL) continue;
+            char esc[128];
+            json_escape(name, esc, sizeof(esc));
+            append_fmt(buf, 32768, &pos, "%s{\"pid\":%d,\"name\":\"%s\"}",
+                first ? "" : ",", (int)procs[i].kp_proc.p_pid, esc);
+            first = 0;
+        }
+        append_fmt(buf, 32768, &pos, "]}\n");
+        free(procs);
+        send_http_json(cfd, 200, "OK", buf);
+        free(buf);
         close(cfd);
         return;
     }
@@ -465,6 +1331,195 @@ static void handle_client(int cfd) {
             rc_c == 0 ? "true" : "false", err_c,
             rc_d == 0 ? "true" : "false", err_d, model);
         send_http_json(cfd, 200, "OK", resp);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/sysinfo") == 0 && strcmp(method, "GET") == 0) {
+        static const char *const kStrKeys[] = {
+            "hw.machine", "hw.model", "kern.osversion", "kern.version", NULL
+        };
+        static const char *const kNumKeys[] = {
+            "hw.ncpu", "hw.activecpu", "hw.physicalcpu", "hw.logicalcpu",
+            "hw.pagesize", "hw.cachelinesize", "hw.l1icachesize", "hw.l1dcachesize",
+            "hw.l2cachesize", "hw.memsize", "hw.cpufamily", "hw.cpusubfamily",
+            "hw.cpufrequency", "hw.cpufrequency_max",
+            "hw.optional.arm64", "hw.optional.floatingpoint", "hw.optional.neon",
+            "hw.optional.neon_hpfp", "hw.optional.neon_fp16", "hw.optional.AdvSIMD",
+            "hw.optional.AdvSIMD_HPFPCvt", "hw.optional.armv8_1_atomics",
+            "hw.optional.armv8_2_fhm", "hw.optional.armv8_2_sha512",
+            "hw.optional.armv8_2_sha3", "hw.optional.armv8_3_compnum",
+            "hw.optional.armv8_crc32", "hw.optional.armv8_gpi",
+            "hw.optional.ucnormal_mem", "hw.optional.ptrauth",
+            "hw.optional.arm.FEAT_FlagM", "hw.optional.arm.FEAT_FlagM2",
+            "hw.optional.arm.FEAT_FHM", "hw.optional.arm.FEAT_DotProd",
+            "hw.optional.arm.FEAT_SHA3", "hw.optional.arm.FEAT_RDM",
+            "hw.optional.arm.FEAT_LSE", "hw.optional.arm.FEAT_LSE2",
+            "hw.optional.arm.FEAT_SHA256", "hw.optional.arm.FEAT_SHA512",
+            "hw.optional.arm.FEAT_SHA1", "hw.optional.arm.FEAT_AES",
+            "hw.optional.arm.FEAT_PMULL", "hw.optional.arm.FEAT_SPECRES",
+            "hw.optional.arm.FEAT_SB", "hw.optional.arm.FEAT_FRINTTS",
+            "hw.optional.arm.FEAT_LRCPC", "hw.optional.arm.FEAT_LRCPC2",
+            "hw.optional.arm.FEAT_FCMA", "hw.optional.arm.FEAT_JSCVT",
+            "hw.optional.arm.FEAT_PAuth", "hw.optional.arm.FEAT_PAuth2",
+            "hw.optional.arm.FEAT_FPAC", "hw.optional.arm.FEAT_DPB",
+            "hw.optional.arm.FEAT_DPB2", "hw.optional.arm.FEAT_BF16",
+            "hw.optional.arm.FEAT_I8MM", "hw.optional.arm.FEAT_RPRES",
+            "hw.optional.arm.FEAT_ECV", "hw.optional.arm.FEAT_AFP",
+            "hw.optional.arm.FEAT_CSV2", "hw.optional.arm.FEAT_CSV3",
+            "hw.optional.arm.FEAT_DIT", "hw.optional.arm.FEAT_FP16",
+            "hw.optional.arm.FEAT_SSBS", "hw.optional.arm.FEAT_BTI",
+            "hw.optional.arm.FP_SyncExceptions", NULL
+        };
+        char *buf = (char *)malloc(16384);
+        if (!buf) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0;
+        append_fmt(buf, 16384, &pos, "{\"ok\":true");
+        for (int i = 0; kStrKeys[i]; i++) {
+            char val[256] = {0}, esc[512];
+            size_t len = sizeof(val) - 1;
+            if (sysctlbyname(kStrKeys[i], val, &len, NULL, 0) == 0) {
+                json_escape(val, esc, sizeof(esc));
+                append_fmt(buf, 16384, &pos, ",\"%s\":\"%s\"", kStrKeys[i], esc);
+            }
+        }
+        for (int i = 0; kNumKeys[i]; i++) {
+            int64_t v = 0;
+            size_t len = sizeof(v);
+            if (sysctlbyname(kNumKeys[i], &v, &len, NULL, 0) == 0) {
+                if (len == 4) {
+                    int32_t v32 = 0;
+                    memcpy(&v32, &v, 4);
+                    append_fmt(buf, 16384, &pos, ",\"%s\":%d", kNumKeys[i], (int)v32);
+                } else {
+                    append_fmt(buf, 16384, &pos, ",\"%s\":%lld", kNumKeys[i], (long long)v);
+                }
+            } else {
+                append_fmt(buf, 16384, &pos, ",\"%s\":null", kNumKeys[i]);
+            }
+        }
+        append_fmt(buf, 16384, &pos, "}\n");
+        send_http_json(cfd, 200, "OK", buf);
+        free(buf);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/apps") == 0 && strcmp(method, "GET") == 0) {
+        char *buf = (char *)calloc(1, 65536);
+        if (!buf) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0, cap = 65536;
+        append_fmt(buf, cap, &pos, "{\"ok\":true,\"apps\":[");
+        int first = 1;
+        DIR *d = opendir(APPS_ROOT);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) != NULL && pos + 1024 < cap) {
+                if (e->d_name[0] == '.') continue;
+                char udir[512];
+                if (snprintf(udir, sizeof(udir), "%s/%s", APPS_ROOT, e->d_name) >= (int)sizeof(udir)) continue;
+                DIR *ad = opendir(udir);
+                if (!ad) continue;
+                struct dirent *ae;
+                while ((ae = readdir(ad)) != NULL && pos + 1024 < cap) {
+                    size_t nlen = strlen(ae->d_name);
+                    if (nlen < 5 || strcmp(ae->d_name + nlen - 4, ".app") != 0) continue;
+                    char ipath[768], bid[256] = {0}, ver[64] = {0}, exe[128] = {0};
+                    snprintf(ipath, sizeof(ipath), "%s/%s/Info.plist", udir, ae->d_name);
+                    int fd = open(ipath, O_RDONLY | O_NOFOLLOW);
+                    if (fd >= 0) {
+                        uint8_t *pbuf = (uint8_t *)malloc(262144);
+                        if (pbuf) {
+                            ssize_t pn = read(fd, pbuf, 262144);
+                            if (pn > 0) {
+                                CFDataRef pdata = CFDataCreate(kCFAllocatorDefault, pbuf, (CFIndex)pn);
+                                if (pdata) {
+                                    CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, pdata, kCFPropertyListImmutable, NULL, NULL);
+                                    if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+                                        CFStringRef s;
+                                        s = (CFStringRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CFBundleIdentifier"));
+                                        if (s && CFGetTypeID(s) == CFStringGetTypeID()) CFStringGetCString(s, bid, sizeof(bid), kCFStringEncodingUTF8);
+                                        s = (CFStringRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CFBundleShortVersionString"));
+                                        if (s && CFGetTypeID(s) == CFStringGetTypeID()) CFStringGetCString(s, ver, sizeof(ver), kCFStringEncodingUTF8);
+                                        s = (CFStringRef)CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("CFBundleExecutable"));
+                                        if (s && CFGetTypeID(s) == CFStringGetTypeID()) CFStringGetCString(s, exe, sizeof(exe), kCFStringEncodingUTF8);
+                                    }
+                                    if (pl) CFRelease(pl);
+                                    CFRelease(pdata);
+                                }
+                            }
+                            free(pbuf);
+                        }
+                        close(fd);
+                    }
+                    long long exesz = -1, exemtime = -1;
+                    int exemode = -1;
+                    if (exe[0]) {
+                        char epath[1024];
+                        struct stat est;
+                        if (snprintf(epath, sizeof(epath), "%s/%s/%s", udir, ae->d_name, exe) < (int)sizeof(epath) &&
+                            lstat(epath, &est) == 0) {
+                            exesz = (long long)est.st_size;
+                            exemtime = (long long)est.st_mtime;
+                            exemode = (int)(est.st_mode & 07777);
+                        }
+                    }
+                    char ebid[320], eapp[320], ever[128], eexe[192], euuid[128];
+                    json_escape(e->d_name, euuid, sizeof(euuid));
+                    json_escape(ae->d_name, eapp, sizeof(eapp));
+                    json_escape(bid, ebid, sizeof(ebid));
+                    json_escape(ver, ever, sizeof(ever));
+                    json_escape(exe, eexe, sizeof(eexe));
+                    append_fmt(buf, cap, &pos,
+                        "%s{\"uuid\":\"%s\",\"app\":\"%s\",\"bundle_id\":\"%s\",\"version\":\"%s\",\"exec\":\"%s\",\"exec_size\":%lld,\"exec_mtime\":%lld,\"exec_mode\":%d}",
+                        first ? "" : ",", euuid, eapp, ebid, ever, eexe, exesz, exemtime, exemode);
+                    first = 0;
+                }
+                closedir(ad);
+            }
+            closedir(d);
+        }
+        char qbid[256] = {0}, ls_bundle[768] = {0}, ls_data[768] = {0};
+        get_query_param(query, "bundle_id", qbid, sizeof(qbid));
+        if (qbid[0] && valid_bundle_id(qbid)) {
+            pthread_mutex_lock(&g_hid_mu);
+            if (!g_objc_h) g_objc_h = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+            void *oh = g_objc_h;
+            pthread_mutex_unlock(&g_hid_mu);
+            CFStringRef cfq = CFStringCreateWithCString(kCFAllocatorDefault, qbid, kCFStringEncodingUTF8);
+            if (oh && cfq) {
+                typedef void *(*fn_msg_id_obj)(void *, void *, void *);
+                fn_objc_getClass get_cls = (fn_objc_getClass)dlsym(oh, "objc_getClass");
+                fn_sel_registerName reg_sel = (fn_sel_registerName)dlsym(oh, "sel_registerName");
+                fn_msg_id msg_id = (fn_msg_id)dlsym(oh, "objc_msgSend");
+                fn_msg_id_obj msg_id_obj = (fn_msg_id_obj)dlsym(oh, "objc_msgSend");
+                void *cls = get_cls ? get_cls("LSApplicationProxy") : NULL;
+                void *proxy = (cls && reg_sel && msg_id_obj) ? msg_id_obj(cls, reg_sel("applicationProxyForIdentifier:"), (void *)cfq) : NULL;
+                if (proxy) {
+                    void *bu = msg_id(proxy, reg_sel("bundleURL"));
+                    void *bp = bu ? msg_id(bu, reg_sel("path")) : NULL;
+                    if (bp) CFStringGetCString((CFStringRef)bp, ls_bundle, sizeof(ls_bundle), kCFStringEncodingUTF8);
+                    void *du = msg_id(proxy, reg_sel("dataContainerURL"));
+                    void *dp = du ? msg_id(du, reg_sel("path")) : NULL;
+                    if (dp) CFStringGetCString((CFStringRef)dp, ls_data, sizeof(ls_data), kCFStringEncodingUTF8);
+                }
+            }
+            if (cfq) CFRelease(cfq);
+        }
+        char elb[1024], eld[1024];
+        json_escape(ls_bundle, elb, sizeof(elb));
+        json_escape(ls_data, eld, sizeof(eld));
+        append_fmt(buf, cap, &pos, "],\"ls_bundle\":\"%s\",\"ls_data\":\"%s\"}\n", elb, eld);
+        send_http_json(cfd, 200, "OK", buf);
+        free(buf);
         close(cfd);
         return;
     }
@@ -829,6 +1884,372 @@ static void handle_client(int cfd) {
             if (write_all(cfd, chunk, (size_t)nr) != 0) break;
         }
         close(fd);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/ux-diag") == 0 && strcmp(method, "GET") == 0) {
+        char *body = (char *)malloc(65536);
+        if (!body) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0;
+        append_fmt(body, 65536, &pos, "{\"ok\":true,\"ioreg_dt\":{");
+        static const char *const kRootKeys[] = {"model", "compatible", "target-type", "target-sub-type"};
+        static const char *const kChosenKeys[] = {"chip-id", "board-id", "display-scale", "display-rotation"};
+        static const char *const kProdKeys[] = {"product-name", "product-description", "artwork-device-subtype", "compatible-device-fallback", "thin-bezel", "device-perf-memory-class", "artwork-dynamic-displaymode", "compatible-app-variant"};
+        static const char *const kArmIoKeys[] = {"soc-generation", "name", "compatible"};
+        append_fmt(body, 65536, &pos, "\"root\":");
+        append_ioreg_props(body, 65536, &pos, "IODeviceTree:/", kRootKeys, sizeof(kRootKeys)/sizeof(kRootKeys[0]));
+        append_fmt(body, 65536, &pos, ",\"chosen\":");
+        append_ioreg_props(body, 65536, &pos, "IODeviceTree:/chosen", kChosenKeys, sizeof(kChosenKeys)/sizeof(kChosenKeys[0]));
+        append_fmt(body, 65536, &pos, ",\"product\":");
+        append_ioreg_props(body, 65536, &pos, "IODeviceTree:/product", kProdKeys, sizeof(kProdKeys)/sizeof(kProdKeys[0]));
+        append_fmt(body, 65536, &pos, ",\"arm_io\":");
+        append_ioreg_props(body, 65536, &pos, "IODeviceTree:/arm-io", kArmIoKeys, sizeof(kArmIoKeys)/sizeof(kArmIoKeys[0]));
+        append_fmt(body, 65536, &pos, "},\"mg_live\":{");
+        {
+            void *mgh = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+            typedef CFTypeRef (*fn_mg_copy)(CFStringRef);
+            typedef Boolean (*fn_mg_bool)(CFStringRef);
+            fn_mg_copy p_copy = mgh ? (fn_mg_copy)dlsym(mgh, "MGCopyAnswer") : NULL;
+            fn_mg_bool p_bool = mgh ? (fn_mg_bool)dlsym(mgh, "MGGetBoolAnswer") : NULL;
+            static const char *const kMgCopyKeys[] = {
+                "ProductType", "HWModelStr", "ChipID", "BoardId", "DeviceClass",
+                "ArtworkDeviceSubType", "MainScreenWidth", "MainScreenHeight",
+                "MainScreenScale", "DeviceCornerRadius", "HomeButtonType",
+                "DeviceSupportsChamois", "HasExtendedColorDisplay", "thin-bezel",
+                "ArtworkDeviceProductDescription", "ModelNumber", "DeviceVariant",
+                "main-screen-class", "main-screen-width", "main-screen-height",
+                "main-screen-scale", "screen-dimensions",
+                "DeviceSupportsEnhancedMultitasking", "5pYKlGnYYBzGvAlIU8RjEQ",
+                "qeaj75wk3HF4DwQ8qbIi7g", "oPeik/9e8lQWMszEjbPzng",
+                "8S7ydMJ4DlCUF38/hI/fJA", "B8sJ5zzPY3TAcesMjTHbwQ"
+            };
+            int mg_first = 1;
+            if (p_copy) {
+                for (size_t i = 0; i < sizeof(kMgCopyKeys)/sizeof(kMgCopyKeys[0]); ++i) {
+                    CFStringRef ks = CFStringCreateWithCString(kCFAllocatorDefault, kMgCopyKeys[i], kCFStringEncodingUTF8);
+                    if (!ks) continue;
+                    CFTypeRef v = p_copy(ks);
+                    if (!mg_first) append_fmt(body, 65536, &pos, ",");
+                    mg_first = 0;
+                    append_fmt(body, 65536, &pos, "\"%s\":", kMgCopyKeys[i]);
+                    append_cf_json(body, 65536, &pos, v);
+                    if (v) CFRelease(v);
+                    CFRelease(ks);
+                }
+            }
+            if (p_bool) {
+                static const char *const kMgBoolKeys[] = {
+                    "DeviceSupportsChamois", "SupportsChamois", "ipad", "thin-bezel",
+                    "DeviceSupportsEnhancedMultitasking", "DeviceSupportsDynamicIsland",
+                    "qeaj75wk3HF4DwQ8qbIi7g"
+                };
+                for (size_t i = 0; i < sizeof(kMgBoolKeys)/sizeof(kMgBoolKeys[0]); ++i) {
+                    CFStringRef ks = CFStringCreateWithCString(kCFAllocatorDefault, kMgBoolKeys[i], kCFStringEncodingUTF8);
+                    if (!ks) continue;
+                    Boolean bv = p_bool(ks);
+                    if (!mg_first) append_fmt(body, 65536, &pos, ",");
+                    mg_first = 0;
+                    append_fmt(body, 65536, &pos, "\"bool:%s\":%s", kMgBoolKeys[i], bv ? "true" : "false");
+                    CFRelease(ks);
+                }
+            }
+            if (!mgh) append_fmt(body, 65536, &pos, "\"dlopen_err\":true");
+        }
+        append_fmt(body, 65536, &pos, "},\"mg_probe\":{");
+        {
+            void *mgh = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_LAZY);
+            void *sym = mgh ? dlsym(mgh, "MGCopyAnswer") : NULL;
+            Dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            int ok_dl = (sym && dladdr(sym, &dli) && dli.dli_fbase);
+            append_fmt(body, 65536, &pos, "\"dladdr\":%s", ok_dl ? "true" : "false");
+            if (ok_dl) {
+                const struct mach_header_64 *mh = (const struct mach_header_64 *)dli.dli_fbase;
+                append_fmt(body, 65536, &pos, ",\"fname\":\"%s\",\"fbase\":\"0x%llx\",\"sym\":\"0x%llx\",\"magic\":\"0x%x\"",
+                           dli.dli_fname ? dli.dli_fname : "",
+                           (unsigned long long)(uintptr_t)dli.dli_fbase,
+                           (unsigned long long)(uintptr_t)sym,
+                           mh->magic);
+                if (mh->magic == MH_MAGIC_64 && mh->ncmds > 0 && mh->ncmds < 128) {
+                    const uint8_t *cmdp = (const uint8_t *)(mh + 1);
+                    const uint8_t *text_base = NULL;
+                    size_t text_sz = 0;
+                    const uint8_t *data_bases[4] = {0};
+                    size_t data_szs[4] = {0};
+                    int ndata = 0;
+                    append_fmt(body, 65536, &pos, ",\"segs\":[");
+                    int sfirst = 1;
+                    for (uint32_t ci = 0; ci < mh->ncmds; ++ci) {
+                        const struct load_command *lc = (const struct load_command *)cmdp;
+                        if (lc->cmdsize < 8) break;
+                        if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                            if (!sfirst) append_fmt(body, 65536, &pos, ",");
+                            sfirst = 0;
+                            append_fmt(body, 65536, &pos, "{\"name\":\"%.16s\",\"vm\":\"0x%llx\",\"sz\":%llu}",
+                                       sg->segname, (unsigned long long)sg->vmaddr, (unsigned long long)sg->vmsize);
+                            if (strcmp(sg->segname, "__TEXT") == 0) {
+                                text_base = (const uint8_t *)mh;
+                                text_sz = (size_t)(sg->vmsize > 16 * 1024 * 1024 ? 16 * 1024 * 1024 : sg->vmsize);
+                            } else if (strncmp(sg->segname, "__DATA", 6) == 0 && ndata < 4) {
+                                /* Note: in dyld shared cache slide = dli_fbase - __TEXT.vmaddr, computed below */
+                                data_bases[ndata] = (const uint8_t *)(uintptr_t)sg->vmaddr;
+                                data_szs[ndata] = (size_t)(sg->vmsize > 8 * 1024 * 1024 ? 8 * 1024 * 1024 : sg->vmsize);
+                                ndata++;
+                            }
+                        }
+                        cmdp += lc->cmdsize;
+                    }
+                    append_fmt(body, 65536, &pos, "]");
+                    /* Compute slide from __TEXT vmaddr */
+                    uint64_t text_vm = 0;
+                    cmdp = (const uint8_t *)(mh + 1);
+                    for (uint32_t ci = 0; ci < mh->ncmds; ++ci) {
+                        const struct load_command *lc = (const struct load_command *)cmdp;
+                        if (lc->cmd == LC_SEGMENT_64) {
+                            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                            if (strcmp(sg->segname, "__TEXT") == 0) { text_vm = sg->vmaddr; break; }
+                        }
+                        cmdp += lc->cmdsize;
+                    }
+                    int64_t slide = (int64_t)(uintptr_t)mh - (int64_t)text_vm;
+                    append_fmt(body, 65536, &pos, ",\"slide\":\"0x%llx\"", (unsigned long long)slide);
+                    if (text_base && text_sz > 0) {
+                        static const char *const kNeedles[] = {
+                            "qeaj75wk3HF4DwQ8qbIi7g",
+                            "DeviceSupportsEnhancedMultitasking",
+                            "device-perf-memory-class",
+                            "main-screen-class"
+                        };
+                        append_fmt(body, 65536, &pos, ",\"hits\":{");
+                        int hfirst = 1;
+                        for (size_t ni = 0; ni < sizeof(kNeedles)/sizeof(kNeedles[0]); ++ni) {
+                            const char *nd = kNeedles[ni];
+                            size_t nlen = strlen(nd);
+                            const uint8_t *hit = (const uint8_t *)memmem(text_base, text_sz, nd, nlen);
+                            if (!hfirst) append_fmt(body, 65536, &pos, ",");
+                            hfirst = 0;
+                            if (hit) {
+                                uint64_t hva = (uint64_t)(uintptr_t)hit;
+                                append_fmt(body, 65536, &pos, "\"%s\":{\"va\":\"0x%llx\",\"off\":%llu,\"ptrs\":[",
+                                           nd, (unsigned long long)hva, (unsigned long long)(hva - (uint64_t)(uintptr_t)text_base));
+                                int pfirst = 1, pcnt = 0;
+                                for (int di = 0; di < ndata && pcnt < 4; ++di) {
+                                    const uint8_t *db = (const uint8_t *)((int64_t)(uintptr_t)data_bases[di] + slide);
+                                    size_t dsz = data_szs[di];
+                                    for (size_t off = 0; off + 8 <= dsz && pcnt < 4; off += 8) {
+                                        uint64_t pv = 0;
+                                        memcpy(&pv, db + off, 8);
+                                        if (pv == hva) {
+                                            if (!pfirst) append_fmt(body, 65536, &pos, ",");
+                                            pfirst = 0;
+                                            pcnt++;
+                                            append_fmt(body, 65536, &pos, "{\"seg\":%d,\"va\":\"0x%llx\",\"off\":%llu,\"qwords\":[",
+                                                       di, (unsigned long long)(uintptr_t)(db + off), (unsigned long long)off);
+                                            for (int qi = -1; qi <= 4; ++qi) {
+                                                if (qi > -1) append_fmt(body, 65536, &pos, ",");
+                                                int64_t qoff = (int64_t)off + qi * 8;
+                                                uint64_t qv = 0;
+                                                if (qoff >= 0 && (size_t)qoff + 8 <= dsz) memcpy(&qv, db + qoff, 8);
+                                                append_fmt(body, 65536, &pos, "\"0x%llx\"", (unsigned long long)qv);
+                                            }
+                                            append_fmt(body, 65536, &pos, "]}");
+                                        }
+                                    }
+                                }
+                                append_fmt(body, 65536, &pos, "]}");
+                            } else {
+                                append_fmt(body, 65536, &pos, "\"%s\":null", nd);
+                            }
+                        }
+                        append_fmt(body, 65536, &pos, "}");
+                    }
+                }
+            }
+            /* Also record hw.cpufamily / hw.cpusubfamily */
+            int cf = 0, csf = 0;
+            size_t cfl = sizeof(cf), csfl = sizeof(csf);
+            sysctlbyname("hw.cpufamily", &cf, &cfl, NULL, 0);
+            sysctlbyname("hw.cpusubfamily", &csf, &csfl, NULL, 0);
+            append_fmt(body, 65536, &pos, ",\"cpufamily\":\"0x%x\",\"cpusubfamily\":\"0x%x\"", (unsigned)cf, (unsigned)csf);
+        }
+        append_fmt(body, 65536, &pos, "},\"mobilegestalt\":");
+        CFDictionaryRef mg = read_plist_dict("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist", 4 * 1024 * 1024);
+        if (mg) {
+            CFDictionaryRef extra = (CFDictionaryRef)CFDictionaryGetValue(mg, CFSTR("CacheExtra"));
+            if (extra && CFGetTypeID(extra) == CFDictionaryGetTypeID()) {
+                append_dict_filtered_json(body, 65536, &pos, extra, 0);
+            } else {
+                append_fmt(body, 65536, &pos, "{\"no_cache_extra\":true}");
+            }
+            CFRelease(mg);
+        } else {
+            append_fmt(body, 65536, &pos, "{\"open_errno\":%d}", errno);
+        }
+        append_fmt(body, 65536, &pos, ",\"cc_bundles\":");
+        append_dir_listing(body, 65536, &pos, "/System/Library/ControlCenter/Bundles");
+        append_fmt(body, 65536, &pos, ",\"cc_bundle_ids\":{");
+        {
+            DIR *cd = opendir("/System/Library/ControlCenter/Bundles");
+            if (cd) {
+                int cfirst = 1;
+                struct dirent *ce;
+                while ((ce = readdir(cd)) != NULL && pos + 512 < 65536) {
+                    if (ce->d_name[0] == '.') continue;
+                    char ip[1024];
+                    snprintf(ip, sizeof(ip), "/System/Library/ControlCenter/Bundles/%s/Info.plist", ce->d_name);
+                    CFDictionaryRef ci = read_plist_dict(ip, 262144);
+                    if (!ci) continue;
+                    CFStringRef bid = (CFStringRef)CFDictionaryGetValue(ci, CFSTR("CFBundleIdentifier"));
+                    if (bid && CFGetTypeID(bid) == CFStringGetTypeID()) {
+                        char bstr[256] = {0}, besc[512] = {0}, nesc[512] = {0};
+                        CFStringGetCString(bid, bstr, sizeof(bstr), kCFStringEncodingUTF8);
+                        json_escape(ce->d_name, nesc, sizeof(nesc));
+                        json_escape(bstr, besc, sizeof(besc));
+                        if (!cfirst) append_fmt(body, 65536, &pos, ",");
+                        cfirst = 0;
+                        append_fmt(body, 65536, &pos, "\"%s\":\"%s\"", nesc, besc);
+                    }
+                    CFRelease(ci);
+                }
+                closedir(cd);
+            }
+        }
+        append_fmt(body, 65536, &pos, "},\"prefs\":{");
+        CFDictionaryRef d;
+        d = read_plist_dict("/private/var/Managed Preferences/mobile/com.apple.springboard.plist", 262144);
+        append_fmt(body, 65536, &pos, "\"managed_sb\":");
+        append_dict_filtered_json(body, 65536, &pos, d, 2);
+        if (d) CFRelease(d);
+        d = read_plist_dict("/private/var/mobile/Library/Preferences/com.apple.springboard.plist", 262144);
+        append_fmt(body, 65536, &pos, ",\"user_sb\":");
+        append_dict_filtered_json(body, 65536, &pos, d, 1);
+        if (d) CFRelease(d);
+        d = read_plist_dict("/private/var/Managed Preferences/mobile/com.apple.WindowManager.plist", 262144);
+        append_fmt(body, 65536, &pos, ",\"managed_wm\":");
+        append_dict_filtered_json(body, 65536, &pos, d, 2);
+        if (d) CFRelease(d);
+        d = read_plist_dict("/private/var/mobile/Library/Preferences/com.apple.WindowManager.plist", 262144);
+        append_fmt(body, 65536, &pos, ",\"user_wm\":");
+        append_dict_filtered_json(body, 65536, &pos, d, 2);
+        if (d) CFRelease(d);
+        d = read_plist_dict("/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist", 262144);
+        append_fmt(body, 65536, &pos, ",\"cc_modules\":");
+        append_dict_filtered_json(body, 65536, &pos, d, 2);
+        if (d) CFRelease(d);
+        append_fmt(body, 65536, &pos, "},\"apps_info\":{");
+        int first_app = 1;
+        DIR *ad = opendir(APPS_ROOT);
+        if (ad) {
+            static const char *const kAppKeys[] = {
+                "CFBundleIdentifier", "CFBundleShortVersionString", "UIDeviceFamily",
+                "UIRequiresFullScreen", "UISupportedInterfaceOrientations",
+                "UISupportedInterfaceOrientations~ipad", "UILaunchStoryboardName",
+                "UILaunchImages", "UILaunchScreen", "UIApplicationSceneManifest",
+                "DTPlatformVersion", "DTSDKName", "MinimumOSVersion"
+            };
+            struct dirent *ae;
+            while ((ae = readdir(ad)) != NULL && pos + 1024 < 65536) {
+                if (ae->d_name[0] == '.') continue;
+                char uuid_dir[512];
+                snprintf(uuid_dir, sizeof(uuid_dir), "%s/%s", APPS_ROOT, ae->d_name);
+                DIR *bd = opendir(uuid_dir);
+                if (!bd) continue;
+                struct dirent *be;
+                while ((be = readdir(bd)) != NULL && pos + 1024 < 65536) {
+                    const char *dot = strrchr(be->d_name, '.');
+                    if (!dot || strcmp(dot, ".app") != 0) continue;
+                    char plist_p[1024];
+                    snprintf(plist_p, sizeof(plist_p), "%s/%s/Info.plist", uuid_dir, be->d_name);
+                    CFDictionaryRef info = read_plist_dict(plist_p, 1024 * 1024);
+                    if (!info) continue;
+                    CFStringRef bid = (CFStringRef)CFDictionaryGetValue(info, CFSTR("CFBundleIdentifier"));
+                    char bstr[256] = {0};
+                    if (bid && CFGetTypeID(bid) == CFStringGetTypeID())
+                        CFStringGetCString(bid, bstr, sizeof(bstr), kCFStringEncodingUTF8);
+                    if (strcmp(bstr, "com.primatelabs.ios.geekbench6") == 0 ||
+                        strcmp(bstr, "com.tencent.smoba") == 0 ||
+                        strcmp(bstr, "com.apple.TestFlight") == 0) {
+                        if (!first_app) append_fmt(body, 65536, &pos, ",");
+                        first_app = 0;
+                        append_fmt(body, 65536, &pos, "\"%s\":", bstr);
+                        append_dict_keys_json(body, 65536, &pos, info, kAppKeys, sizeof(kAppKeys)/sizeof(kAppKeys[0]));
+                    }
+                    CFRelease(info);
+                }
+                closedir(bd);
+            }
+            closedir(ad);
+        }
+        append_fmt(body, 65536, &pos, "},\"splashboard\":{");
+        append_fmt(body, 65536, &pos, "\"settings\":");
+        append_dir_listing(body, 65536, &pos, "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.Preferences");
+        append_fmt(body, 65536, &pos, ",\"settings_default\":");
+        append_dir_listing(body, 65536, &pos, "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.Preferences/com.apple.Preferences - {DEFAULT GROUP}");
+        append_fmt(body, 65536, &pos, ",\"safari\":");
+        append_dir_listing(body, 65536, &pos, "/private/var/mobile/Library/SplashBoard/Snapshots/com.apple.mobilesafari");
+        append_fmt(body, 65536, &pos, ",\"safari_container_snaps\":");
+        {
+            char sc_path[512] = {0};
+            DIR *dd = opendir(DATA_CONTAINERS_ROOT);
+            int found = 0;
+            if (dd) {
+                struct dirent *de;
+                while ((de = readdir(dd)) != NULL && !found) {
+                    if (de->d_name[0] == '.') continue;
+                    char mp[768];
+                    snprintf(mp, sizeof(mp), "%s/%s/.com.apple.mobile_container_manager.metadata.plist", DATA_CONTAINERS_ROOT, de->d_name);
+                    CFDictionaryRef md = read_plist_dict(mp, 65536);
+                    if (!md) continue;
+                    CFStringRef id = (CFStringRef)CFDictionaryGetValue(md, CFSTR("MCMMetadataIdentifier"));
+                    if (id && CFGetTypeID(id) == CFStringGetTypeID() &&
+                        CFStringCompare(id, CFSTR("com.apple.mobilesafari"), 0) == kCFCompareEqualTo) {
+                        snprintf(sc_path, sizeof(sc_path), "%s/%s/Library/SplashBoard/Snapshots", DATA_CONTAINERS_ROOT, de->d_name);
+                        found = 1;
+                    }
+                    CFRelease(md);
+                }
+                closedir(dd);
+            }
+            if (found) append_dir_listing(body, 65536, &pos, sc_path);
+            else append_fmt(body, 65536, &pos, "{\"found\":false}");
+        }
+        append_fmt(body, 65536, &pos, ",\"prefs_info\":");
+        {
+            static const char *const kPKeys[] = {
+                "CFBundleIdentifier", "CFBundleShortVersionString", "UIDeviceFamily",
+                "UIRequiresFullScreen", "UISupportedInterfaceOrientations",
+                "UISupportedInterfaceOrientations~ipad", "UILaunchStoryboardName",
+                "UILaunchScreen", "UIApplicationSceneManifest"
+            };
+            CFDictionaryRef pi = read_plist_dict("/Applications/Preferences.app/Info.plist", 1024 * 1024);
+            if (pi) {
+                append_dict_keys_json(body, 65536, &pos, pi, kPKeys, sizeof(kPKeys)/sizeof(kPKeys[0]));
+                CFRelease(pi);
+            } else {
+                append_fmt(body, 65536, &pos, "null");
+            }
+        }
+        append_fmt(body, 65536, &pos, "},\"model_state\":");
+        int msfd = open("/private/var/db/.elden_model_state", O_RDONLY | O_NOFOLLOW);
+        if (msfd >= 0) {
+            char ms[64] = {0}, msesc[128] = {0};
+            ssize_t mr = read(msfd, ms, sizeof(ms) - 1);
+            close(msfd);
+            if (mr > 0) ms[mr] = '\0';
+            json_escape(ms, msesc, sizeof(msesc));
+            append_fmt(body, 65536, &pos, "\"%s\"", msesc);
+        } else {
+            append_fmt(body, 65536, &pos, "null");
+        }
+        append_fmt(body, 65536, &pos, "}\n");
+        send_http_json(cfd, 200, "OK", body);
+        free(body);
         close(cfd);
         return;
     }

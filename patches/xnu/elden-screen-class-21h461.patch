@@ -1,0 +1,180 @@
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -135,6 +135,14 @@
+ /* "dyld" uses this to figure out what the kernel supports */
+ int shared_region_version = 3;
+ 
++#if CONFIG_CODE_DECRYPTION
++/* bsd/vm/vm_unix.c (bsd headers are not visible in osfmk) */
++struct vnode;
++extern memory_object_t elden_screen_class_pager(
++	vm_object_t file_object, uint64_t file_offset, uint64_t size,
++	uint64_t unslid_address, struct vnode *vp,
++	uint64_t *range_offset, uint64_t *range_size);
++#endif
++
+ /* trace level, output is sent to the system log file */
+ int shared_region_trace_level = SHARED_REGION_TRACE_ERROR_LVL;
+ 
+@@ -1832,6 +1840,30 @@
+ 					mappings[i].sms_init_prot & VM_PROT_ALL,
+ 					mappings[i].sms_max_prot & VM_PROT_ALL,
+ 					VM_INHERIT_DEFAULT);
++#if CONFIG_CODE_DECRYPTION
++				if (kr == KERN_SUCCESS &&
++				    (mappings[i].sms_init_prot & VM_PROT_EXECUTE) &&
++				    file_object != VM_OBJECT_NULL && srfmp->vp != NULL) {
++					uint64_t sc_off = 0, sc_sz = 0;
++					memory_object_t sc_mo = elden_screen_class_pager(
++						file_object, mappings[i].sms_file_offset, mappings[i].sms_size,
++						mappings[i].sms_address - srfmp->slide, srfmp->vp,
++						&sc_off, &sc_sz);
++					if (sc_mo != MEMORY_OBJECT_NULL) {
++						vm_map_offset_t sc_addr = (vm_map_offset_t)(mappings[i].sms_address - sr_base_address) + sc_off;
++						vm_map_kernel_flags_t sc_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
++						sc_flags.vmkf_overwrite_immutable = true;
++						kern_return_t sc_kr = vm_map_enter_mem_object(
++							sr_map, &sc_addr, sc_sz, 0, sc_flags,
++							(ipc_port_t)(uintptr_t)sc_mo, 0, TRUE,
++							mappings[i].sms_init_prot & VM_PROT_ALL,
++							mappings[i].sms_max_prot & VM_PROT_ALL,
++							VM_INHERIT_DEFAULT);
++						memory_object_deallocate(sc_mo);
++						if (sc_kr != KERN_SUCCESS) {
++							printf("ELDEN_SCREEN_CLASS map_enter failed kr=0x%x, left stock\n", (unsigned int)sc_kr);
++						}
++					}
++				}
++#endif
+ 			}
+ 
+ 			if (kr == KERN_SUCCESS) {
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -4285,4 +4285,112 @@
+ extern int fbdp_no_panic;
+ SYSCTL_INT(_vm, OID_AUTO, fbdp_no_panic, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &fbdp_no_panic, 0, "");
+ #endif /* MACH_ASSERT */
+ 
++#if CONFIG_CODE_DECRYPTION
++#include <kern/page_decrypt.h>
++#include <pexpert/pexpert.h>
++#include <os/atomic_private.h>
++
++/* 21H461 dyld_shared_cache_arm64.11 libMobileGestalt MGIOMFBSupport.c:
++ * main-screen-class returns -1 (mov w8, #-1 at 0x1a0215944 / fileoff 0x531944)
++ * for non-Apple panel geometry (1904x3040). Patch ONLY those 4 bytes to
++ * mov w8, #11 (iPad Pro 264 ppi, 2x class 11) while keeping display scale 2.0 stock.
++ * Gated by elden-screen-class (default 1; kill-switch elden-screen-class=0). */
++#define ELDEN_SC_PAGE_VMADDR   0x1a0215000ULL
++#define ELDEN_SC_PAGE_FILEOFF  0x531000ULL
++#define ELDEN_SC_PAGE_SIZE     0x1000ULL
++#define ELDEN_SC_EDIT_FILEOFF  0x531944ULL
++#define ELDEN_SC_SIG_LEN       20u
++#define ELDEN_SC_UUID_OFF      0x58u
++
++static const uint8_t elden_sc_magic[16] = {
++	'd', 'y', 'l', 'd', '_', 'v', '1', ' ', ' ', ' ', 'a', 'r', 'm', '6', '4', 0
++};
++static const uint8_t elden_sc_uuid[16] = {
++	0x70, 0x56, 0x7d, 0x89, 0x4c, 0xe6, 0x3e, 0xc6,
++	0xa4, 0xde, 0xe7, 0xb4, 0xf4, 0xec, 0x60, 0x41
++};
++static const uint8_t elden_sc_stock[ELDEN_SC_SIG_LEN] = {
++	0x08, 0x00, 0x80, 0x12, /* mov w8, #-1 */
++	0xf6, 0x5f, 0x0c, 0x29, /* stp w22, w23, [sp, #0x60] */
++	0xf5, 0x6b, 0x00, 0xb9, /* str w21, [sp, #0x68] */
++	0x60, 0x02, 0x22, 0x1e, /* scvtf s0, w19 (stock scale untouched) */
++	0xe0, 0xa3, 0x0d, 0x2d  /* stp s0, s8, [sp, #0x6c] */
++};
++static const uint8_t elden_sc_patch[4] = {
++	0x68, 0x01, 0x80, 0x52  /* mov w8, #11 */
++};
++static uint32_t elden_sc_logged = 0;
++
++static int
++elden_screen_class_page(const void *src, void *dst, unsigned long long src_offset, __unused void *ops)
++{
++	uint8_t *out = (uint8_t *)dst;
++	bcopy(src, dst, ELDEN_SC_PAGE_SIZE);
++	if (src_offset <= ELDEN_SC_EDIT_FILEOFF &&
++	    ELDEN_SC_EDIT_FILEOFF + ELDEN_SC_SIG_LEN <= src_offset + ELDEN_SC_PAGE_SIZE) {
++		size_t off = (size_t)(ELDEN_SC_EDIT_FILEOFF - src_offset);
++		if (memcmp(out + off, elden_sc_stock, ELDEN_SC_SIG_LEN) == 0) {
++			memcpy(out + off, elden_sc_patch, sizeof(elden_sc_patch));
++			if (!(os_atomic_or_orig(&elden_sc_logged, 1u, relaxed) & 1u)) {
++				printf("ELDEN_SCREEN_CLASS patched=1 class=11\n");
++			}
++		} else if (!(os_atomic_or_orig(&elden_sc_logged, 2u, relaxed) & 2u)) {
++			printf("ELDEN_SCREEN_CLASS patched=0 reason=page-bytes-mismatch off=0x%llx\n", src_offset);
++		}
++	}
++	return 0;
++}
++
++memory_object_t elden_screen_class_pager(
++	vm_object_t file_object, uint64_t file_offset, uint64_t size,
++	uint64_t unslid_address, struct vnode *vp,
++	uint64_t *range_offset, uint64_t *range_size);
++memory_object_t
++elden_screen_class_pager(
++	vm_object_t file_object, uint64_t file_offset, uint64_t size,
++	uint64_t unslid_address, struct vnode *vp,
++	uint64_t *range_offset, uint64_t *range_size)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		unsigned arg = 1u;
++		(void)PE_parse_boot_argn("elden-screen-class", &arg, sizeof(arg));
++		enabled = (arg != 0u) ? 1 : 0;
++	}
++	if (!enabled || file_object == VM_OBJECT_NULL || vp == NULLVP) {
++		return MEMORY_OBJECT_NULL;
++	}
++	if (ELDEN_SC_PAGE_VMADDR < unslid_address ||
++	    ELDEN_SC_PAGE_VMADDR + ELDEN_SC_PAGE_SIZE > unslid_address + size ||
++	    ELDEN_SC_PAGE_FILEOFF < file_offset ||
++	    ELDEN_SC_PAGE_FILEOFF + ELDEN_SC_PAGE_SIZE > file_offset + size) {
++		return MEMORY_OBJECT_NULL;
++	}
++	if ((ELDEN_SC_PAGE_VMADDR - unslid_address) != (ELDEN_SC_PAGE_FILEOFF - file_offset)) {
++		return MEMORY_OBJECT_NULL;
++	}
++	uint8_t header[ELDEN_SC_UUID_OFF + sizeof(elden_sc_uuid)];
++	int resid = 0;
++	int err = vn_rdwr(UIO_READ, vp, (caddr_t)header, (int)sizeof(header), 0, UIO_SYSSPACE,
++	    IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &resid, current_proc());
++	if (err != 0 || resid != 0 ||
++	    memcmp(header, elden_sc_magic, sizeof(elden_sc_magic)) != 0 ||
++	    memcmp(header + ELDEN_SC_UUID_OFF, elden_sc_uuid, sizeof(elden_sc_uuid)) != 0) {
++		return MEMORY_OBJECT_NULL;
++	}
++	uint8_t sig[ELDEN_SC_SIG_LEN];
++	resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)sig, (int)sizeof(sig), (off_t)ELDEN_SC_EDIT_FILEOFF,
++	    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &resid, current_proc());
++	if (err != 0 || resid != 0 || memcmp(sig, elden_sc_stock, sizeof(elden_sc_stock)) != 0) {
++		if (!(os_atomic_or_orig(&elden_sc_logged, 2u, relaxed) & 2u)) {
++			printf("ELDEN_SCREEN_CLASS patched=0 reason=verify-mismatch err=%d\n", err);
++		}
++		return MEMORY_OBJECT_NULL;
++	}
++	static int sc_cookie = 0;
++	struct pager_crypt_info crypt_info = {
++		.page_decrypt = elden_screen_class_page,
++		.crypt_end = NULL,
++		.crypt_ops = &sc_cookie,
++		.crypt_refcnt = 0,
++	};
++	memory_object_t mo = apple_protect_pager_setup(
++		file_object, ELDEN_SC_PAGE_FILEOFF, ELDEN_SC_PAGE_FILEOFF,
++		&crypt_info, 0, ELDEN_SC_PAGE_SIZE, TRUE);
++	if (mo == MEMORY_OBJECT_NULL) {
++		printf("ELDEN_SCREEN_CLASS patched=0 reason=pager-setup-failed\n");
++		return MEMORY_OBJECT_NULL;
++	}
++	*range_offset = ELDEN_SC_PAGE_VMADDR - unslid_address;
++	*range_size = ELDEN_SC_PAGE_SIZE;
++	return mo;
++}
++#endif /* CONFIG_CODE_DECRYPTION */

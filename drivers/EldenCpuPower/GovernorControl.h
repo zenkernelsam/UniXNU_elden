@@ -10,7 +10,7 @@ namespace elden_cpufreq {
 enum Phase {Cold, Running, Confirming, Restoring, Stopped, Held, Refused};
 enum Failure {None, Configuration, Probe, Capabilities, Readback, Transport,
     Rejected, ConfirmationTimeout, ReadinessLost, InvalidWindow, Clock,FirmwareError};
-struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;bool tolerateTransient=false;};
+struct Config {uint32_t capKhz[2];bool bootCeiling;bool screenPolicy=true;bool tolerateTransient=false;bool perfMode=false;};
 struct Input {
     bool ready,stop;
     uint32_t touches;
@@ -34,11 +34,214 @@ struct Control {
     uint32_t transientErrors,lastErrDomain,lastErrTarget,lastErrKhz;
     uint8_t lastErrMsg,lastErrError;
     int32_t lastErrStatus;
+    /* Wave 2: Optional verified SM8750P SCMI FastChannel MMIO (doorbell-free 4B GET/SET). */
+    void *fcCtx;
+    uint32_t (*fcGet)(void *ctx,unsigned d);
+    void (*fcSet)(void *ctx,unsigned d,uint32_t value);
+    bool fcActive[2];
+    uint32_t fcSets,fcConfirms;
+    /* Wave 2 (G14-GB2): Opt-in foreground performance governor profile (elden-cpu-perf=1).
+     * Never overrides thermalCapKhz (85 C passive wall) or screen-off caps. */
+    bool perfMode;
+    uint32_t perfFloor[2];
+    uint64_t perfHoldUntil[2];
 };
 
 static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
     return elden_cpu_perf_query(protocol,message)||
         (c&&c->permitSet&&protocol==scmi::kPerf&&message==scmi::kLevelSet);
+}
+/* Phase 2 (Track B): Smooth 6-stage HA2A1PT2 NCC1 (Prime) passive thermal ladder
+ * with asymmetric anti-oscillation dwell (instant step-down to lower freq on heat,
+ * bounded 1-stage-per-upDwellMs step-up on cooling).
+ * Strictly preserves 85.0 C passive onset and 102.0 C emergency clamp (1401.6 MHz). */
+static inline uint32_t primeSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
+                                             uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
+                                             uint64_t upDwellMs=0ULL){
+    static const uint32_t kPrimeSmoothCap[7]={
+        0u, 3801600u, 3513600u, 3072000u, 2649600u, 2246400u, 1401600u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    const int32_t t1=(cur>=1u)?82000:85000;
+    const int32_t t2=(cur>=2u)?85000:88000;
+    const int32_t t3=(cur>=3u)?89000:92000;
+    const int32_t t4=(cur>=4u)?93000:96000;
+    const int32_t t5=(cur>=5u)?96000:99000;
+    const int32_t t6=(cur>=6u)?99000:102000;
+    uint8_t next=0u;
+    if(domMc>=t6)next=6u;
+    else if(domMc>=t5)next=5u;
+    else if(domMc>=t4)next=4u;
+    else if(domMc>=t3)next=3u;
+    else if(domMc>=t2)next=2u;
+    else if(domMc>=t1)next=1u;
+    if(upDwellMs>0ULL && ioStepMs){
+        if(next>cur){
+            *ioStepMs=nowMs;
+        }else if(next<cur){
+            if(nowMs<*ioStepMs || (nowMs-*ioStepMs)<upDwellMs){
+                next=cur;
+            }else{
+                next=(uint8_t)(cur-1u);
+                *ioStepMs=nowMs;
+            }
+        }
+    }
+    if(ioStage)*ioStage=next;
+    return kPrimeSmoothCap[next];
+}
+/* Phase 2 (Track B/C opt-in: elden-silver-smooth=1): Smooth 5-stage HA2A1PT2 NCC0 (Silver)
+ * ladder preserving 85.0 C passive onset and 102.0 C emergency clamp (1200 MHz). */
+static inline uint32_t silverSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
+                                              uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
+                                              uint64_t upDwellMs=0ULL){
+    static const uint32_t kSilverSmoothCap[6]={
+        0u, 3321600u, 3072000u, 2745600u, 2227200u, 1200000u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    const int32_t t1=(cur>=1u)?82000:85000;
+    const int32_t t2=(cur>=2u)?86000:89000;
+    const int32_t t3=(cur>=3u)?90000:93000;
+    const int32_t t4=(cur>=4u)?94000:97000;
+    const int32_t t5=(cur>=5u)?99000:102000;
+    uint8_t next=0u;
+    if(domMc>=t5)next=5u;
+    else if(domMc>=t4)next=4u;
+    else if(domMc>=t3)next=3u;
+    else if(domMc>=t2)next=2u;
+    else if(domMc>=t1)next=1u;
+    if(upDwellMs>0ULL && ioStepMs){
+        if(next>cur){
+            *ioStepMs=nowMs;
+        }else if(next<cur){
+            if(nowMs<*ioStepMs || (nowMs-*ioStepMs)<upDwellMs){
+                next=cur;
+            }else{
+                next=(uint8_t)(cur-1u);
+                *ioStepMs=nowMs;
+            }
+        }
+    }
+    if(ioStage)*ioStage=next;
+    return kSilverSmoothCap[next];
+}
+/* Phase 3 (Wave 3A opt-in: elden-sc-turbo=1/2): MrCashmere-inspired SC/MC workload split.
+ * Returns true when Prime is active (>=50%) and Silver is light (avg<25%, <=1 core >=50%),
+ * and die temp is strictly below gateMc (default 85.0 C). Exit requires 2 heavy MC windows. */
+struct WorkloadSplit {
+    bool scActive;
+    uint8_t exitStreak;
+};
+static inline bool classifyScTurboMode(const uint8_t busyPct[8],int32_t primeMc,
+                                       int32_t gateMc,WorkloadSplit *st){
+    if(!busyPct||!st)return false;
+    unsigned silverSum=0u,silverHot=0u;
+    for(unsigned c=0u;c<6u;++c){
+        silverSum+=busyPct[c];
+        if(busyPct[c]>=50u)++silverHot;
+    }
+    const unsigned silverAvg=silverSum/6u;
+    const unsigned primeMax=(busyPct[6]>=busyPct[7])?busyPct[6]:busyPct[7];
+    const bool mcHeavy=(silverHot>=2u)||(silverAvg>=30u);
+    const bool scLook=(primeMax>=50u)&&(silverHot<=1u)&&(silverAvg<25u);
+    if(mcHeavy){
+        if(++st->exitStreak>=2u){st->scActive=false;st->exitStreak=2u;}
+    }else if(scLook){
+        st->scActive=true;
+        st->exitStreak=0u;
+    }else{
+        st->exitStreak=0u;
+    }
+    return st->scActive && (primeMc<gateMc);
+}
+/* Phase 3 (Wave 3B opt-in: elden-prime-damped=1): Anti-windup damped 6-stage Prime thermal
+ * controller inspired by chenyuhao0628 ThermalEnvelope.h (Pitfall #13 85.0 C onset & 102.0 C
+ * emergency clamp strictly preserved). */
+static inline uint32_t dampedPrimeThermalCap(int32_t domMc,uint8_t *ioStage,
+                                             int32_t *ioPrevMc,uint64_t nowMs,
+                                             uint64_t *ioStepUpMs,uint64_t *ioRelMs,
+                                             uint64_t relCooldownMs=1000ULL){
+    static const uint32_t kPrimeCap[7]={
+        0u, 3801600u, 3513600u, 3072000u, 2649600u, 2246400u, 1401600u
+    };
+    const uint8_t cur=ioStage?*ioStage:0u;
+    int trend=0; /* -1 dropping, 0 stable, +1 raising */
+    if(ioPrevMc){
+        if(*ioPrevMc==0){
+            *ioPrevMc=domMc;
+        }else if(domMc>=*ioPrevMc+500){
+            trend=1; *ioPrevMc=domMc;
+        }else if(domMc<=*ioPrevMc-500){
+            trend=-1; *ioPrevMc=domMc;
+        }
+    }
+    uint8_t next=cur;
+    if(domMc>=102000){
+        /* Unconditional emergency clamp (1401.6 MHz). */
+        next=6u;
+        if(ioStepUpMs)*ioStepUpMs=nowMs;
+        if(ioRelMs)*ioRelMs=nowMs;
+    }else if(domMc>=85000){
+        if(ioRelMs)*ioRelMs=nowMs;
+        const int32_t excess=domMc-85000;
+        if(cur==0u){
+            next=(excess>=5000)?2u:1u;
+            if(ioStepUpMs)*ioStepUpMs=nowMs;
+        }else if(trend<0){
+            /* Dropping temperature >= 85 C: hold flat, never release prematurely. */
+            next=cur;
+        }else if(domMc>=96000){
+            if(cur<5u)next=5u;
+            if(ioStepUpMs)*ioStepUpMs=nowMs;
+        }else if(excess>=5000){
+            /* >= 90 C: urgent defense below 95-102 C redline. */
+            const uint8_t add=(trend>0)?2u:1u;
+            const uint64_t upDwell=250ULL;
+            if(!ioStepUpMs||*ioStepUpMs==0ULL||nowMs<*ioStepUpMs||(nowMs-*ioStepUpMs)>=upDwell){
+                next=(uint8_t)((cur+add>5u)?5u:(cur+add));
+                if(ioStepUpMs)*ioStepUpMs=nowMs;
+            }
+        }else{
+            /* [85, 88) C -> 1000 ms dwell (+1 raising); [88, 90) C -> 500 ms dwell (+1). */
+            const uint64_t upDwell=(excess>=3000)?500ULL:1000ULL;
+            const bool wantStep=(trend>0)||(excess>=3000);
+            const bool dwellOk=!ioStepUpMs||*ioStepUpMs==0ULL||nowMs<*ioStepUpMs||(nowMs-*ioStepUpMs)>=upDwell;
+            if(wantStep&&dwellOk&&cur<5u){
+                next=(uint8_t)(cur+1u);
+                if(ioStepUpMs)*ioStepUpMs=nowMs;
+            }
+        }
+    }else if(domMc>82000){
+        /* (82, 85) C deadband: hold equilibrium flat (zero sawtooth!). */
+        if(cur>0u&&ioRelMs)*ioRelMs=nowMs;
+        next=cur;
+    }else if(domMc>=80000){
+        /* [80, 82] C inside hysteresis: gentle -1 per relCooldownMs, never on raising. */
+        if(cur>0u){
+            if(trend>0){
+                if(ioRelMs)*ioRelMs=nowMs;
+            }else if(!ioRelMs||nowMs<*ioRelMs||(nowMs-*ioRelMs)>=relCooldownMs){
+                next=(uint8_t)(cur-1u);
+                if(ioRelMs)*ioRelMs=nowMs;
+            }
+        }
+    }else if(domMc>=60000){
+        /* [60, 80) C sub-hysteresis: smooth -1 per 500 ms (no bang-bang cliff). */
+        if(cur>0u){
+            if(trend>0){
+                if(ioRelMs)*ioRelMs=nowMs;
+            }else if(!ioRelMs||nowMs<*ioRelMs||(nowMs-*ioRelMs)>=500ULL){
+                next=(uint8_t)(cur-1u);
+                if(ioRelMs)*ioRelMs=nowMs;
+            }
+        }
+    }else{
+        /* Deeply cool (< 60 C): clear immediately. */
+        next=0u;
+        if(ioRelMs)*ioRelMs=nowMs;
+    }
+    if(ioStage)*ioStage=next;
+    return kPrimeCap[next];
 }
 static inline uint64_t now(const Control *c){return c->perf.channel.io.now(c->perf.channel.io.context);}
 static inline bool terminal(const Control *c){return c->phase==Stopped||c->phase==Held||c->phase==Refused;}
@@ -58,6 +261,9 @@ static inline void recordTransient(Control *c,unsigned d,unsigned target,const s
 static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bool ready){
     if(c->phase!=Cold)return false;
     c->tolerateTransient=cfg.tolerateTransient;
+    c->perfMode=cfg.perfMode;
+    c->perfFloor[0]=c->perfFloor[1]=0u;
+    c->perfHoldUntil[0]=c->perfHoldUntil[1]=0ULL;
     if(!ready||!io.now||!io.allowed||!io.allowMessage||!io.read32||!io.write32||!io.ring||
        io.hz<1000000||io.hz>100000000||!io.timeoutMs||io.timeoutMs>30){
         c->phase=Refused;fail(c,Configuration);return false;
@@ -97,6 +303,11 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         domain.floor=cpufreq::clip(domain.floor,cap);domain.touch=cpufreq::clip(domain.touch,cap);
         domain.gpu=cpufreq::clip(domain.gpu,cap);domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
+        if(c->perfMode){
+            /* Keep idle floor low (0 -> normal governorStep) to avoid burning battery/thermals
+             * at idle; rely on 1-window >=50% busy jump to ceiling + 80 ms hold for bursts. */
+            c->perfFloor[d]=0u;
+        }
     }
     c->lastNow=now(c);c->phase=Running;return true;
 }
@@ -111,7 +322,19 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     }
     if(now(c)<c->nextSet[d])return false;
     if(restore)c->restoreAttempted[d]=true;
-    bool wasDirty=c->dirty[d];c->dirty[d]=true;c->permitSet=true;
+    bool wasDirty=c->dirty[d];c->dirty[d]=true;
+    if(c->fcActive[d]&&c->fcSet){
+        c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
+        ++c->sets;++c->fcSets;if(restore)++c->restoreSets;
+        uint64_t at=now(c),rate=(uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
+        const uint64_t minGap=cpufreq::ticks(c->perf.channel.io.hz,2);
+        if(rate<minGap)rate=minGap;
+        c->nextSet[d]=at+rate;
+        c->pendingDomain=d;c->pendingTarget=target;c->pendingRestore=restore;c->observed=UINT32_MAX;
+        c->pendingDeadline=at+cpufreq::ticks(c->perf.channel.io.hz,500);
+        c->nextRead=at+minGap;c->phase=Confirming;return true;
+    }
+    c->permitSet=true;
     scmi::Result result=scmi::levelSet(&c->perf,d,target);
     c->permitSet=false;
     ++c->sets;if(restore)++c->restoreSets;
@@ -151,6 +374,37 @@ static inline void restoreNext(Control *c){
 }
 static inline void confirm(Control *c){
     uint64_t at=now(c);if(at<c->nextRead)return;
+    if(c->fcActive[c->pendingDomain]&&c->fcGet){
+        unsigned d=c->pendingDomain;
+        uint32_t raw=c->fcGet(c->fcCtx,d),index=0;
+        c->nextRead=at+cpufreq::ticks(c->perf.channel.io.hz,2);
+        if(scmi::levelIndex(c->perf.domain[d],raw,&index)){
+            c->observed=index;
+            if(index==c->pendingTarget){
+                cpufreq::governorSet(&c->governor,d,index,at);c->requested[d]=index;
+                if(c->pendingRestore){c->dirty[d]=false;++c->restoreConfirmed;}
+                else {++c->confirmations;++c->fcConfirms;c->nextDomain=1u-d;}
+                if(c->stopping)restoreNext(c);else c->phase=Running;
+                return;
+            }
+        }
+        if(at>=c->pendingDeadline){
+            if(c->tolerateTransient&&!c->pendingRestore){
+                if(c->observed<c->perf.domain[d].count){
+                    cpufreq::governorSet(&c->governor,d,c->observed,at);c->requested[d]=c->observed;
+                }
+                c->nextDomain=1u-d;
+                /* Wave 2 fix: When firmware clamps above a lower target (e.g. NCC1 level=0->1),
+                 * back off 5 s instead of retrying every 40 ms and starving NCC0 stepping. */
+                const uint64_t backMs=(c->observed<c->perf.domain[d].count&&c->pendingTarget<c->observed)?5000u:40u;
+                c->nextSet[d]=at+cpufreq::ticks(c->perf.channel.io.hz,backMs);
+                if(c->stopping)restoreNext(c);else c->phase=Running;
+                return;
+            }
+            fail(c,ConfirmationTimeout);c->phase=Held;
+        }
+        return;
+    }
     if(at>c->pendingDeadline){
         if(c->tolerateTransient&&!c->pendingRestore){
             /* R2-CPU-01: Never adopt unconfirmed pendingTarget or fabricate confirmation count on timeout. */
@@ -240,6 +494,23 @@ static inline void step(Control *c,const Input &input){
     }
     uint32_t target[2]={};
     cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
+    if(c->perfMode&&!c->governor.lowered){
+        const uint64_t holdTicks=cpufreq::ticks(c->perf.channel.io.hz,80);
+        for(unsigned d=0;d<2;++d){
+            const unsigned cStart=(d==0u)?0u:6u,cEnd=(d==0u)?6u:8u;
+            bool busyHalf=false;
+            for(unsigned cpu=cStart;cpu<cEnd;++cpu){
+                const cpufreq::CpuWindow &w=input.cpu[cpu];
+                if(w.span&&w.busy*2ULL>=w.span){busyHalf=true;break;}
+            }
+            if(busyHalf)c->perfHoldUntil[d]=at+holdTicks;
+            if(at<c->perfHoldUntil[d]){
+                if(target[d]<c->ceiling[d])target[d]=c->ceiling[d];
+            }else if(target[d]<c->perfFloor[d]){
+                target[d]=c->perfFloor[d];
+            }
+        }
+    }
     for(unsigned d=0;d<2;++d){
         if(input.thermalCapKhz[d]>0u){
             const uint32_t tcap=cpufreq::capIndex(c->perf.domain[d],input.thermalCapKhz[d]);

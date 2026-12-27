@@ -295,24 +295,163 @@ bool ArmDTPlatform::configure (IOService *provider)
     platformStageReset ();
   }
 
-  // G14-UX (default-OFF opt-in): elden-model=ipad8,9 overrides root DT model/compatible
-  // so hw.machine=iPad8,9 and hw.model=J417AP natively (enabling Stage Manager support
-  // without process injection). When unset, 0 mutations -> default iPad7,1 preserved.
+  // G14-UX (default-OFF opt-in): elden-model=ipad8,9|ipad13,4 overrides root DT model/compatible
+  // and matching board/chip identity so hw.machine, hw.model, ChipID, and BoardId match natively
+  // (enabling 120Hz game tiers & Stage Manager support without process injection).
+  // When unset, 0 mutations -> default iPad7,1 preserved.
   {
     char modelArg[32] = {};
-    if (PE_parse_boot_argn ("elden-model", modelArg, sizeof (modelArg)) &&
-        strcmp (modelArg, "ipad8,9") == 0) {
-      static const char kModel[] = "iPad8,9";
-      static const char kCompat[] = "J417AP\0iPad8,9\0ARM64";
-      OSData *mData = OSData::withBytes (kModel, sizeof (kModel));
-      OSData *cData = OSData::withBytes (kCompat, sizeof (kCompat));
-      if (mData && cData) {
-        provider->setProperty ("model", mData);
-        provider->setProperty ("compatible", cData);
-        IOLog ("ELDEN_UX model_override=iPad8,9 board=J417AP (opt-in elden-model=ipad8,9)\n");
+    if (PE_parse_boot_argn ("elden-model", modelArg, sizeof (modelArg))) {
+      const char *mStr = nullptr;
+      size_t mLen = 0;
+      const char *cStr = nullptr;
+      size_t cLen = 0;
+      const char *tStr = nullptr;
+      size_t tLen = 0;
+      const char *boardStr = nullptr;
+      size_t boardLen = 0;
+      const char *prodName = nullptr;
+      size_t prodNameLen = 0;
+      const char *fallbackStr = nullptr;
+      size_t fallbackLen = 0;
+      uint32_t chipId = 0;
+      uint32_t boardId = 0;
+      bool setIds = false;
+      if (strcmp (modelArg, "ipad8,9") == 0) {
+        static const char kModel89[] = "iPad8,9";
+        static const char kCompat89[] = "J417AP\0iPad8,9\0ARM64";
+        static const char kTarget89[] = "J417";
+        static const char kBoard89[] = "J417AP";
+        static const char kProd89[] = "iPad Pro (11-inch) (2nd generation)";
+        mStr = kModel89; mLen = sizeof (kModel89);
+        cStr = kCompat89; cLen = sizeof (kCompat89);
+        tStr = kTarget89; tLen = sizeof (kTarget89);
+        boardStr = kBoard89; boardLen = sizeof (kBoard89);
+        prodName = kProd89; prodNameLen = sizeof (kProd89);
+      } else if (strcmp (modelArg, "ipad13,4") == 0) {
+        static const char kModel134[] = "iPad13,4";
+        static const char kCompat134[] = "J517AP\0iPad13,4\0ARM64";
+        static const char kTarget134[] = "J517";
+        static const char kBoard134[] = "J517AP";
+        static const char kProd134[] = "iPad Pro (11-inch) (3rd generation)";
+        static const char kFallback134[] = "iPad8,9";
+        mStr = kModel134; mLen = sizeof (kModel134);
+        cStr = kCompat134; cLen = sizeof (kCompat134);
+        tStr = kTarget134; tLen = sizeof (kTarget134);
+        boardStr = kBoard134; boardLen = sizeof (kBoard134);
+        prodName = kProd134; prodNameLen = sizeof (kProd134);
+        fallbackStr = kFallback134; fallbackLen = sizeof (kFallback134);
+        chipId = 0x00008103u; /* Apple M1 */
+        boardId = 0x00000008u; /* J517AP */
+        setIds = true;
       }
-      if (mData) { mData->release (); }
-      if (cData) { cData->release (); }
+      if (mStr && cStr) {
+        OSData *mData = OSData::withBytes (mStr, (unsigned int)mLen);
+        OSData *cData = OSData::withBytes (cStr, (unsigned int)cLen);
+        if (mData && cData) {
+          provider->setProperty ("model", mData);
+          provider->setProperty ("compatible", cData);
+        }
+        if (mData) { mData->release (); }
+        if (cData) { cData->release (); }
+        if (tStr) {
+          if (OSData *tData = OSData::withBytes (tStr, (unsigned int)tLen)) {
+            provider->setProperty ("target-type", tData);
+            tData->release ();
+          }
+        }
+        if (boardStr) {
+          if (OSData *bData = OSData::withBytes (boardStr, (unsigned int)boardLen)) {
+            provider->setProperty ("target-sub-type", bData);
+            bData->release ();
+          }
+        }
+        if (setIds) {
+          IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
+          if (chosen) {
+            if (OSData *chData = OSData::withBytes (&chipId, sizeof (chipId))) {
+              chosen->setProperty ("chip-id", chData);
+              chData->release ();
+            }
+            if (OSData *bdData = OSData::withBytes (&boardId, sizeof (boardId))) {
+              chosen->setProperty ("board-id", bdData);
+              bdData->release ();
+            }
+            chosen->release ();
+          }
+        }
+        IORegistryEntry *product = provider->childFromPath ("product", gIODTPlane);
+        if (product) {
+          if (prodName) {
+            if (OSData *pnData = OSData::withBytes (prodName, (unsigned int)prodNameLen)) {
+              product->setProperty ("product-name", pnData);
+              product->setProperty ("product-description", pnData);
+              pnData->release ();
+            }
+          }
+          if (fallbackStr) {
+            if (OSData *fbData = OSData::withBytes (fallbackStr, (unsigned int)fallbackLen)) {
+              product->setProperty ("compatible-device-fallback", fbData);
+              fbData->release ();
+            }
+          }
+          unsigned subTypeArg = 0;
+          uint32_t stVal = 0;
+          if (PE_parse_boot_argn ("elden-subtype", &subTypeArg, sizeof (subTypeArg)) && subTypeArg > 0) {
+            stVal = (uint32_t)subTypeArg;
+          } else if (strcmp (modelArg, "ipad13,4") == 0) {
+            stVal = 2388u; /* Authentic J517AP 11-inch iPad Pro subtype */
+          }
+          if (stVal > 0) {
+            if (OSData *stData = OSData::withBytes (&stVal, sizeof (stVal))) {
+              product->setProperty ("artwork-device-subtype", stData);
+              stData->release ();
+            }
+          }
+          if (strcmp (modelArg, "ipad13,4") == 0) {
+            uint32_t memClass = 3u;
+            static const char kDispMode[] = "0";
+            static const char kAppVar[] = "0";
+            if (OSData *mcData = OSData::withBytes (&memClass, sizeof (memClass))) {
+              product->setProperty ("device-perf-memory-class", mcData);
+              mcData->release ();
+            }
+            if (OSData *dmData = OSData::withBytes (kDispMode, sizeof (kDispMode))) {
+              product->setProperty ("artwork-dynamic-displaymode", dmData);
+              dmData->release ();
+            }
+            if (OSData *avData = OSData::withBytes (kAppVar, sizeof (kAppVar))) {
+              product->setProperty ("compatible-app-variant", avData);
+              avData->release ();
+            }
+          }
+          product->release ();
+        }
+        bool setSocGen = false;
+        if (strcmp (modelArg, "ipad13,4") == 0) {
+          /* 21H461 libMobileGestalt qeaj75wk3HF4DwQ8qbIi7g (DeviceSupportsEnhancedMultitasking)
+           * checks IODeviceTree:/arm-io/soc-generation >= "H14" OR t8103 platform fallback.
+           * Set "H14G\0" on /arm-io and "t8103\0" on /platform-name for M1+ Stage Manager support. */
+          static const char kPlatName134[] = "t8103";
+          if (OSData *pnData = OSData::withBytes (kPlatName134, (unsigned int)sizeof (kPlatName134))) {
+            provider->setProperty ("platform-name", pnData);
+            pnData->release ();
+          }
+          IORegistryEntry *armIo = provider->childFromPath ("arm-io", gIODTPlane);
+          if (armIo) {
+            static const char kSocGen134[] = "H14G";
+            if (OSData *sgData = OSData::withBytes (kSocGen134, (unsigned int)sizeof (kSocGen134))) {
+              armIo->setProperty ("soc-generation", sgData);
+              sgData->release ();
+              setSocGen = true;
+            }
+            armIo->release ();
+          }
+        }
+        IOLog ("ELDEN_UX model_override=%s board=%s chip_id=0x%x board_id=0x%x soc_gen=%s (opt-in elden-model=%s)\n",
+               mStr, boardStr, setIds ? chipId : 0u, setIds ? boardId : 0u,
+               setSocGen ? "H14G" : "stock", modelArg);
+      }
     }
   }
 

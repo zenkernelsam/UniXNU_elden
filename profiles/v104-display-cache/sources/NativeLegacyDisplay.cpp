@@ -49,6 +49,74 @@ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
 extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
+/* Live DPU direct-scanout snapshot for COM13 frame-hd readback (only active when elden-frame-preview=1). */
+static volatile uint32_t gLastDirectSpin = 0u;
+static IOMemoryDescriptor *gLastDirectDesc = nullptr;
+static uint32_t gLastDirectStride = 0u;
+static uint32_t gLastDirectAlloc = 0u;
+static inline void lastDirectCapture(IOMemoryDescriptor *mem, uint32_t w, uint32_t h, uint32_t stride, uint64_t alloc) {
+    static int sPrevEn = -1;
+    if (sPrevEn < 0) {
+        unsigned v = 0u;
+        PE_parse_boot_argn("elden-frame-preview", &v, sizeof(v));
+        sPrevEn = (v == 1u) ? 1 : 0;
+    }
+    if (!sPrevEn || !mem || w != 1904u || h != 3040u || stride < 7616u || stride > 8192u || alloc < (uint64_t)stride * 3040ull) return;
+    mem->retain();
+    while (__atomic_exchange_n(&gLastDirectSpin, 1u, __ATOMIC_ACQUIRE)) {}
+    IOMemoryDescriptor *old = gLastDirectDesc;
+    gLastDirectDesc = mem;
+    gLastDirectStride = stride;
+    gLastDirectAlloc = (alloc > 0xffffffffull) ? 0xffffffffu : (uint32_t)alloc;
+    __atomic_store_n(&gLastDirectSpin, 0u, __ATOMIC_RELEASE);
+    if (old) old->release();
+}
+extern "C" {
+volatile uintptr_t elden_dpu_last_rot_va = 0u;
+volatile uint32_t elden_dpu_last_rot_stride = 0u;
+bool elden_dpu_copy_last_direct_rgb565(uint16_t *out, unsigned x, unsigned y, unsigned w, unsigned h, unsigned scale) {
+    if (!out || !w || !h || !scale) return false;
+    if ((uint64_t)x + (uint64_t)w * scale > 1904ull || (uint64_t)y + (uint64_t)h * scale > 3040ull) return false;
+    while (__atomic_exchange_n(&gLastDirectSpin, 1u, __ATOMIC_ACQUIRE)) {}
+    IOMemoryDescriptor *desc = gLastDirectDesc;
+    const uint32_t stride = gLastDirectStride;
+    const uint32_t alloc = gLastDirectAlloc;
+    if (desc) desc->retain();
+    __atomic_store_n(&gLastDirectSpin, 0u, __ATOMIC_RELEASE);
+    if (!desc || stride < 7616u || stride > 8192u || (uint64_t)alloc < (uint64_t)stride * 3040ull) {
+        if (desc) desc->release();
+        return false;
+    }
+    IOMemoryMap *m = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    if (m && m->getVirtualAddress() && m->getLength() >= (uint64_t)stride * 3040ull) {
+        const uintptr_t base = m->getVirtualAddress();
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned ry = 0; ry < h; ++ry) {
+            const uintptr_t row = base + (uintptr_t)(y + ry * scale) * (uintptr_t)stride;
+            for (unsigned rx = 0; rx < w; ++rx) {
+                const uintptr_t pa = row + (uintptr_t)(x + rx * scale) * 4u;
+                __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(pa & ~(uintptr_t)63u) : "memory");
+                const uint32_t px = *reinterpret_cast<volatile const uint32_t *>(pa);
+                out[(size_t)ry * w + rx] = (uint16_t)(((px >> 19) & 31u) << 11 | ((px >> 10) & 63u) << 5 | ((px >> 3) & 31u));
+            }
+        }
+        m->release();
+        desc->release();
+        return true;
+    }
+    if (m) m->release();
+    for (unsigned ry = 0; ry < h; ++ry) {
+        const uint64_t rowOff = (uint64_t)(y + ry * scale) * (uint64_t)stride;
+        for (unsigned rx = 0; rx < w; ++rx) {
+            uint32_t px = 0u;
+            desc->readBytes(rowOff + (uint64_t)(x + rx * scale) * 4ull, &px, 4u);
+            out[(size_t)ry * w + rx] = (uint16_t)(((px >> 19) & 31u) << 11 | ((px >> 10) & 63u) << 5 | ((px >> 3) & 31u));
+        }
+    }
+    desc->release();
+    return true;
+}
+}
 /* G11-ROT-A / G12-DISP-SMMU: Verified 21H461 IOSurfaceID (+0x10) & SwapID helpers (0 raw pointers). */
 static inline uint32_t eldenSurfaceId21H461(OSObject *s) {
     if(!s || !s->metaCast("IOSurface"))return 0u;
@@ -523,6 +591,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(buf && !vsyncPausedOff && elden_dpu_direct::isActive() &&
            elden_dpu_direct::tryDirectScanout(buf,buf,kRotRingWidth,kRotRingHeight,
                                               kRotRingStride,kRotRingAllocBytes)) {
+            __atomic_store_n(&elden_dpu_last_rot_stride,(uint32_t)kRotRingStride,__ATOMIC_RELEASE);
+            __atomic_store_n(&elden_dpu_last_rot_va,(uintptr_t)buf->getBytesNoCopy(),__ATOMIC_RELEASE);
             rotRingShownSlot=static_cast<int32_t>(slot);
             rotRingNextSlot=(slot+1u)%kRotRingSlots;
             rotRingConsecFails=0u;
@@ -1536,6 +1606,7 @@ public:
                 if(!gpuWrote(request,memory,allocation))return;
                 if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
                 if(elden_dpu_direct::tryDirectScanout(surface,memory,width,height,sourceStride,allocation)) {
+                    lastDirectCapture(memory,(uint32_t)width,(uint32_t)height,(uint32_t)sourceStride,allocation);
                     const uint64_t doneAbs=mach_absolute_time();
                     /* G14-R4: Keep 165 Hz vsyncPllAnchor synchronized on direct scanout flips too. */
                     if(gopVsyncPll)vsyncPllAnchor=doneAbs;

@@ -1,0 +1,80 @@
+From: Goal 14 GB6 Perf Sprint (gb6w14)
+Subject: [PATCH] air-to-nir/ir3: keep exact 32-bit imul when 24-bit proof is absent (fixes GB6 401 Horizon Detection)
+
+Root cause (proven on HA2A1PT2 silicon, gb6w14: 6,144 Invalid -> 22,109 Valid):
+In opt_lower_addr_imul_to_24bit():
+  1. nir_op_imax assumed imax(x, 0) proves <= 0x00FFFFFFu (it only proves >= 0).
+  2. (lid0 || lid1) lowered to nir_op_umul24 without proving the companion operand fits in 24 bits.
+  3. Unproven SSBO stride multiplies fell through to `else { alu->op = nir_op_imul24; }`.
+
+In Geekbench 6 Metal `cs_024_image_rotate.ir3`, `c16.x (=4) * (5600*y+x)` and
+`c16.x * (5632*sy+sx)` reach 23,519,999 / 23,654,367 (> 2^23 and > 2^24),
+silently truncating 64.3% of rotated image rows (y >= 1498).
+
+Applied on CiscoMac isolated copy `/Users/ciscohe/w51-nmv2-build-gb6` ->
+`metal_gb6w14/NativeAdrenoMetalV2_gb6w14.bundle/NativeAdrenoMetalV2`
+(15,051,504 B, sha256=71ae93aec49f4c014b68156da434327e70e387072a45079b2e47767749709f81,
+cdhash=25bd29c703673caca7bd412209eea27ab920b88b, zero probe spam).
+
+--- a/NativeMetal/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/NativeMetal/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -2287,8 +2287,9 @@
+                     return is_known_nonneg_24bit_index(alu->src[0].src.ssa, depth + 1) &&
+                            is_known_nonneg_24bit_index(alu->src[1].src.ssa, depth + 1);
+                 case nir_op_imax:
+-                    return (nir_src_is_const(alu->src[0].src) && static_cast<int32_t>(nir_src_as_uint(alu->src[0].src)) >= 0) ||
+-                           (nir_src_is_const(alu->src[1].src) && static_cast<int32_t>(nir_src_as_uint(alu->src[1].src)) >= 0);
++                    // G14-GB1: imax(x, 0) only proves non-negativity, NOT <= 0x00FFFFFFu!
++                    return is_known_nonneg_24bit_index(alu->src[0].src.ssa, depth + 1) &&
++                           is_known_nonneg_24bit_index(alu->src[1].src.ssa, depth + 1);
+                 case nir_op_u2u32: {
+                     const uint32_t sb = alu->src[0].src.ssa ? alu->src[0].src.ssa->bit_size : 32u;
+                     return sb <= 16u;
+@@ -2692,7 +2693,9 @@
+                 is_grid_or_local_id(s0, wgid0, wgs0, lid0);
+                 is_grid_or_local_id(s1, wgid1, wgs1, lid1);
+ 
+-                if ((wgid0 && wgs1) || (wgid1 && wgs0) || lid0 || lid1) {
++                if ((wgid0 && wgs1) || (wgid1 && wgs0) ||
++                    (lid0 && is_known_nonneg_24bit_index(s1, 0)) ||
++                    (lid1 && is_known_nonneg_24bit_index(s0, 0))) {
+                     alu->op = nir_op_umul24;
+                     impl_changed = true;
+                     any_progress = true;
+@@ -2711,16 +2714,14 @@
+                 }
+ 
+                 if (imul_flows_safely_to_addr(&alu->def)) {
++                    // G14-GB1: keep exact 32-bit nir_op_imul when operands lack 24-bit proof.
+                     if (is_known_nonneg_24bit_index(s0, 0) &&
+                         is_known_nonneg_24bit_index(s1, 0)) {
+                         alu->op = nir_op_umul24;
+                         ++cnt_umul24;
+-                    } else {
+-                        alu->op = nir_op_imul24;
+-                        ++cnt_imul24;
++                        impl_changed = true;
++                        any_progress = true;
+                     }
+-                    impl_changed = true;
+-                    any_progress = true;
+                 }
+             }
+         }
+--- a/NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/NativeMetal/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -40,13 +40,13 @@
+ }
+ 
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-preimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33s37d-safe24-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-preimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-preimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33s37d-safe24-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-preimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-nopreimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33s37d-safe24-a830-fatom-simd32-ldga1-uclz-varinf-aliasrt-nopreimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v33s37b-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-nopreimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33s37d-safe24-a830-fatom-simd32-ldga1-uclz-varinf-noaliasrt-nopreimm-t2clamp+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
