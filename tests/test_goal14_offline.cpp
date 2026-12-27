@@ -21,6 +21,7 @@
 #define ELDEN_DPU_SMMU_HOST_TEST 1
 #define ELDEN_DPU_DIRECT_HOST_TEST 1
 #include "drivers/EldenCpuPower/GovernorControl.h"
+#include "drivers/EldenCpuPower/MemlatPolicy.h"
 #include "drivers/EldenGpu/EldenGpuDcvsPolicy.h"
 #include "drivers/EldenGpu/EldenSm8750Llcc.h"
 #include "drivers/EldenThermal/EldenTsensSymbols.h"
@@ -775,12 +776,119 @@ void test_phase3_sc_mc_split_damped_and_htw() {
     printf("PASS Phase3 Wave 3A (SC/MC split) + 3B (damped anti-windup) + 3D (SCID 11 HTW-only)\n");
 }
 
+static void test_phase4_memlat_cpufamily_quiet() {
+    using namespace elden_memlat;
+    // Track 4D mode gating: 0=deny all, 2=RO probe only, 1=configure+start.
+    assert(!messageAllowed(0u, kProtoVendor, kMsgVersion));
+    assert(!messageAllowed(0u, kProtoVendor, kMsgSetParam));
+    assert(messageAllowed(2u, kProtoVendor, kMsgVersion));
+    assert(messageAllowed(2u, kProtoVendor, kMsgAttributes));
+    assert(messageAllowed(2u, kProtoVendor, kMsgMsgAttributes));
+    assert(!messageAllowed(2u, kProtoVendor, kMsgSetParam));
+    assert(!messageAllowed(2u, kProtoVendor, kMsgStartActivity));
+    assert(messageAllowed(1u, kProtoVendor, kMsgSetParam));
+    assert(messageAllowed(1u, kProtoVendor, kMsgGetParam));
+    assert(messageAllowed(1u, kProtoVendor, kMsgStartActivity));
+    assert(!messageAllowed(1u, kProtoVendor, kMsgStopActivity));
+    assert(!messageAllowed(1u, 0x13u, kMsgSetParam));
+
+    // Verify "MEMLAT" algorithm string encoding matches hakios_dada_cpu.c (0x4d454d4c4154).
+    assert(kAlgoWord0 == 0x4d4c4154u);
+    assert(kAlgoWord1 == 0x00004d45u);
+
+    // Verify packMonFreqMap for DDR (kHz->MHz) and DDR_QOS (level passthrough).
+    const Group *groups = sm8750Groups();
+    uint32_t words[3u + kMapRows] = {};
+    assert(packMonFreqMap(0u, 1u, groups[0].mon[1], true, words) == 13u);
+    assert(words[0] == 0u && words[1] == 1u && words[2] == 7u);
+    assert((words[3] & 0xffffu) == 614u && (words[3] >> 16) == 547u);
+    assert((words[9] & 0xffffu) == 4185u && (words[9] >> 16) == 4761u);
+    assert(words[10] == 0u && words[12] == 0u);
+    assert(packMonFreqMap(2u, 0u, groups[2].mon[0], false, words) == 13u);
+    assert((words[3] & 0xffffu) == 2227u && (words[3] >> 16) == 0u);
+    assert((words[4] & 0xffffu) == 4185u && (words[4] >> 16) == 1u);
+
+    // Verify packNameWord little-endian zero-padded packing.
+    assert(packNameWord("gold", 0u) == 0x646c6f67u);
+    assert(packNameWord("gold", 1u) == 0u);
+    assert(packNameWord("prime", 0u) == 0x6d697270u);
+    assert(packNameWord("prime", 1u) == 0x00000065u);
+
+    // Track 4C cpufamily override: opt-in strictly for Qualcomm Oryon (0x51).
+    assert(cpufamilyOverride(0u, 0x51u) == 0u);
+    assert(cpufamilyOverride(1u, 0x51u) == 0x07d34b9fu); // CPUFAMILY_ARM_VORTEX_TEMPEST
+    assert(cpufamilyOverride(2u, 0x51u) == 0u);
+    assert(cpufamilyOverride(1u, 0x41u) == 0u);
+    assert(cpufamilyOverride(1u, 0x61u) == 0u);
+
+    // Track 4D fallback: DRV-2 CPU DDR BCM command packer (bits 31 and 28 always clear).
+    uint32_t ba[4] = {}, bd[4] = {}, wm = 0u;
+    assert(packCpuDdrCmds(0u, 0x50004u, 0x50008u, 0x50000u, 0x50068u, 1u, 1u, 0u, kDdr4761Vote, ba, bd, &wm) == 0u);
+    assert(!cpuDdrIbValid(0u) && !cpuDdrIbValid(0x4000u) && cpuDdrIbValid(kDdr4761Vote));
+    assert(packCpuDdrCmds(2u, 0x50004u, 0x50008u, 0x50000u, 0x50068u, 1u, 1u, 0u, kDdr4761Vote, ba, bd, &wm) == 1u);
+    assert(ba[0] == 0x50008u && bd[0] == 0x6f7fbdfeu && wm == 1u); // commit|valid|(0x3dfe<<14)|0x3dfe
+    assert((bd[0] & 0x90000000u) == 0u);
+    assert(packCpuDdrCmds(3u, 0x50004u, 0x50008u, 0x50000u, 0x50068u, 1u, 1u, 0u, 1u, ba, bd, &wm) == 1u);
+    assert(ba[0] == 0x50008u && bd[0] == 0x60000001u && wm == 1u);
+    assert(packCpuDdrCmds(1u, 0x50004u, 0x50008u, 0x50000u, 0x50068u, 1u, 1u, 0u, kDdr4761Vote, ba, bd, &wm) == 4u);
+    assert(ba[0] == 0x50000u && ba[1] == 0x50004u && ba[2] == 0x50008u && ba[3] == 0x50068u);
+    assert((bd[0] & (1u << 30)) != 0u && (bd[1] & (1u << 30)) == 0u && (bd[2] & (1u << 30)) != 0u && bd[3] == 0x60000001u);
+    assert(wm == 0xdu);
+    for (unsigned i = 0; i < 4u; ++i) assert((bd[i] & 0x90000000u) == 0u);
+    assert(packCpuDdrCmds(1u, 0u, 0x50008u, 0x50000u, 0x50068u, 1u, 1u, 0u, kDdr4761Vote, ba, bd, &wm) == 0u);
+    printf("PASS Phase4 Track 4D (MEMLAT + DRV-2 CPU DDR pack) + Track 4C (cpufamily gate)\n");
+}
+
+#include "../patches/xnu/EldenMemcmp.h"
+typedef uint64_t pt_entry_t;
+#define ARM_PTE_WRITEABLE (1ULL << 56)
+#define ARM_PTE_AF        (1ULL << 10)
+#include "../patches/xnu/EldenPmapFastFault.h"
+
+static void test_phase5_wave5a_memcmp_and_pmap_af() {
+    // 1. Exhaustive alignment / length boundary test for elden_cmp_first_difference
+    unsigned char a[128], b[128];
+    for (size_t i = 0; i < sizeof(a); ++i) {
+        a[i] = (unsigned char)((i * 37u + 11u) & 0xffu);
+        b[i] = a[i];
+    }
+    for (size_t len = 0; len <= 40; ++len) {
+        for (size_t off = 0; off <= 7; ++off) {
+            assert(elden_cmp_first_difference(a + off, b + off, len) == len);
+            for (size_t pos = 0; pos < len; ++pos) {
+                b[off + pos] ^= 0x5au;
+                assert(elden_cmp_first_difference(a + off, b + off, len) == pos);
+                b[off + pos] = a[off + pos];
+            }
+        }
+    }
+    // Verify signed diff matches standard byte memcmp
+    a[19] = 0x10; b[19] = 0xfe;
+    const size_t d = elden_cmp_first_difference(a, b, 32);
+    assert(d == 19 && ((int)a[d] - (int)b[d]) < 0);
+    a[19] = 0xfe; b[19] = 0x10;
+    assert(((int)a[d] - (int)b[d]) > 0);
+
+    // 2. Verify elden_pte_needs_tlbi skips AF 0->1 and software-only bit, keeps everything else
+    const pt_entry_t base = 0x0000000100000403ULL; // valid, AF=1
+    assert(elden_pte_needs_tlbi(base, base) == false);
+    assert(elden_pte_needs_tlbi(base, base | ARM_PTE_WRITEABLE) == false);
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, base) == false); // AF 0 -> 1: skip TLBI
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, base | ARM_PTE_WRITEABLE) == false);
+    assert(elden_pte_needs_tlbi(base, base & ~ARM_PTE_AF) == true);  // AF 1 -> 0: MUST TLBI
+    assert(elden_pte_needs_tlbi(base & ~ARM_PTE_AF, (base ^ (1ULL << 7))) == true); // AP + AF: MUST TLBI
+    assert(elden_pte_needs_tlbi(base, base ^ (1ULL << 12)) == true); // PA change: MUST TLBI
+    printf("PASS Phase5 Wave 5A (EldenMemcmp 0..40B/0..7 align + EldenPmapFastFault AF 0->1)\n");
+}
+
 int main() {
     test_g14_gb2_cpu_dvfs();
     test_g14_gb2_scmi_fastchannel();
     test_g14_gb2_perf_mode_and_floor_backoff();
     test_phase2_prime_smooth_thermal_ladder();
     test_phase3_sc_mc_split_damped_and_htw();
+    test_phase4_memlat_cpufamily_quiet();
+    test_phase5_wave5a_memcmp_and_pmap_af();
     test_g14_r4_gpu_dcvs();
     test_g14_dpu_multilayer_and_ubwc();
     test_g14_e11_wifi_tx_reclaim();
