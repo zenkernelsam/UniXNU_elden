@@ -193,19 +193,32 @@ def main():
     ai_p = SRC_OUT / 'arm_init.c'
     ai_p.write_text(ai, 'utf-8')
 
-    # 4) cpu.c (Job 286): 0003-baldur-oryon-wfi-and-ttbr-clean + 0021-baldur-c4 hook
+    # 4) cpu.c (Job 286): 0003-baldur-oryon-wfi-and-ttbr-clean + 0021-baldur-c4 real WFI call-site hook
     cpu = (XNU / 'osfmk/arm64/cpu.c').read_text('utf-8')
     cpu = rep_once(
         cpu,
         'TUNABLE(unsigned int, wfi, "wfi", 1);\n',
-        'TUNABLE(unsigned int, wfi, "wfi", 1);\n#if !defined(APPLE_ARM64_ARCH_FAMILY)\nstatic TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);\nint (*baldur_c4_wait)(unsigned) = NULL;\n#endif\n',
-        'cpu.c elden-idle-flush + baldur_c4_wait',
+        'TUNABLE(unsigned int, wfi, "wfi", 1);\n#if !defined(APPLE_ARM64_ARCH_FAMILY)\nstatic TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);\nextern int (*baldur_c4_wait)(unsigned);\nint (*baldur_c4_wait)(unsigned) = NULL;\n#endif\n',
+        'cpu.c elden-idle-flush + baldur_c4_wait decl',
     )
     cpu = rep_once(
         cpu,
         '\t\tplatform_cache_idle_enter();\n',
         '\t\tif (elden_idle_cache_flush) {\n\t\t\tplatform_cache_idle_enter();\n\t\t}\n',
         'cpu.c skip platform_cache_idle_enter',
+    )
+    cpu = rep_once(
+        cpu,
+        '#if HAS_RETENTION_STATE\n\t\tarm64_retention_wfi();\n#else\n\t\t__builtin_arm_wfi();\n#endif\n',
+        '#if HAS_RETENTION_STATE\n\t\tarm64_retention_wfi();\n'
+        '#elif !defined(APPLE_ARM64_ARCH_FAMILY)\n'
+        '\t\tint (*waitfn)(unsigned) = __atomic_load_n(&baldur_c4_wait, __ATOMIC_ACQUIRE);\n'
+        '\t\tif (wfi != 1 || !waitfn || !waitfn((unsigned)cpu_data_ptr->cpu_number)) {\n'
+        '\t\t\t__builtin_arm_dsb(DSB_SY);\n'
+        '\t\t\t__builtin_arm_wfi();\n'
+        '\t\t}\n'
+        '#else\n\t\t__builtin_arm_wfi();\n#endif\n',
+        'cpu.c 0021-baldur-c4 WFI hook',
     )
     cpu = rep_once(
         cpu,
@@ -216,7 +229,17 @@ def main():
     cpu_p = SRC_OUT / 'cpu.c'
     cpu_p.write_text(cpu, 'utf-8')
 
-    # 5) zalloc.c (Job 135): guard zone_leaks_scan with #if IOTRACKING + check zalloc_internal.h
+    # 5) zalloc.c (Job 135) + zalloc_internal.h (ZALLOC_ENABLE_LOGGING=0, CONFIG_ZLEAKS keeps struct zone ABI)
+    zi = (XNU / 'osfmk/kern/zalloc_internal.h').read_text('utf-8')
+    zi = rep_once(
+        zi,
+        '#elif DEBUG || DEVELOPMENT\n#define ZALLOC_ENABLE_LOGGING           1\n',
+        '#elif DEBUG\n#define ZALLOC_ENABLE_LOGGING           1\n',
+        'zalloc_internal.h disable ZALLOC_ENABLE_LOGGING in DEVELOPMENT',
+    )
+    zi_p = SRC_OUT / 'zalloc_internal.h'
+    zi_p.write_text(zi, 'utf-8')
+
     za = (XNU / 'osfmk/kern/zalloc.c').read_text('utf-8')
     za = rep_once(
         za,
@@ -252,15 +275,122 @@ def main():
     casm_p = SRC_OUT / 'caches_asm.s'
     casm_p.write_text(casm, 'utf-8')
 
+    # 8) locore.s (Job 298): 21H461 EL0 timebase fast-trap (1:1 raw CNTVCT_EL0 + isb sy,
+    #    ZERO CNTVCTSS_EL0, ZERO PAC, SH_OUTER_MEMORY=0x2 preserved, exact offsets verified
+    #    via off_probe.o: CPU_BASE_TIMEBASE=80, CPU_PENDING_AST=68).
+    loc = (XNU / 'osfmk/arm64/locore.s').read_text('utf-8')
+    loc = rep_once(
+        loc,
+        'el0_synchronous_vector_64_long:\n\tEL0_64_VECTOR\tsync\n',
+        'el0_synchronous_vector_64_long:\n'
+        '#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM\n'
+        '\tcmn\t\tw16, #3\n'
+        '\tccmn\t\tw16, #4, #4, ne\n'
+        '\tb.eq\t\tLel0_fast_timebase_trap\n'
+        'Lel0_synchronous_vector_64_slow:\n'
+        '#endif\n'
+        '\tEL0_64_VECTOR\tsync\n',
+        'locore.s fast-trap entry',
+    )
+    loc = rep_once(
+        loc,
+        'el0_serror_vector_64_long:\n\tEL0_64_VECTOR\tserror\n\tEL0_64_VECTOR_SWITCH_TO_KERN_STACK\n\tadrp\tx1, EXT(fleh_serror)@page\t\t\t\t// load address for fleh\n\tadd\t\tx1, x1, EXT(fleh_serror)@pageoff\n\tb\t\tfleh_dispatch64\n',
+        'el0_serror_vector_64_long:\n\tEL0_64_VECTOR\tserror\n\tEL0_64_VECTOR_SWITCH_TO_KERN_STACK\n\tadrp\tx1, EXT(fleh_serror)@page\t\t\t\t// load address for fleh\n\tadd\t\tx1, x1, EXT(fleh_serror)@pageoff\n\tb\t\tfleh_dispatch64\n'
+        '#if defined(ARM64_BOARD_CONFIG_BCM2837) && !__ARM_KERNEL_PROTECT__ && !CONFIG_SPTM\n'
+        '\t.align 2\n'
+        'Lel0_fast_timebase_trap:\n'
+        '\tstp\t\tx1, x2, [sp, #-32]!\n'
+        '\tstp\t\tx3, x4, [sp, #16]\n'
+        '\tmrs\t\tx1, ESR_EL1\n'
+        '\tmovz\t\tw2, #0x5600, lsl #16\n'
+        '\tmovk\t\tw2, #0x0080\n'
+        '\tcmp\t\tx1, x2\n'
+        '\tb.ne\t\tLel0_fast_timebase_fallback\n'
+        '\tadrp\t\tx1, EXT(kdebug_enable)@page\n'
+        '\tldr\t\tw1, [x1, EXT(kdebug_enable)@pageoff]\n'
+        '\ttbz\t\tw1, #0, Lel0_fast_timebase_kdebug_ok\n'
+        '\tadrp\t\tx1, EXT(kdbg_trace_emit_ptr)@page\n'
+        '\tldr\t\tx1, [x1, EXT(kdbg_trace_emit_ptr)@pageoff]\n'
+        '\tldr\t\tw1, [x1]\n'
+        '\tcbz\t\tw1, Lel0_fast_timebase_kdebug_ok\n'
+        '\tcmp\t\tw1, #2\n'
+        '\tb.ne\t\tLel0_fast_timebase_fallback\n'
+        '\tadrp\t\tx1, EXT(kdbg_typefilter)@page\n'
+        '\tldr\t\tx1, [x1, EXT(kdbg_typefilter)@pageoff]\n'
+        '\tcbz\t\tx1, Lel0_fast_timebase_fallback\n'
+        '\tldrb\t\tw1, [x1, #32]\n'
+        '\ttbnz\t\tw1, #3, Lel0_fast_timebase_fallback\n'
+        'Lel0_fast_timebase_kdebug_ok:\n'
+        '#if DEVELOPMENT || DEBUG\n'
+        '\tadrp\t\tx1, EXT(timebase_validation)@page\n'
+        '\tldr\t\tw1, [x1, EXT(timebase_validation)@pageoff]\n'
+        '\tcbnz\t\tw1, Lel0_fast_timebase_fallback\n'
+        '#endif\n'
+        '\tmrs\t\tx2, TPIDR_EL1\n'
+        '\tldr\t\tx2, [x2, ACT_CPUDATAP]\n'
+        '\tldr\t\tw1, [x2, #68]\n'
+        '\tcbnz\t\tw1, Lel0_fast_timebase_fallback\n'
+        '\tcmn\t\tw16, #4\n'
+        '\tb.eq\t\tLel0_fast_conttime_read\n'
+        '1:\n'
+        '\tldr\t\tx1, [x2, #80]\n'
+        '\tisb\t\tsy\n'
+        '\tmrs\t\tx0, CNTVCT_EL0\n'
+        '\tldr\t\tx4, [x2, #80]\n'
+        '\tcmp\t\tx1, x4\n'
+        '\tb.ne\t\t1b\n'
+        '\tadd\t\tx0, x0, x1\n'
+        '\tldp\t\tx3, x4, [sp, #16]\n'
+        '\tldp\t\tx1, x2, [sp], #32\n'
+        '\teret\n'
+        '\tdsb\t\tnsh\n'
+        '\tisb\n'
+        'Lel0_fast_conttime_read:\n'
+        '\tstp\t\tx5, x6, [sp, #-16]!\n'
+        '\tadrp\t\tx5, EXT(mach_absolutetime_asleep)@page\n'
+        '\tadd\t\tx5, x5, EXT(mach_absolutetime_asleep)@pageoff\n'
+        '1:\n'
+        '\tldr\t\tx6, [x5]\n'
+        '\tdmb\t\tishld\n'
+        '2:\n'
+        '\tldr\t\tx1, [x2, #80]\n'
+        '\tisb\t\tsy\n'
+        '\tmrs\t\tx0, CNTVCT_EL0\n'
+        '\tldr\t\tx4, [x2, #80]\n'
+        '\tcmp\t\tx1, x4\n'
+        '\tb.ne\t\t2b\n'
+        '\tdmb\t\tish\n'
+        '\tldr\t\tx4, [x5]\n'
+        '\tcmp\t\tx6, x4\n'
+        '\tb.ne\t\t1b\n'
+        '\tadd\t\tx0, x0, x1\n'
+        '\tadd\t\tx0, x0, x6\n'
+        '\tldp\t\tx5, x6, [sp], #16\n'
+        '\tldp\t\tx3, x4, [sp, #16]\n'
+        '\tldp\t\tx1, x2, [sp], #32\n'
+        '\teret\n'
+        '\tdsb\t\tnsh\n'
+        '\tisb\n'
+        'Lel0_fast_timebase_fallback:\n'
+        '\tldp\t\tx3, x4, [sp, #16]\n'
+        '\tldp\t\tx1, x2, [sp], #32\n'
+        '\tb\t\tLel0_synchronous_vector_64_slow\n'
+        '#endif\n',
+        'locore.s fast-trap out-of-line body (1:1 CNTVCT_EL0)',
+    )
+    loc_p = SRC_OUT / 'locore.s'
+    loc_p.write_text(loc, 'utf-8')
+
     jobs = [
         ('320', 'rtclock_p142.o', {'/osfmk/arm/rtclock.c': str(rt_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('303', 'sleh_p142.o', {'/osfmk/arm64/sleh.c': str(sl_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('283', 'caches_p142.o', {'/osfmk/arm/caches.c': str(ca_p), '/osfmk/arm/caches_internal.h': str(ci_hp), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('292', 'arm_init_p142.o', {'/osfmk/arm/arm_init.c': str(ai_p), '/osfmk/arm/caches_internal.h': str(ci_hp), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc', '-target-feature', '+tlb-rmi'], True),
         ('286', 'cpu_p142.o', {'/osfmk/arm64/cpu.c': str(cpu_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
-        ('135', 'zalloc_p142.o', {'/osfmk/kern/zalloc.c': str(za_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
+        ('135', 'zalloc_p142.o', {'/osfmk/kern/zalloc.c': str(za_p), '/osfmk/kern/zalloc_internal.h': str(zi_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('568', 'kdebug_p142.o', {'/bsd/kern/kdebug.c': str(kd_p), '/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('284', 'caches_asm_p142.o', {'/osfmk/arm64/caches_asm.s': str(casm_p)}, [], True),
+        ('298', 'locore_p142.o', {'/osfmk/arm64/locore.s': str(loc_p)}, [], False),
         # Also compile last 2 UBSan objects (video_console.o + sys_generic.o) cleanly UBSan-free!
         ('237', 'video_console_p142.o', {'/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
         ('627', 'sys_generic_p142.o', {'/mach_assert.h': str(ma_zero)}, ['-target-feature', '+lse', '-target-feature', '+crc'], True),
@@ -270,9 +400,9 @@ def main():
     failed = []
     for jid, name, repl, xflags, chk_fp in jobs:
         out_obj = OUT / name
-        add_incs = [] if jid == '284' else [str(WT / 'patches/xnu')]
+        add_incs = [str(XNU / 'osfmk/arm64')] if jid in ('284', '298') else [str(WT / 'patches/xnu')]
         cmd = strip_cmd(list(res[jid]['command']), out_obj, xflags, repl, add_incs)
-        if jid == '284':
+        if jid in ('284', '298'):
             # Driver invocation for .s; drop only cc1-only injected flags
             clean_cmd = []
             k = 0
@@ -283,6 +413,11 @@ def main():
                 clean_cmd.append(cmd[k])
                 k += 1
             cmd = clean_cmd
+            if jid == '298':
+                # Directly swap locore.s source path since driver command has no -ivfsoverlay
+                cmd = [str(loc_p) if c.endswith('/osfmk/arm64/locore.s') else c for c in cmd]
+            else:
+                cmd = [str(casm_p) if c.endswith('/osfmk/arm64/caches_asm.s') else c for c in cmd]
         r = subprocess.run(cmd, cwd=cwd_for(jid), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode != 0:
             err = (r.stderr or r.stdout).decode('utf-8', 'replace')
@@ -292,6 +427,14 @@ def main():
             continue
         try:
             verify_obj(out_obj, check_fp=chk_fp)
+            if jid == '298':
+                # Stock locore.s saves/restores user q0..q31; enforce zero new FP/SIMD & zero CNTVCTSS_EL0
+                ref_loc = pathlib.Path('/root/elden-r86-work/clean-bt-kernel-linux2/xnu/build/objects/298-attempt1.o')
+                dis_new = subprocess.check_output([LLVM_OBJDUMP, '-d', str(out_obj)], text=True)
+                dis_ref = subprocess.check_output([LLVM_OBJDUMP, '-d', str(ref_loc)], text=True)
+                assert len(FP_RE.findall(dis_new)) == len(FP_RE.findall(dis_ref)), 'locore_p142.o FP/SIMD count changed!'
+                assert 'cntvctss_el0' not in dis_new.lower(), 'locore_p142.o forbidden CNTVCTSS_EL0!'
+                assert 'cntvct_el0' in dis_new.lower(), 'locore_p142.o missing CNTVCT_EL0 fast-trap!'
         except AssertionError as e:
             print(f'[FAIL-VERIFY] {name} (job {jid}): {e}', flush=True)
             failed.append(name)
