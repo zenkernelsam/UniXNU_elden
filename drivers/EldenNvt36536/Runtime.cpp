@@ -610,7 +610,7 @@ static void run(unsigned mode){
                 panel_sleep_paused=true;
                 log("\nELDEN_TOUCH panel-sleep pause frames=%u\n",c->frames);
             }
-            IOSleep(50);
+            IOSleep(30);
             continue;
         }
         if(panel_sleep_paused){
@@ -724,12 +724,11 @@ static void run(unsigned mode){
                 if(!screen_backed_off){
                     release_contacts(c);
                     screen_backed_off=true;
-                    log("\nELDEN_TOUCH screen-off backoff=200ms frames=%u\n",c->frames);
+                    log("\nELDEN_TOUCH screen-off backoff=30ms frames=%u\n",c->frames);
                 }
-                for(unsigned chunk=0;chunk<4u;++chunk){
-                    if(elden_touch_run_state(&run_control)!=EldenTouchRunning)break;
-                    if((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)==0u)break;
-                    IOSleep(50);
+                if(elden_touch_run_state(&run_control)==EldenTouchRunning&&
+                   (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u){
+                    IOSleep(30);
                 }
             }
             continue;
