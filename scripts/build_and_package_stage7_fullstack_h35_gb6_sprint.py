@@ -796,13 +796,13 @@ _cpuid_src = rep_once(
     _cpuid_src,
     '\tdefault:\n\t\tcpufamily = CPUFAMILY_UNKNOWN;\n\t\tbreak;\n\t}\n\n\treturn cpufamily;',
     '\tdefault:\n'
-    '\t\t/* Goal 14 Phase 4 (Track 4C, opt-in): elden-cpufamily=1 exposes\n'
-    '\t\t * CPUFAMILY_ARM_VORTEX_TEMPEST (0x07d34b9f, A12 ARMv8.3, non-AMX)\n'
-    '\t\t * on Qualcomm Oryon (MIDR implementor 0x51). Default 0 = unchanged. */\n'
+    '\t\t/* Goal 14 Phase 4/6 (Track 4C, default 1, opt-out elden-cpufamily=0):\n'
+    '\t\t * exposes CPUFAMILY_ARM_VORTEX_TEMPEST (0x07d34b9f, A12 ARMv8.3, non-AMX)\n'
+    '\t\t * on Qualcomm Oryon (MIDR implementor 0x51). Proven DOC 47 SC=2084 / DOC 30 MC=6584. */\n'
     '\t\tif (cpuid_info()->arm_info.arm_implementor == 0x51u) {\n'
-    '\t\t\tuint32_t elden_cf_arg = 0u;\n'
+    '\t\t\tuint32_t elden_cf_arg = 1u;\n'
     '\t\t\t(void)PE_parse_boot_argn("elden-cpufamily", &elden_cf_arg, sizeof(elden_cf_arg));\n'
-    '\t\t\tcpufamily = (elden_cf_arg == 1u) ? (int)CPUFAMILY_ARM_VORTEX_TEMPEST : (int)CPUFAMILY_UNKNOWN;\n'
+    '\t\t\tcpufamily = (elden_cf_arg != 0u) ? (int)CPUFAMILY_ARM_VORTEX_TEMPEST : (int)CPUFAMILY_UNKNOWN;\n'
     '\t\t} else {\n'
     '\t\t\tcpufamily = CPUFAMILY_UNKNOWN;\n'
     '\t\t}\n'
