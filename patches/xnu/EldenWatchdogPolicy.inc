@@ -909,6 +909,93 @@ elden_ls_unlink_csstores(proc_t p, user_addr_t scratch, const char *caches_dir,
     (void)sys_close(p, &cl, &res);
 }
 
+/* Wave 14.1B: Non-destructive default SystemConfiguration/preferences.plist seed.
+ * Uses O_CREAT|O_EXCL|O_NOFOLLOW so any existing user-customized preferences.plist
+ * is never overwritten. Prevents "(null)" device name in Settings -> Bluetooth/About. */
+static __attribute__((noinline)) void
+elden_seed_sc_preferences_plist(proc_t p, user_addr_t scratch)
+{
+    static const char prefs_dir[] = "/private/var/preferences";
+    static const char sc_dir[] = "/private/var/preferences/SystemConfiguration";
+    static const char sc_path[] = "/private/var/preferences/SystemConfiguration/preferences.plist";
+    static const char sc_xml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>System</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Network</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>HostNames</key>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>LocalHostName</key>\n"
+        "\t\t\t\t<string>iPad</string>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</dict>\n"
+        "\t\t<key>System</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>ComputerName</key>\n"
+        "\t\t\t<string>iPad</string>\n"
+        "\t\t\t<key>ComputerNameEncoding</key>\n"
+        "\t\t\t<integer>134217984</integer>\n"
+        "\t\t\t<key>HostName</key>\n"
+        "\t\t\t<string>iPad</string>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    int32_t res = 0;
+    int err = 0;
+    const char *dirs[2] = {prefs_dir, sc_dir};
+    for (unsigned i = 0; i < 2u; ++i) {
+        size_t dlen = strlen(dirs[i]) + 1u;
+        if ((err = copyout(dirs[i], scratch, dlen)) != 0) goto done;
+        struct mkdir_args md = {.path = scratch, .mode = 0755};
+        err = mkdir(p, &md, &res);
+        if (err == EEXIST) err = 0;
+        if (err != 0) goto done;
+    }
+    if ((err = copyout(sc_path, scratch, sizeof(sc_path))) != 0) goto done;
+    struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, .mode = 0644};
+    int32_t fd = -1;
+    err = open(p, &op, &fd);
+    if (err == EEXIST) {
+        printf("ELDEN_SC_PREFS seeded=0 kept_existing=1\n");
+        return;
+    }
+    if (err != 0) goto done;
+    size_t total = sizeof(sc_xml) - 1u;
+    for (size_t off = 0; off < total;) {
+        size_t chunk = (total - off) < 0x1f0u ? (total - off) : 0x1f0u;
+        if ((err = copyout(sc_xml + off, scratch + 0x200, chunk)) != 0) break;
+        struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = chunk};
+        user_ssize_t written = 0;
+        if ((err = write(p, &wr, &written)) != 0) break;
+        if (written != (user_ssize_t)chunk) { err = EIO; break; }
+        off += chunk;
+    }
+    if (!err) {
+        struct fchown_args own = {.fd = fd, .uid = 0, .gid = 0};
+        err = fchown(p, &own, &res);
+    }
+    if (!err) {
+        struct fchmod_args chm = {.fd = fd, .mode = 0644};
+        err = fchmod(p, &chm, &res);
+    }
+    if (!err) {
+        struct fsync_args sy = {.fd = fd};
+        err = fsync(p, &sy, &res);
+    }
+    {
+        struct close_args cl = {.fd = fd};
+        int cerr = sys_close(p, &cl, &res);
+        if (!err) err = cerr;
+    }
+done:
+    printf("ELDEN_SC_PREFS seeded=%d err=%d\n", err == 0 ? 1 : 0, err);
+}
+
 static __attribute__((noinline)) void
 elden_ls_reseed_v1(proc_t p, user_addr_t scratch)
 {
@@ -1400,6 +1487,7 @@ done:
         (tz_err == 0 && tz_zi_err == 0) ? 1 : 0, tz_err, tz_zi_err, tz_def_ok);
     elden_poster_snap_clean_w28k(p, scratch);
     elden_ls_reseed_v1(p, scratch);
+    elden_seed_sc_preferences_plist(p, scratch);
     /* Wave 29u: Zero MDM Managed Preferences; one-time clean (marker=w29v) of stale
      * MDM + user keyboard/InputModePreferences/Accessibility plists. Pure scalar, 0 FP/SIMD. */
     {

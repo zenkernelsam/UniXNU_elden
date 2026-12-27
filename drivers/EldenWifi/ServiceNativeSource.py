@@ -12,7 +12,15 @@ def replace(text,old,new):
     return text.replace(old,new,1)
 
 def generated():
-    files=base();text=files['MhiRuntime.inc'].decode()
+    files=base()
+    native_text=files['Native.cpp'].decode()
+    native_text=replace(native_text,'#include <pexpert/pexpert.h>\n',
+        '#include <pexpert/pexpert.h>\n'
+        '#include <IOKit/IODeviceTreeSupport.h>\n'
+        '#include <libkern/c++/OSData.h>\n'
+        '#include "FactoryMacParse.h"\n')
+    files['Native.cpp']=native_text.encode()
+    text=files['MhiRuntime.inc'].decode()
     text=replace(text,'static Context *runtime_context;',
         'extern "C" int elden_wifi_assets_ready(void);\nstatic Context *runtime_context;\n'+
         (ROOT/'drivers/EldenWifi/FactoryMacRuntime.inc').read_text())

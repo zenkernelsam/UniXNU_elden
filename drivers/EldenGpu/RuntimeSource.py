@@ -309,6 +309,8 @@ static bool ioAllowed(){unsigned state=__atomic_load_n(&runtimeState,__ATOMIC_AC
               '        metalMode[0]==\'v\' && metalMode[1]==\'2\' && metalMode[2]==\'\\0\');\n'
               '    const char *metalPluginName=useMetalV2?"NativeAdrenoMetalV2":"NativeAdrenoMetal";\n'
               '    service->setProperty("MetalPluginName",metalPluginName);\n'
+              '    /* Wave 14.1B: publish device_type="sgx" so Unreal Engine recognizes Metal GPU. */\n'
+              '    if(OSData *dt=OSData::withBytes("sgx",4)){service->setProperty("device_type",dt);dt->release();}\n'
               '    IOLog("ELDEN_METAL_SELECT plugin=%s mode=%s\\n",metalPluginName,useMetalV2?"v2":"legacy");')
     s=once(s,'    service->setProperty("IOGLBundleName","AppleMetalOpenGLRenderer");',
               '    uint32_t glBundleMode=0u;\n'
