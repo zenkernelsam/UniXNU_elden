@@ -9,6 +9,9 @@
 #include <IOKit/IOLib.h>
 #include "PsciIdle.h"
 #include "EldenLlccIsland.h"
+#include "EldenDbgSyncGuard.h"
+
+extern "C" volatile uint32_t mp_kdp_trap __attribute__((weak_import));
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -417,8 +420,11 @@ void ArmCpu::enableGic (void)
 // elden-psci-idle=0 disables (WFI), elden-psci-idle=1 forces c4-only.
 static bool psciConduit (bool *hvc);
 namespace {
-constexpr uint32_t kDefaultIdleMode = psciidle::kModeCluster;
+// Wave 14.2-HW-2: Align runtime default idle with EldenS2IdlePolicy C4-only invariant (prevents screen-off CL5
+// from exceeding XNU's 12.5 ms debug_ack_timeout during spindump/stackshot). Override via elden-psci-idle=2 if desired.
+constexpr uint32_t kDefaultIdleMode = psciidle::kModeCore;
 psciidle::Control gIdle;
+EldenDbgSyncState gDbgSync;
 bool gIdleHvc = false;
 uint32_t gIdleLogSeconds = 30;
 // File-scope BSS buffers keep every function strictly under -fwarn-stack-size=512:
@@ -470,7 +476,14 @@ void idleNotify (cpu_id_t, boolean_t enter, uint64_t *)
   }
   uint64_t ctl, cval;
   __asm__ volatile ("mrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r" (ctl), "=r" (cval));
-  psciidle::enterIdle (&gIdle, gIdleIo, mpidr, ctl, cval, idleNow (nullptr));
+  const int slot = psciidle::slotOf (&gIdle, mpidr);
+  const bool deepGuard = (slot >= 0) && psciidle::enterIdlePrecheck (&gIdle, &gDbgSync, static_cast<uint32_t> (slot), &mp_kdp_trap, ctl, cval, idleNow (nullptr));
+  if (deepGuard) {
+    psciidle::enterIdle (&gIdle, gIdleIo, mpidr, ctl, cval, idleNow (nullptr));
+    elden_dbg_sync_exit_deep (&gDbgSync, static_cast<uint32_t> (slot));
+  } else {
+    psciidle::enterIdleC4Only (&gIdle, gIdleIo, mpidr, ctl, cval, idleNow (nullptr));
+  }
 }
 
 void idleNoteCpu (uint32_t logical, uint64_t mpidr)
@@ -1360,11 +1373,28 @@ void ArmCpu::interrupt (void)
   }
 }
 
+static uint64_t dbgSyncNowUs (void *)
+{
+  uint64_t hz = 0;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (hz));
+  if (hz == 0) { return 0; }
+  return (idleNow (nullptr) * 1000000ULL) / hz;
+}
+static void dbgSyncPause (void *) { __asm__ volatile ("yield"); }
+static void dbgSyncSendMask (void *, uint32_t mask);
+
 void ArmCpu::signalCPU (IOCPU *target)
 {
   ArmCpu *peer = OSDynamicCast (ArmCpu, target);
   if (peer == nullptr || (peer->signalTarget () & 0xff) >= 16) {
     panic ("ArmCpu: unsupported CPU signal target");
+  }
+  if (elden_dbg_sync_kdp_active (&mp_kdp_trap)) {
+    const EldenDbgSyncOps ops = { nullptr, dbgSyncNowUs, dbgSyncSendMask, dbgSyncPause };
+    uint64_t selfMpidr = 0;
+    __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (selfMpidr));
+    const int selfSlot = psciidle::slotOf (&gIdle, selfMpidr);
+    (void) elden_dbg_sync_prewake (&gDbgSync, selfSlot >= 0 ? static_cast<uint32_t> (selfSlot) : 32u, &ops);
   }
   uint64_t aff = peer->signalTarget ();
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
@@ -1372,6 +1402,21 @@ void ArmCpu::signalCPU (IOCPU *target)
   __atomic_fetch_add (&armcpu_ipi_sent, 1, __ATOMIC_RELAXED);
   if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
   __asm__ volatile ("dsb ishst\n\t msr icc_sgi1r_el1, %0\n\t isb" :: "r" (sgi) : "memory");
+}
+
+static void dbgSyncSendMask (void *, uint32_t mask)
+{
+  for (unsigned slot = 0; slot < psciidle::kCpus; ++slot) {
+    if ((mask & (1u << slot)) == 0u) { continue; }
+    if (gSpiIpi) {
+      spiIpiSend (gDist, slot & 7u);
+    } else {
+      const uint64_t aff = gIdle.cpu[slot].mpidr;
+      const uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+                           ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+      __asm__ volatile ("dsb ishst\n\t msr icc_sgi1r_el1, %0\n\t isb" :: "r" (sgi) : "memory");
+    }
+  }
 }
 
 // Diagnostic: sends SGI 0 to the core whose MPIDR affinity is aff (the DT "reg" value, e.g. 0x100 for core 1) exactly as signalCPU

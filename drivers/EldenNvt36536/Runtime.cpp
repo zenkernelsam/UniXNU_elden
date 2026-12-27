@@ -14,6 +14,7 @@ extern "C" {
 #include "DmaRoute.h"
 #include "DmaTransfer.h"
 #include "RunControl.h"
+#include "EldenTouchLatch.h"
 #include "../EldenWake/Gesture.h"
 #include "../EldenWake/NativeIrq.h"
 }
@@ -572,12 +573,23 @@ static void run(unsigned mode){
     unsigned fb_rot=0;
     if(!PE_parse_boot_argn("sheng-fb-rotate",&fb_rot,sizeof(fb_rot)))PE_parse_boot_argn("sfr",&fb_rot,sizeof(fb_rot));
     if(fb_rot!=1&&fb_rot!=3)fb_rot=0;
-    unsigned touch_backoff=1,dt2w_mode=0,dt2w_fix=0;
+    unsigned touch_backoff=1,dt2w_mode=0,dt2w_fix=0,touch_latch_opt=0;
     PE_parse_boot_argn("elden-touch-backoff",&touch_backoff,sizeof(touch_backoff));
     PE_parse_boot_argn("elden-dt2w",&dt2w_mode,sizeof(dt2w_mode));
     PE_parse_boot_argn("elden-dt2w-fix",&dt2w_fix,sizeof(dt2w_fix));
+    PE_parse_boot_argn("elden-touch-latch",&touch_latch_opt,sizeof(touch_latch_opt));
     if(dt2w_mode>2u)dt2w_mode=0u;
     if(dt2w_fix>2u)dt2w_fix=0u;
+    EldenTouchLatchState tl_state={};
+    const EldenTouchLatchIo tl_io={
+        c,
+        [](void *ctx,uint32_t off)->uint32_t{return static_cast<Context*>(ctx)->region[EldenTouchIrq].read(off);},
+        [](void *ctx,uint32_t off,uint32_t val){static_cast<Context*>(ctx)->region[EldenTouchIrq].write(off,val);}
+    };
+    if(touch_latch_opt==1u){
+        bool armed=elden_touch_latch_arm(&tl_state,&tl_io);
+        log("\nELDEN_TOUCH latch-opt=1 gpio=162 cfg=0x18 armed=%u refused=%u\n",armed?1u:0u,tl_state.latch_refused);
+    }
     log("\nELDEN_TOUCH real-input start gpio-irq=162 poll-ms=%u fast=%u backoff=%u dt2w=%u dt2w-fix=%u raw-max=19040,30400 normalized-max=32767 rotate=%u no-panel-reset=1\n",
         c->fast_mode?1u:8u,(unsigned)c->fast_mode,touch_backoff?1u:0u,dt2w_mode,dt2w_fix,fb_rot);
     c->streaming=true;
@@ -599,6 +611,7 @@ static void run(unsigned mode){
             if(dt2w_fix!=0u&&dt2w_mode!=0u&&!c->dt2w_latched_off&&(&elden_screen_off_state!=nullptr)){
                 uint32_t off_gen=__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE);
                 if((off_gen&1u)!=0u){
+                    elden_touch_latch_restore(&tl_state,&tl_io);
                     int drc=dt2w_sleep_cycle(c,&image,dt2w_mode,dt2w_fix,fb_rot,true,off_gen);
                     screen_off_ms=0;
                     if(drc){finish(c,drc);return;}
@@ -606,6 +619,7 @@ static void run(unsigned mode){
                 }
             }
             if(!panel_sleep_paused){
+                elden_touch_latch_restore(&tl_state,&tl_io);
                 release_contacts(c);
                 panel_sleep_paused=true;
                 log("\nELDEN_TOUCH panel-sleep pause frames=%u\n",c->frames);
@@ -623,6 +637,7 @@ static void run(unsigned mode){
             if(prc){
                 log("\nELDEN_TOUCH panel-sleep restore-warn=%d\n",prc);
             }
+            if(touch_latch_opt==1u)(void)elden_touch_latch_arm(&tl_state,&tl_io);
         }
         /* R3-TCH-01/02: Bounded touch firmware re-upload recovery on transient SPI/frame faults
          * when platform/DMA/route is not quarantined (up to kMaxTouchRecoveries times). */
@@ -709,10 +724,12 @@ static void run(unsigned mode){
                 }else{
                     uint32_t off_gen=__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE);
                     if((off_gen&1u)!=0u){
+                        elden_touch_latch_restore(&tl_state,&tl_io);
                         int drc=dt2w_sleep_cycle(c,&image,dt2w_mode,dt2w_fix,fb_rot,false,off_gen);
                         dt2w_off_start_ms=0ULL;
                         screen_off_ms=0;
                         if(drc){finish(c,drc);return;}
+                        if(touch_latch_opt==1u)(void)elden_touch_latch_arm(&tl_state,&tl_io);
                     }
                 }
                 continue;
@@ -738,7 +755,10 @@ static void run(unsigned mode){
         if(c->fast_mode){
             /* R3-TCH-05: Only inspect stylus byte packet[66] when the SPI frame decoded cleanly. */
             const bool pen_active=(error==0&&packet[66]!=0u);
-            uint32_t irq=c->region[EldenTouchIrq].read(4)&1u;
+            if(tl_state.armed){
+                (void)elden_touch_latch_note_read(&tl_state,&tl_io,frame.count>0||pen_active);
+            }
+            uint32_t irq=tl_state.armed?(elden_touch_latch_take_edge(&tl_state,&tl_io)?0u:1u):(c->region[EldenTouchIrq].read(4)&1u);
             if(frame.count>0||pen_active||irq==0u||irq!=last_irq){
                 idle_polls=0;IOSleep(1);
             }else{
@@ -752,6 +772,7 @@ static void run(unsigned mode){
         }
     }
     log("\nELDEN_TOUCH stopping frames=%u reports=%u\n",c->frames,c->reports);
+    elden_touch_latch_restore(&tl_state,&tl_io);
     finish(c,0);
 }
 static void worker(void *argument,wait_result_t){

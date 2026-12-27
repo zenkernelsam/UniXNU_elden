@@ -117,6 +117,20 @@ bool elden_dpu_copy_last_direct_rgb565(uint16_t *out, unsigned x, unsigned y, un
     return true;
 }
 }
+/* Wave 14.2-HW-2 (Baldur r49-r51): IOMFB completion-mask & background-only helpers.
+ * After validateSwap() accepts a request, IOMFB ORs completed layer bits into ready (word 796).
+ * Pending-head submission must check layer readiness rather than re-running single_layer_state(). */
+static inline bool elden_iomfb_layer_ready(uint32_t update, uint32_t ready) {
+    return ((ready & ~update) == 0u) &&
+           ((ready & ~0x80000000u) == (update & ~0x80000000u));
+}
+static inline bool elden_iomfb_bg_only(uint32_t update, uint32_t ready, uint32_t bg) {
+    return update == 0x80000000u && ready == 0x80000000u && bg == 0xff000000u;
+}
+static inline bool elden_iomfb_black_letterbox_ok(uint32_t update, uint32_t ready, uint32_t bg) {
+    return update == 0x80000001u && bg == 0xff000000u && ((ready & ~0x80000001u) == 0u);
+}
+
 /* G11-ROT-A / G12-DISP-SMMU: Verified 21H461 IOSurfaceID (+0x10) & SwapID helpers (0 raw pointers). */
 static inline uint32_t eldenSurfaceId21H461(OSObject *s) {
     if(!s || !s->metaCast("IOSurface"))return 0u;
@@ -1809,6 +1823,7 @@ public:
             if(turnedBytes<length)releaseTurned();
             if(!turned){turned=IOMallocAligned((vm_size_t)length,16384);if(turned)turnedBytes=length;}
             if(!turned){native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;}
+            elden_dpu_smmu::cleanPoC(reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),true);
             if(!elden_fb_rotate_pixels(turned,turnedBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,height,turn)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
@@ -1975,8 +1990,11 @@ public:
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            const uint32_t reqUpdate=word(792),reqReady=word(796),reqBg=word(800);
+            const bool layerStateOk=native_legacy_single_layer_state(reqUpdate,reqReady & ~1u,reqBg) ||
+                                    elden_iomfb_black_letterbox_ok(reqUpdate,reqReady,reqBg);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
-               native_legacy_single_layer_state(word(792),word(796),word(800))) {
+               layerStateOk) {
                 reason=3;bool rectangles=true;
                 const unsigned rectOffsets[]={17,81};
                 for(unsigned offset: rectOffsets) {

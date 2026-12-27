@@ -34,6 +34,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "EldenDbgSyncGuard.h"
 
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 
@@ -323,7 +324,8 @@ inline bool screenOff ()
 }
 
 // The deepest usable state for an idle whose next timer interrupt is at `cval` (ctl: CNTV_CTL_EL0), -1 for XNU's WFI.
-// Screen-on caps at c4 (129 us exit) to avoid 1983 us cl5 wake jitter during 120 Hz interaction; screen-off unlocks cl5.
+// Screen-on caps at c4 (129 us exit) to avoid 1983 us cl5 wake jitter during 120 Hz interaction; screen-off unlocks cl5
+// only when mode == kModeCluster.
 inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cval, uint64_t now)
 {
   const uint32_t off = load (&c->disabled);
@@ -331,7 +333,7 @@ inline int choose (const Control *c, uint32_t cluster, uint64_t ctl, uint64_t cv
   if ((ctl & 3) != 1) { return kC4; }          // timer disabled or masked: only an interrupt can end the idle, core state only
   const int64_t left = static_cast<int64_t> (cval - now);
   if (left <= 0 || static_cast<uint64_t> (left) < c->threshold[kC4][cluster]) { return -1; }
-  if ((off & (1u << kCl5)) == 0 && __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE) <= 0 &&
+  if (c->mode >= kModeCluster && (off & (1u << kCl5)) == 0 && __atomic_load_n (&c->cl5Inhibit, __ATOMIC_ACQUIRE) <= 0 &&
       (c->allowScreenOnCl5 != 0u || screenOff ()) && static_cast<uint64_t> (left) >= c->threshold[kCl5][cluster]) { return kCl5; }
   return kC4;
 }
@@ -355,6 +357,40 @@ inline void account (Control *c, Cpu *p, unsigned state, int32_t rc, bool armed,
   } else {
     p->lateRun[state] = 0;
   }
+}
+
+// Wave 14.2-HW-2: TOCTOU-free precheck before entering any state deeper than C4.
+// Returns true if deep idle is allowed and dbg->deep_idle_mask has been marked for slot;
+// returns false if the caller must fall back to enterIdleC4Only().
+inline bool enterIdlePrecheck (const Control *c, EldenDbgSyncState *dbg, uint32_t slot,
+                               const volatile uint32_t *mp_kdp_trap_ptr,
+                               uint64_t ctl, uint64_t cval, uint64_t now)
+{
+  if (!running (c) || dbg == nullptr || slot >= kCpus) { return false; }
+  const int state = choose (c, c->cpu[slot].cluster, ctl, cval, now);
+  if (state <= static_cast<int> (kC4)) { return false; }
+  return elden_dbg_sync_enter_deep (dbg, slot, mp_kdp_trap_ptr);
+}
+
+// Enter idle strictly capped at single-core retention C4 (0x4, 129 us exit << 12.5 ms debug_ack_timeout).
+inline int enterIdleC4Only (Control *c, const Io &io, uint64_t mpidr, uint64_t ctl, uint64_t cval, uint64_t now)
+{
+  if (!running (c)) { return -1; }
+  const int slot = slotOf (c, mpidr);
+  if (slot < 0) { return -1; }
+  Cpu *p = &c->cpu[slot];
+  const bool armed = (ctl & 3) == 1;
+  p->enteredAt = now;
+  p->enteredDeadline = cval;
+  p->enteredArmed = armed ? 1 : 0;
+  int state = choose (c, p->cluster, ctl, cval, now);
+  if (state > static_cast<int> (kC4)) { state = static_cast<int> (kC4); }
+  if (state < 0) { bump (&p->shortIdle); return -1; }
+  if (p->shortRun >= kShortRun) { bump (&p->predicted); return -1; }
+  const int32_t rc = result32 (io.call (io.context, kCpuSuspend64, kState[state].param, 0, 0));
+  const uint64_t after = io.now (io.context);
+  account (c, p, static_cast<unsigned> (state), rc, armed, cval, now, after);
+  return state;
 }
 
 // The hook entering idle (IRQ/FIQ masked, on the idle CPU): CPU_SUSPEND of the chosen state, or nothing. Returns the state

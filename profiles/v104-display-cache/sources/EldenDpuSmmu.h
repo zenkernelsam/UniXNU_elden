@@ -219,23 +219,37 @@ static inline void dsbSy() {
 #endif
 }
 
-// Clean CPU D-cache to Point of Coherency for non-coherent SMMU/DPU walks.
-static inline void cleanCacheRange(const void *ptr, size_t bytes) {
+// Wave 14.2-HW-2: Clean (and optionally invalidate) CPU D-cache to Point of Coherency
+// for non-coherent SMMU/DPU DMA. Avoids XNU flush_dcache64() degrading to a bare `dsb sy`
+// under __ARM_COHERENT_IO__ (BaldurOverlay.inc tbCleanPoC).
+static inline void cleanPoC(const void *ptr, size_t bytes, bool invalidate) {
     if (!ptr || bytes == 0u) return;
 #if defined(__aarch64__)
     uint64_t ctr = 0ull;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    const uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+    uintptr_t line = static_cast<uintptr_t>(4u) << ((ctr >> 16) & 15u);
+    if (line < 64u) line = 64u;
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(line - 1u);
     const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    __asm__ volatile("dsb ish" ::: "memory");
     for (uintptr_t a = start; a < end; a += line) {
-        __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+        if (invalidate) {
+            __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+        } else {
+            __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+        }
     }
     dsbSy();
 #else
     (void)ptr;
     (void)bytes;
+    (void)invalidate;
 #endif
+}
+
+// Clean CPU D-cache to Point of Coherency for non-coherent SMMU/DPU walks.
+static inline void cleanCacheRange(const void *ptr, size_t bytes) {
+    cleanPoC(ptr, bytes, false);
 }
 
 // -----------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 
 - [ ] 确认 `_relay/LOCK.json` 为 `IDLE_STOCK` 且隔壁任务已释放 `HA2A1PT2`。
 - [ ] 先在 `COM13` 启动 `elden_usb_console.py --listen --expect-session <SESSION>`，再调用 `tools/device/flash_verified_boot.py --write` 刷入 `boot_a`（写前新鲜电压 `>= 3500 mV`、`battery-soc-ok: yes`、全像读回 SHA-256 核对）。
+- [ ] **原厂 80% / 40–60% 电池保护开关预检（`armadaos-freedom` PR #312 `f64ebd0031` 脚注）**：`ChargePolicy` 与 `elden_bypass_arbitrate()` 在试验 A（`efcc=0`）与试验 B（`efcc=1`）下不会读取或清除原厂 `PMIC GLINK owner=32778 GET 0x60 prop=29/30`（TB322FC 独立保护开关：`en*100000 + low*1000 + high`，如 `176080`=`en=1, 76/80%`、`140060`=`en=1, 40/60%`）。刷机前必须在 Stock Android 确认「80% / 40–60% 电池保护」处于**关闭**状态，并在进入 UniXNU 后记录 `prop=29/30` 读数，防止原厂固件独立置 `charging_enable=0` 干扰净充或真旁路判定。
 - [ ] 确认串口启动出现 `ELDEN_BYPASS_ARB` 与 `ELDEN_CHARGER_EFCC_GATE`，且 **0 GPU_FAULT / 0 SMMU_FAULT / 0 Panic**。
 
 ---
@@ -27,6 +28,7 @@
   - [ ] `ELDEN_PD_BOOT phase=6 error=0 pulse=0 high=1 single=1 ... restored=1`（短边单口直通，**无需**热脉冲、`UsbIcl 500 mA` 或 `port[0]` 在线）
   - [ ] 无 `3.8V / 40%` 误拦：在 `SOC=30..35%`、`V >= 3.50V`、`10.0°C <= T <= 42.0°C`、`|\Delta V_{FG1,FG2}| <= 200 mV` 下正常放行。
 - [ ] **功率与温升采样（连续 ≥ 3 分钟）**：
+  - [ ] 确认已按 §0 关闭 Stock Android 80%/40–60% 电池保护并记录 `GET 0x60 prop=29/30`（若跨真实 80% SOC 循环验收，必须同时核对独立保护开关 `en` 位与阈值，仅设 `80/75` 未开开关时原厂固件仍可能继续充电）。
   - [ ] 记录 `ELDEN_BATTERY published ... net-charging=? usb-mv=? usb-ma=? ibus-ma=? usb-w=? usb-mw=? pd=?`
   - [ ] 记录 `ELDEN_BATTERY_DIAG ... fg1_mv=? fg2_mv=? fg1_ma=? fg2_ma=? wls_mv=? wls_ua=? usb_mv=? usb_ua=? bp_mode=0 efcc_ua=13000000`
   - [ ] 与外接 USB 电流表对比（预期短边单口 PD 自然跑 `~14–16 W` 量级，而非双口 SDP `500 mA` 限幅）。
@@ -40,6 +42,7 @@
 
 - [ ] **物理接线**：短边接 9V PD 充电器，可选双口对照（长边 PC 抓 `COM13` 日志）。确认初始 SOC `> 20%`（高于 `efcc-stop=20`）且 `T < 42.0°C`。
 - [ ] **互斥仲裁核验**：
+  - [ ] 确认 `GET 0x60 prop=29/30` 未处于启用态（否则 `charging_enable=0` 可能由原厂保护阈值触发而非 `efcc=1` 真旁路）。
   - [ ] `ELDEN_BYPASS_ARB active=1 reason=1 efcc_req=1 ctrl_req=0 efcc_on=1 ctrl_on=0 conflict=0`
   - [ ] 确认未同时向 `0x31 prop=10` 与 `0x61 prop=28` 双写。
 - [ ] **旁路进入与 IOPMPowerSource 上报**：
