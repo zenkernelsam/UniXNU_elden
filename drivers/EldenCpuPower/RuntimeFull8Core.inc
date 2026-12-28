@@ -799,8 +799,7 @@ static void governorFull8Worker(void) {
             while (!elden_cpufreq::terminal(&governorControl)) {
                 bool anyBusy = false;
                 for (unsigned i = 0u; i < 8u; ++i) if (govLastBusyPct[i] >= 40u) { anyBusy = true; break; }
-                const bool scrOff = ((&elden_screen_off_state != nullptr)
-                    ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u) != 0u;
+                const bool scrOff = governorControl.governor.lowered;
                 const uint64_t pollNowMs = (counter(nullptr) - started) / (hz / 1000ULL);
                 if (!scrOff) govScreenOffSinceMs = 0ULL;
                 else if (govScreenOffSinceMs == 0ULL) govScreenOffSinceMs = pollNowMs;
@@ -808,7 +807,19 @@ static void governorFull8Worker(void) {
                     ? (pollNowMs - govScreenOffSinceMs) : 0ULL;
                 const unsigned sleepMs = elden_cpufreq::governorPollIntervalMs(
                     scrOff, govFastMode != 0u, anyBusy, scrOffDur);
-                IOSleep(sleepMs); uint64_t at = counter(nullptr);
+                if (sleepMs > 200u) {
+                    /* Screen-off backoff sleeps up to 1000 ms, while governorWindows()
+                     * strictly requires span <= 1 s. Re-baseline after the long nap so
+                     * the window passed to step() is always a fresh 20 ms sample. */
+                    IOSleep(sleepMs - 20u);
+                    if (!sampleLoads(previous)) {
+                        elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
+                    }
+                    IOSleep(20u);
+                } else {
+                    IOSleep(sleepMs);
+                }
+                uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;
@@ -819,7 +830,24 @@ static void governorFull8Worker(void) {
                     ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
                 const uint64_t nowMs = (at - started) / (hz / 1000ULL);
                 governorThermalCap(input.thermalCapKhz, nowMs);
-                if (!sampleLoads(current) || !governorWindows(previous, current, hz, tick, input.cpu)) {
+                if (!sampleLoads(current)) {
+                    elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
+                    input.stop = true;
+                } else if (!governorWindows(previous, current, hz, tick, input.cpu)) {
+                    /* Tolerate rare wake/scheduling stall > 1 s by re-baselining once
+                     * instead of permanently stopping the governor (e=9 regression). */
+                    bool overspan = true;
+                    for (unsigned cpu = 0; cpu < 8u; ++cpu) {
+                        if (!previous[cpu].valid || !current[cpu].valid ||
+                            current[cpu].at <= previous[cpu].at ||
+                            (current[cpu].at - previous[cpu].at) <= hz) {
+                            overspan = false; break;
+                        }
+                    }
+                    if (overspan && !input.stop && input.ready) {
+                        for (unsigned cpu = 0; cpu < 8; ++cpu) previous[cpu] = current[cpu];
+                        continue;
+                    }
                     elden_cpufreq::fail(&governorControl, elden_cpufreq::InvalidWindow);
                     input.stop = true;
                 } else {

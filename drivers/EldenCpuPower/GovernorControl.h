@@ -62,10 +62,13 @@ struct ThermalProfile {
 };
 static inline ThermalProfile thermalProfileFor(uint32_t id) {
     if (id == 2u) {
+        /* TB322FC Stock Android 16 live readout: cpu-0/1-* trip0=90 C, trip1=105 C,
+         * trip2=118 C, crit=125 C. Keep 98 C onset / 108 C emergency clamp / 45 C
+         * battery wall strictly locked, removing the premature 104 C 2.23/3.07 GHz cliff. */
         return ThermalProfile{
-            2u, {98000, 101000, 104000, 108000}, 3000, 45000,
-            {{0u, 3321600u, 3072000u, 2227200u, 1200000u},
-             {0u, 4089600u, 3801600u, 3072000u, 1401600u}}
+            2u, {98000, 102000, 105000, 108000}, 3000, 45000,
+            {{0u, 3321600u, 3321600u, 2918400u, 1200000u},
+             {0u, 4089600u, 4089600u, 3513600u, 1401600u}}
         };
     }
     if (id == 1u) {

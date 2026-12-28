@@ -117,7 +117,7 @@ def main():
     # 1) rtclock.c (Job 320): 0004-baldur-19m2-rtclock-microtime + SetIdlePop/ClearIdlePop zero-skip
     rt = (XNU / 'osfmk/arm/rtclock.c').read_text('utf-8')
     rt = rep_once(rt, '\t*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);\n',
-                  '\t*microsecs = (uint32_t)((((unsigned __int128)abstime) * USEC_PER_SEC) / rtclock_sec_divisor);\n',
+                  '\t*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);\n',
                   'rtclock 19.2MHz exact microtime')
     rt = rep_once(rt, '\ttime = cdp->rtcPop - cdp->cpu_idle_latency;\n',
                   '\tif (cdp->cpu_idle_latency == 0x0ULL) {\n\t\treturn TRUE;\n\t}\n\ttime = cdp->rtcPop - cdp->cpu_idle_latency;\n',

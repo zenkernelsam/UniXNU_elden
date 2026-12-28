@@ -27,11 +27,14 @@ static inline void elden_abstime_to_microtime_exact(uint64_t abstime,
     const uint64_t secs = abstime / sec_divisor;
     const uint64_t rem = abstime - secs * sec_divisor;
     *out_secs = secs;
-#if defined(__SIZEOF_INT128__)
-    *out_usecs = (uint32_t)((((unsigned __int128)rem) * 1000000U) / sec_divisor);
-#else
-    *out_usecs = (uint32_t)((rem * 1000000ULL) / sec_divisor);
-#endif
+    if (sec_divisor <= UINT64_MAX / 1000000ULL) {
+        *out_usecs = (uint32_t)((rem * 1000000ULL) / sec_divisor);
+    } else {
+        /* Safe fallback for extreme divisors without emitting ___udivti3. */
+        const uint64_t scaled_d = sec_divisor / 1000ULL;
+        const uint64_t step = scaled_d ? (rem / scaled_d) : 0ULL;
+        *out_usecs = (uint32_t)((step <= 999ULL) ? (step * 1000ULL) : 999999U);
+    }
 }
 
 #ifdef __cplusplus
