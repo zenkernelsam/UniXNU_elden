@@ -22,6 +22,7 @@ def main():
     ap.add_argument('--out-dir', required=True)
     ap.add_argument('--wave', required=True)
     ap.add_argument('--set-args', required=True, help='Space-separated key=val replacements')
+    ap.add_argument('--drop-args', default='', help='Space-separated arg keys to drop')
     ap.add_argument('--note', default='')
     args = ap.parse_args()
 
@@ -47,16 +48,31 @@ def main():
         m = re.search(r'args = "([^"]+)"', toml)
         assert m
         toks = m.group(1).split()
+        drop_keys = {d.split('=', 1)[0] for d in args.drop_args.split() if d.strip()}
+        if drop_keys:
+            toks = [t for t in toks if t.split('=', 1)[0] not in drop_keys]
         for kv in args.set_args.split():
             k = kv.split('=', 1)[0]
             toks = [t for t in toks if t.split('=', 1)[0] != k]
             toks.append(kv)
         new_args = ' '.join(toks)
+        tok_keys = {t.split('=', 1)[0] for t in toks}
         assert len(new_args.replace('@SESSION@', '0' * 16).encode('utf-8')) <= 1023
-        assert 'elden-audio=0' in new_args and 'elden-cs-skip=1' not in new_args and 'elden-smmu-huge=1' not in new_args
+        assert 'elden-audio=0' in toks and 'elden-cs-skip=1' not in toks and 'elden-smmu-huge=1' not in toks
+        assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        if not is_bench:
+            assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {new_args}'
         toml, n = re.subn(r'args = "[^"]+"', f'args = "{new_args}"', toml, count=1)
         assert n == 1
-        sess = secrets.token_hex(8)
+        ident = (
+            files['EFI/UniXNU/Payloads/kernel.macho'] + toml.encode('utf-8')
+            + files['EFI/UniXNU/Payloads/kernel.macho.adt']
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.trustcache']).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.gpuaddon']).digest()
+            + hashlib.sha256(pfx).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/data.packed']).digest()
+        )
+        sess = hashlib.sha256(ident).hexdigest()[:16]
         toml = toml.replace('@SESSION@', sess)
         assert '@SESSION@' not in toml
         files['EFI/UniXNU/unixnu.toml'] = toml.encode('utf-8')

@@ -196,7 +196,10 @@ def main():
         if expect_bench:
             assert 'elden-gpu-bench=1' in vtoml
         else:
-            assert 'elden-gpu-bench=1' not in vtoml and 'sh=' not in vtoml
+            v_toks = re.search(r'args\s*=\s*"([^"]+)"', vtoml).group(1).split()
+            v_keys = {t.split('=', 1)[0] for t in v_toks}
+            assert 'elden-gpu-bench=1' not in v_toks and 'sh' not in v_keys
+            assert 'efcc=1' not in v_toks and 'elden-dpu-panel-off=1' not in v_toks and 'elden-dpu-panel-off=2' not in v_toks
         sha = hashlib.sha256(out_p.read_bytes()).hexdigest()
         rec = {
             'file': name,

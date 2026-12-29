@@ -157,7 +157,12 @@ def main():
         args_tmpl = m.group(1)
         args_len = len(args_tmpl.replace('@SESSION@', '0' * 16).encode('utf-8'))
         assert args_len <= 1023, f'boot-args too long: {args_len}'
-        assert 'elden-audio=0' in args_tmpl and 'elden-cs-skip=1' not in args_tmpl and 'elden-smmu-huge=1' not in args_tmpl
+        toks_chk = args_tmpl.split()
+        tok_keys = {t.split('=', 1)[0] for t in toks_chk}
+        assert 'elden-audio=0' in toks_chk and 'elden-cs-skip=1' not in toks_chk and 'elden-smmu-huge=1' not in toks_chk
+        assert 'efcc=1' not in toks_chk and 'elden-dpu-panel-off=1' not in toks_chk and 'elden-dpu-panel-off=2' not in toks_chk
+        if not is_bench:
+            assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {args_tmpl}'
         ident = (
             files['EFI/UniXNU/Payloads/kernel.macho'] + toml.encode('utf-8')
             + files['EFI/UniXNU/Payloads/kernel.macho.adt']

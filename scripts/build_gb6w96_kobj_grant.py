@@ -247,14 +247,30 @@ def main():
         hdr, pfx, base_fat = rm.extract_boot_parts(src_img)
         files = rm.read_all(base_fat)
         files['EFI/UniXNU/Payloads/kernel.macho'] = ek_b
-        sess = secrets.token_hex(8)
-        toml = re.sub(r'elden-debug-session=[0-9a-f]{16}', f'elden-debug-session={sess}',
-                      files['EFI/UniXNU/unixnu.toml'].decode('utf-8'), count=1)
-        m = re.search(r'args\s*=\s*"([^"]+)"', toml)
-        final_args = m.group(1)
+        toml_tmpl = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@',
+                           files['EFI/UniXNU/unixnu.toml'].decode('utf-8'), count=1)
+        m = re.search(r'args\s*=\s*"([^"]+)"', toml_tmpl)
+        assert m
+        args_tmpl = m.group(1)
+        toks = args_tmpl.split()
+        tok_keys = {t.split('=', 1)[0] for t in toks}
+        assert 'elden-audio=0' in toks and 'egdw=0' in toks and 'egds=2' in toks
+        assert 'elden-cs-skip=1' not in toks and 'elden-smmu-huge=1' not in toks
+        assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        if not is_bench:
+            assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {args_tmpl}'
+        ident = (
+            ek_b + toml_tmpl.encode('utf-8')
+            + files['EFI/UniXNU/Payloads/kernel.macho.adt']
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.trustcache']).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.gpuaddon']).digest()
+            + hashlib.sha256(pfx).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/data.packed']).digest()
+        )
+        sess = hashlib.sha256(ident).hexdigest()[:16]
+        final_args = args_tmpl.replace('@SESSION@', sess)
         assert len(final_args.encode('utf-8')) <= 1023
-        assert 'elden-audio=0' in final_args and 'egdw=0' in final_args and 'egds=2' in final_args
-        files['EFI/UniXNU/unixnu.toml'] = toml.encode('utf-8')
+        files['EFI/UniXNU/unixnu.toml'] = toml_tmpl.replace('@SESSION@', sess).encode('utf-8')
         fat_img = rm.build_fat16_84m(files)
         fr = rm.fat16_free_bytes(fat_img)
         free_b = fr[0] if isinstance(fr, tuple) else fr

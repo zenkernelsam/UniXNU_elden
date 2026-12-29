@@ -87,7 +87,7 @@ def patch_gpu_runtime_w90(src_in: pathlib.Path, src_out: pathlib.Path):
         '                __atomic_store_n(&dcvsHardCoolHoldUs,nowUs+2000000ULL,__ATOMIC_RELEASE);\n'
         '            }\n'
         '            const uint64_t holdUntil=__atomic_load_n(&dcvsHardCoolHoldUs,__ATOMIC_RELAXED);\n'
-        '            if(holdUntil && nowUs<holdUntil && smCap>12u && topOpp>12u)smCap=12u;\n'
+        '            if(holdUntil && (nowUs<holdUntil || gpuMc>=90000) && smCap>12u && topOpp>12u)smCap=12u;\n'
         '            else if(holdUntil && nowUs>=holdUntil && gpuMc<90000) {\n'
         '                __atomic_store_n(&dcvsHardCoolHoldUs,0ULL,__ATOMIC_RELEASE);\n'
         '            }\n'

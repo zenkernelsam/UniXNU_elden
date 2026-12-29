@@ -340,13 +340,14 @@ def main():
     OBJ_OUT.mkdir(parents=True)
     SRC_OUT.mkdir(parents=True)
 
-    # Check assym.s offsets for locore fast-trap BEFORE patching
+    # Check assym.s offsets for locore fast-trap BEFORE patching (E1-P1-03: fail-hard, no silent fallback)
     assym = (REC_XNU / 'asm_inc/assym.s').read_text('utf-8')
     m_bt = re.search(r'CPU_BASE_TIMEBASE\s+(-?\d+|0x[0-9a-fA-F]+)', assym)
     m_pa = re.search(r'CPU_PENDING_AST\s+(-?\d+|0x[0-9a-fA-F]+)', assym)
-    off_bt = int(m_bt.group(1), 0) if m_bt else 80
-    off_pa = int(m_pa.group(1), 0) if m_pa else 68
-    print(f'[ASSYM] CPU_BASE_TIMEBASE={off_bt} (found={bool(m_bt)}), CPU_PENDING_AST={off_pa} (found={bool(m_pa)})', flush=True)
+    assert m_bt and m_pa, f'Failed to parse assym.s offsets: bt={bool(m_bt)} pa={bool(m_pa)}'
+    off_bt = int(m_bt.group(1), 0)
+    off_pa = int(m_pa.group(1), 0)
+    print(f'[ASSYM] CPU_BASE_TIMEBASE={off_bt}, CPU_PENDING_AST={off_pa}', flush=True)
 
     ma_zero = SRC_OUT / 'mach_assert.h'
     ma_zero.write_text('#define MACH_ASSERT 0\n', 'utf-8')
@@ -389,24 +390,27 @@ def main():
     st_p.write_text(st, 'utf-8')
 
     # 4. rtclock.c (job 320) on rec/src/osfmk/arm/rtclock.c (keeps SetIdlePop/ClearIdlePop zero-skip!)
+    # E1-P1-02: Require remainder subtraction + overflow-safe multiply before dividing.
     rt = (REC_XNU / 'src/osfmk/arm/rtclock.c').read_text('utf-8')
-    rt = rep_once(rt, '\t*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);\n',
-                  '\t*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);\n', 'rtclock 19.2MHz')
+    assert 'abstime -= (t64 * rtclock_sec_divisor);' in rt, 'rtclock.c missing remainder subtraction!'
+    rt = rep_once(
+        rt,
+        '\t*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);\n',
+        '\tif (rtclock_sec_divisor <= (UINT64_MAX / USEC_PER_SEC)) {\n'
+        '\t\t*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);\n'
+        '\t} else {\n'
+        '\t\tconst uint64_t scaled_d = rtclock_sec_divisor / 1000ULL;\n'
+        '\t\tconst uint64_t step = scaled_d ? (abstime / scaled_d) : 0ULL;\n'
+        '\t\t*microsecs = (uint32_t)((step <= 999ULL) ? (step * 1000ULL) : 999999U);\n'
+        '\t}\n',
+        'rtclock 19.2MHz overflow-safe',
+    )
     rt_p = SRC_OUT / 'rtclock.c'
     rt_p.write_text(rt, 'utf-8')
 
     # 5. cpu.c (job 286) on gb6w77/xnu_wave5a/src/cpu.c (keeps elden-idle-flush=0!)
     cpu = (GB6 / 'xnu_wave5a/src/cpu.c').read_text('utf-8')
-    cpu = rep_once(cpu, 'static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);\n',
-                   'static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);\n'
-                   'extern int (*baldur_c4_wait)(unsigned);\nint (*baldur_c4_wait)(unsigned) = NULL;\n', 'cpu.c c4 decl')
-    cpu = rep_once(cpu, '#if HAS_RETENTION_STATE\n\t\tarm64_retention_wfi();\n#else\n\t\t__builtin_arm_wfi();\n#endif\n',
-                   '#if HAS_RETENTION_STATE\n\t\tarm64_retention_wfi();\n'
-                   '#elif !defined(APPLE_ARM64_ARCH_FAMILY)\n'
-                   '\t\tint (*waitfn)(unsigned) = __atomic_load_n(&baldur_c4_wait, __ATOMIC_ACQUIRE);\n'
-                   '\t\tif (wfi != 1 || !waitfn || !waitfn((unsigned)cpu_data_ptr->cpu_number)) {\n'
-                   '\t\t\t__builtin_arm_dsb(DSB_SY);\n\t\t\t__builtin_arm_wfi();\n\t\t}\n'
-                   '#else\n\t\t__builtin_arm_wfi();\n#endif\n', 'cpu.c c4 wfi')
+    # E1-P1-01: Removed dead baldur_c4_wait NULL hook; PSCI C4 retention stays cleanly in Goal 14.3.
     cpu = rep_once(cpu, '\t\tflush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);\n',
                    '\t\tflush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);\n'
                    '#if !CONFIG_SPTM\n\t\textern pmap_paddr_t cpu_ttep;\n'
@@ -626,4 +630,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit('E1-P0-02: build_gb6w81_p142a_clean.py partial-strip main() is retired; use ABI-pure build_gb6w81m_abi_pure.py / build_gb6w103_22hot_noassert_j627.py.')

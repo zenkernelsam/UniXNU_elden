@@ -173,9 +173,9 @@ def parse_com13_log(log_path: pathlib.Path) -> dict:
                 if ms:
                     summary["gov_sets"] = int(ms.group(1) or ms.group(3))
                     summary["gov_confirmed"] = int(ms.group(2) or ms.group(4))
-                mt = re.search(r"(?:transient|e)=(\d+)", line)
+                mt = re.search(r"(?:transient|\be)=(\d+)", line)
                 if mt:
-                    summary["gov_transient_skips"] = int(mt.group(1))
+                    summary["gov_transient_skips"] = max(summary["gov_transient_skips"], int(mt.group(1)))
                 mts = re.search(r"\bts=(\d+),(\d+)", line)
                 if mts:
                     t0, t1 = int(mts.group(1)), int(mts.group(2))

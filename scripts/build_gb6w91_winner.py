@@ -49,17 +49,25 @@ def patch_gpu_runtime_w91(src_in: pathlib.Path, src_out: pathlib.Path):
         '        dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp,wakeSub?1u:0u,(sprintThm>=2u)?2u:(sprintThm?1u:0u));',
         'w91 fix egds=%u init log print',
     )
-    # Fix 2: reset stale r3b lease timestamp on screen_off when cool so wake never trips r3b=1.
+    # Fix 2: reset stale r3b lease timestamp + EMA/cooldown state across screen_off so wake never carries pre-sleep temp/hold.
     s = w86.rep_once(
         s,
         '    const uint32_t screenOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
         '    if(screenOff)return;',
         '    const uint32_t screenOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
         '    if(screenOff) {\n'
-        '        if(dcvsR3bState.last_ns && dcvsR3bState.raw_deci<ELDEN_GPU_R3B_HARD_DECI)dcvsR3bState.last_ns=0ULL;\n'
+        '        if(dcvsR3bState.raw_deci<ELDEN_GPU_R3B_HARD_DECI) {\n'
+        '            dcvsR3bState.last_ns=0ULL;\n'
+        '            dcvsR3bState.filter_valid=0u;\n'
+        '            dcvsR3bState.filter16=0;\n'
+        '            dcvsR3bState.down_at_ns=0ULL;\n'
+        '            dcvsR3bState.cool_since_ns=0ULL;\n'
+        '            __atomic_store_n(&dcvsHardCoolHoldUs,0ULL,__ATOMIC_RELEASE);\n'
+        '            __atomic_store_n(&dcvsSmoothStage,0u,__ATOMIC_RELEASE);\n'
+        '        }\n'
         '        return;\n'
         '    }',
-        'w91 clear stale r3b last_ns across screen_off when cool',
+        'w91 clear stale r3b last_ns/filter/cooldown across screen_off when cool',
     )
     src_out.write_text(s, encoding='utf-8')
 
@@ -271,9 +279,14 @@ def main():
         toml = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@',
                       files['EFI/UniXNU/unixnu.toml'].decode('utf-8'))
         final_args = args_tmpl.replace('@SESSION@', session)
+        toks = final_args.split()
+        tok_keys = {t.split('=', 1)[0] for t in toks}
         assert len(final_args.encode('utf-8')) <= 1023
-        assert 'elden-audio=0' in final_args and 'egdw=0' in final_args and 'egds=2' in final_args
-        assert 'egdw=1' not in final_args and 'elden-cs-skip=1' not in final_args and 'elden-smmu-huge=1' not in final_args
+        assert 'elden-audio=0' in toks and 'egdw=0' in toks and 'egds=2' in toks
+        assert 'egdw=1' not in toks and 'elden-cs-skip=1' not in toks and 'elden-smmu-huge=1' not in toks
+        assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        if '120hz-pixreg-bench' not in out_path.name:
+            assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {final_args}'
         new_toml, n = re.subn(r'args\s*=\s*"[^"]*"', f'args = "{final_args}"', toml, count=1)
         assert n == 1
         new_toml = new_toml.replace('@SESSION@', session)
@@ -310,8 +323,11 @@ def main():
     if len(bench_args.encode('utf-8')) > 1023:
         bench_args = base.patch_args(bench_args, [], drop_tokens=['elden-ucsi-query', 'elden-ucsi-init', 'elden-wifi-rejoin'])
 
-    rec_p = sign_one(out_dir / f'boot-signed-{tag}-165hz-full.img', base.SRC_PROD, prod_args, secrets.token_hex(8))
-    rec_b = sign_one(out_dir / f'boot-signed-{tag}-120hz-pixreg-bench.img', base.SRC_BENCH, bench_args, secrets.token_hex(8))
+    def det_sess(tag_s: str, args_tmpl: str) -> str:
+        return hashlib.sha256((tag_s + '\0' + args_tmpl + '\0').encode('utf-8') + ek_b).hexdigest()[:16]
+
+    rec_p = sign_one(out_dir / f'boot-signed-{tag}-165hz-full.img', base.SRC_PROD, prod_args, det_sess('prod', prod_args))
+    rec_b = sign_one(out_dir / f'boot-signed-{tag}-120hz-pixreg-bench.img', base.SRC_BENCH, bench_args, det_sess('bench', bench_args))
     d = subprocess.check_output([base.LLVM_OBJDUMP, '-d', str(native_macho)], text=True)
     ucnt = sum(1 for ln in d.splitlines() if 'ubsan_handle' in ln)
     (out_dir / f'manifest-{tag}.json').write_text(json.dumps({

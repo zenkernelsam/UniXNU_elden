@@ -64,7 +64,10 @@ static inline ThermalProfile thermalProfileFor(uint32_t id) {
     if (id == 2u) {
         /* TB322FC Stock Android 16 live readout: cpu-0/1-* trip0=90 C, trip1=105 C,
          * trip2=118 C, crit=125 C. Keep 98 C onset / 108 C emergency clamp / 45 C
-         * battery wall strictly locked, removing the premature 104 C 2.23/3.07 GHz cliff. */
+         * battery wall strictly locked, removing the premature 104 C 2.23/3.07 GHz cliff.
+         * Stage 2 (102 C) intentionally holds 3.32/4.09 GHz: DOC 120 (2.92/3.80) and DOC 121
+         * (2.92/4.09) proved lower 102 C caps regress GB6 (-33/-25 and -31/-77) without
+         * preventing HW LMh. Daily merge to main uses ThermalProfile 1 (90/105/45 C). */
         return ThermalProfile{
             2u, {98000, 102000, 105000, 108000}, 3000, 45000,
             {{0u, 3321600u, 3321600u, 2918400u, 1200000u},

@@ -27,7 +27,48 @@ W94_DIR = pathlib.Path('/root/elden-r86-work/gb6-w94-gpu-hardening')
 W83_DIR = w86.WORK_W83
 GB6_DIR = w86.GB6_DIR
 W96_FL = W96_DIR / 'pkg-gb6w96-kobj-grant-m49/link.filelist'
-OV_OUT = pathlib.Path('/root/elden-r86-work/gb6-w95-no-assert/no_assert_vfs.json')
+OV_OUT = WORK / 'no_assert_vfs.json'
+ASSERT_OUT = WORK / 'assert_noassert.h'
+SLIM_DROP_BOOT_ARGS = (
+    'elden-t104-lockless-fence',
+    'elden-cpu-cap1',
+    'elden-mc-cap1',
+    'elden-gov-quiet',
+    'elden-ucsi-init',
+    'elden-usb-icl',
+    'elden-thermal',
+)
+SLIM_PROD_ONLY_DROP = ('elden-gov-quiet',)
+ABI_KEEP_DEFINES = ('PROC_REF_DEBUG', 'IMPORTANCE_TRACE', 'IOKITSTATS', 'CONFIG_IOTRACE')
+
+
+def ensure_no_assert_vfs() -> None:
+    """E1-P1-06: Deterministically generate ABI-preserving assert_noassert.h and VFS overlay."""
+    src_assert = w81.XNU / 'osfmk/kern/assert.h'
+    assert src_assert.is_file(), f'Missing source assert.h: {src_assert}'
+    txt = src_assert.read_text('utf-8')
+    old1 = '#if     MACH_ASSERT\n'
+    old2 = '#elif APPLE_KEXT_ASSERTIONS && !XNU_KERNEL_PRIVATE      /* MACH_ASSERT */\n'
+    assert txt.count(old1) == 1 and txt.count(old2) == 1, 'Unexpected assert.h structure'
+    patched = txt.replace(old1, '#if     0 /* ELDEN ABI-preserving NO_ASSERT */\n', 1)
+    patched = patched.replace(old2, '#elif 0 /* ELDEN ABI-preserving NO_ASSERT */\n', 1)
+    ASSERT_OUT.write_text(patched, encoding='utf-8')
+    targets = [
+        '/root/elden-r86-work/clean-bt-kernel-linux2/native/build/project/records/cpu-full-20261111/tree/.cache/xnu-work/osfmk/kern/assert.h',
+        '/root/elden-r86-work/clean-bt-kernel-linux2/native/build/project/records/cpu-full-20261111/tree/build/xnu/ios-obj/EXPORT_HDRS/osfmk/kern/assert.h',
+        '/Users/ciscohe/Desktop/UniXNU_elden/research/cpu-guard-20261111/tree/.cache/xnu-work/osfmk/kern/assert.h',
+        '/root/elden-r86-work/clean-bt-kernel-linux2/xnu/build/project/records/cpu-guard-20261111/tree/.cache/xnu-work/osfmk/kern/assert.h',
+        '/Users/ciscohe/Desktop/UniXNU_elden/research/cpu-guard-20261111/tree/build/xnu/ios-obj/EXPORT_HDRS/osfmk/kern/assert.h',
+        '/root/elden-r86-work/clean-bt-kernel-linux2/xnu/build/project/records/cpu-guard-20261111/tree/build/xnu/ios-obj/EXPORT_HDRS/osfmk/kern/assert.h',
+        '/root/elden-r86-work/clean-bt-kernel-linux2/native/build/project/records/cpu-guard-20261111/tree/.cache/xnu-work/osfmk/kern/assert.h',
+    ]
+    vfs = {
+        'version': 0,
+        'case-sensitive': True,
+        'fallthrough': True,
+        'roots': [{'type': 'file', 'name': n, 'external-contents': str(ASSERT_OUT)} for n in targets],
+    }
+    OV_OUT.write_text(json.dumps(vfs, indent=2) + '\n', encoding='utf-8')
 REUSE_JIDS = [26, 27, 31, 33, 107, 130, 201, 208]
 NEW_JIDS = [24, 48, 80, 84, 111, 118, 123, 127, 132, 207, 209, 264, 563, 627]
 
@@ -82,6 +123,11 @@ def compile_cc1_no_assert_lse(jid: int, out_obj: pathlib.Path, orig_obj: pathlib
         out.append(a)
         i += 1
     oi = out.index('-o')
+    orig_set = set(cmd)
+    new_set = set(out)
+    for kd in ABI_KEEP_DEFINES:
+        if kd in orig_set:
+            assert kd in new_set, f'E1-P0-02 ABI violation: dropped {kd} in jid={jid}'
     out = out[:oi] + ['-target-feature', '+lse', '-target-feature', '+crc', '-ivfsoverlay', str(OV_OUT)] + out[oi:]
     r = subprocess.run(out, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     (WORK / f'compile-{out_obj.stem}.log').write_text(r.stdout + r.stderr, encoding='utf-8')
@@ -113,12 +159,9 @@ def compile_cc1_no_assert_lse(jid: int, out_obj: pathlib.Path, orig_obj: pathlib
 
 
 def main():
-    assert OV_OUT.is_file()
     assert W102_OBJS.is_dir()
-    if not WORK.exists():
-        OBJ_OUT.mkdir(parents=True)
-    else:
-        OBJ_OUT.mkdir(parents=True, exist_ok=True)
+    OBJ_OUT.mkdir(parents=True, exist_ok=True)
+    ensure_no_assert_vfs()
 
     res = json.loads(w81.RES_PATH.read_text('utf-8'))
     cap = json.loads(w81.CAP_PATH.read_text('utf-8'))['jobs']
@@ -250,13 +293,37 @@ def main():
         hdr, pfx, base_fat = rm.extract_boot_parts(src_img)
         files = rm.read_all(base_fat)
         files['EFI/UniXNU/Payloads/kernel.macho'] = ek_b
-        sess = secrets.token_hex(8)
-        toml = re.sub(r'elden-debug-session=[0-9a-f]{16}', f'elden-debug-session={sess}',
-                      files['EFI/UniXNU/unixnu.toml'].decode('utf-8'), count=1)
-        m = re.search(r'args\s*=\s*"([^"]+)"', toml)
-        final_args = m.group(1)
+        toml_tmpl = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@',
+                           files['EFI/UniXNU/unixnu.toml'].decode('utf-8'), count=1)
+        m = re.search(r'args\s*=\s*"([^"]+)"', toml_tmpl)
+        assert m
+        toks = m.group(1).split()
+        # §5.1 zero-risk redundant boot-args slimming (-141 B on m62 prod: 989 -> 848 B).
+        slim_skip = set(SLIM_DROP_BOOT_ARGS)
+        if is_bench:
+            slim_skip.discard('elden-gov-quiet')  # bench keeps elden-gov-quiet=1
+        toks = [t for t in toks if t.split('=', 1)[0] not in slim_skip]
+        new_args_tmpl = ' '.join(toks)
+        tok_keys = {t.split('=', 1)[0] for t in toks}
+        assert 'elden-audio=0' in toks and 'egdw=0' in toks and 'egds=2' in toks
+        assert 'elden-cs-skip=1' not in toks and 'elden-smmu-huge=1' not in toks
+        assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        if not is_bench:
+            assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {new_args_tmpl}'
+        toml_tmpl, rn = re.subn(r'args\s*=\s*"[^"]+"', f'args = "{new_args_tmpl}"', toml_tmpl, count=1)
+        assert rn == 1
+        ident = (
+            ek_b + toml_tmpl.encode('utf-8')
+            + files['EFI/UniXNU/Payloads/kernel.macho.adt']
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.trustcache']).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/kernel.macho.gpuaddon']).digest()
+            + hashlib.sha256(pfx).digest()
+            + hashlib.sha256(files['EFI/UniXNU/Payloads/data.packed']).digest()
+        )
+        sess = hashlib.sha256(ident).hexdigest()[:16]
+        final_args = new_args_tmpl.replace('@SESSION@', sess)
         assert len(final_args.encode('utf-8')) <= 1023
-        files['EFI/UniXNU/unixnu.toml'] = toml.encode('utf-8')
+        files['EFI/UniXNU/unixnu.toml'] = toml_tmpl.replace('@SESSION@', sess).encode('utf-8')
         fat_img = rm.build_fat16_84m(files)
         fr = rm.fat16_free_bytes(fat_img)
         free_b = fr[0] if isinstance(fr, tuple) else fr
