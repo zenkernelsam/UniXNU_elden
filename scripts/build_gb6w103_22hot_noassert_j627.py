@@ -205,7 +205,10 @@ def main():
 
     print(f'[SUM] Zeroed {tot_a} _Assert + {tot_u} UBSan sites across {len(REUSE_JIDS) + len(NEW_JIDS)} objects (ALL LSE preserved)', flush=True)
 
-    tag = 'gb6w103-22hot-noassert-j627-m49'
+    tag = os.environ.get('ELDEN_BUILD_TAG', 'gb6w103-22hot-noassert-j627-m49')
+    gpu_ar_override = pathlib.Path(os.environ['ELDEN_GPU_AR']) if os.environ.get('ELDEN_GPU_AR') else (W94_DIR / 'gpu_ar/libEldenGpu.a')
+    assert gpu_ar_override.is_file(), f'Missing GPU archive: {gpu_ar_override}'
+    print(f'[CFG] tag={tag} gpu_ar={gpu_ar_override}', flush=True)
     subw = WORK / f'pkg-{tag}'
     if subw.exists():
         shutil.rmtree(subw)
@@ -226,7 +229,7 @@ def main():
         'libEldenPen.a': base.REC / 'archives/pen_ar/libEldenPen.a',
         'libEldenMotion.a': pathlib.Path('/root/elden-r86-work/stage7-fullstack-h37-110g/motion_ar/libEldenMotion.a'),
         'libEldenPmicClient.a': W83_DIR / 'pmic_ar/libEldenPmicClient.a',
-        'libEldenGpu.a': W94_DIR / 'gpu_ar/libEldenGpu.a',
+        'libEldenGpu.a': gpu_ar_override,
     }
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-unknown-warning-option')
     env.pop('SDKROOT', None)

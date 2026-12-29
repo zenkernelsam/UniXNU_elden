@@ -795,6 +795,7 @@ def main() -> int:
             else:
                 log("WARN: device did not return to fastboot within 65s; Stock restore skipped")
         elif cons.poll() is None:
+            time.sleep(2.5)
             cons.terminate()
         cons_out.close()
         cons_err.close()

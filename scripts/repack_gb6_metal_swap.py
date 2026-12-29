@@ -215,7 +215,7 @@ def main():
     mp.write_text(json.dumps({
         'wave': args.wave,
         'base_dir': str(base_dir),
-        'metal_stage': meta['stage'],
+        'metal_stage': meta.get('stage') or f"{meta.get('tag', '')}-{meta.get('rev', '')}".strip('-'),
         'metal_sha256': meta['sha256'],
         'metal_cdhash': meta['cdhash'],
         'gb_version_delta': 'Android 16 baseline GB 6.7.1 vs iPadOS GB 6.7.2',
