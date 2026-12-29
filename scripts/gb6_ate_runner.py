@@ -640,8 +640,8 @@ def pull_diagnostics_and_safari_smoke(ip: str, run_dir: pathlib.Path, pull_gpu_d
     return new_crashes
 
 
-def watch_pixreg(run_dir: pathlib.Path, need_passes: int, timeout_s: float) -> int:
-    logp = run_dir / "console.out.log"
+def watch_pixreg(run_dir: pathlib.Path, need_passes: int, timeout_s: float, log_name: str = "console.out.log") -> int:
+    logp = run_dir / log_name
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_s:
         if logp.is_file():
@@ -800,7 +800,7 @@ def main() -> int:
                 return 10
 
         if args.mode == "pixreg":
-            exit_code = watch_pixreg(run_dir, args.pixreg_passes, min(args.console_seconds - 40, 280))
+            exit_code = watch_pixreg(run_dir, args.pixreg_passes, min(args.console_seconds - 40, 280), cons_out_p.name)
             send_ctrl(ctrl, session, "fastboot")
             time.sleep(4.0)
         else:
