@@ -449,6 +449,58 @@ def has_high_cpu_load(run_dir: pathlib.Path, offsets: dict[str, int] | None = No
     return False
 
 
+def parse_crashes_set(raw: bytes) -> set[tuple[str, str, int]]:
+    try:
+        items = json.loads(raw).get("files", [])
+    except Exception:
+        return set()
+    return {(str(f.get("dir", "root")), str(f.get("name", "")), int(f.get("mtime", 0))) for f in items if f.get("name")}
+
+
+def pull_new_crashes(
+    ip: str,
+    run_dir: pathlib.Path,
+    pre_set: set[tuple[str, str, int]] | None,
+    crashes_raw: bytes,
+    tag: str,
+    max_files: int = 5,
+) -> list[dict[str, Any]]:
+    try:
+        files = json.loads(crashes_raw).get("files", [])
+    except Exception:
+        return []
+    new_files = [
+        f for f in files
+        if f.get("name") and (pre_set is None or (str(f.get("dir", "root")), str(f["name"]), int(f.get("mtime", 0))) not in pre_set)
+    ]
+    if not new_files:
+        return []
+    def _prio(f: dict[str, Any]) -> tuple[int, int]:
+        n = str(f.get("name", "")).lower()
+        for idx, pat in enumerate(("geekbench", "webkit.gpu", "backboardd", "springboard", "lsd", "jetsam")):
+            if pat in n:
+                return (idx, -int(f.get("mtime", 0)))
+        return (99, -int(f.get("mtime", 0)))
+    new_files.sort(key=_prio)
+    out_dir = run_dir / "crashes_pulled" / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pulled: list[dict[str, Any]] = []
+    for f in new_files[:max_files]:
+        name = str(f["name"])
+        dname = str(f.get("dir", "root"))
+        qs = urllib.parse.urlencode({"name": name, "dir": dname})
+        st, body = http_get(f"http://{ip}:17777/crash?{qs}", 15.0)
+        entry = {"dir": dname, "name": name, "size": int(f.get("size", 0)), "http": st, "saved": None}
+        if st == 200 and body:
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+            dst = out_dir / safe_name
+            dst.write_bytes(body)
+            entry["saved"] = str(dst)
+        pulled.append(entry)
+        log(f"CRASH_PULL[{tag}] {dname}/{name} http={st} bytes={len(body) if st == 200 else 0}")
+    return pulled
+
+
 def run_gb6_mode(
     ip: str,
     session: str,
@@ -459,6 +511,7 @@ def run_gb6_mode(
     pre_c: int,
     pre_g: int,
     timeout_s: float,
+    pre_crashes: set[tuple[str, str, int]] | None = None,
 ) -> tuple[bool, int, int, dict[str, Any] | None]:
     pre_meta = get_hist_meta(ip) or {}
     for ori in orient_order:
@@ -538,10 +591,11 @@ def run_gb6_mode(
             final_db.write_bytes((run_dir / "poll.db").read_bytes())
             log(f"{mode.upper()}_DONE_FINAL {ori} cpu={c} gpu={g}")
             return True, c, g, parse_latest_doc(final_db, mode)
-        # Preserve crash & app-data metadata before switching orientation on timeout
+        # Preserve crash & app-data metadata (and pull newly created .ips) before switching orientation on timeout
         st_c, body_c = http_get(f"http://{ip}:17777/crashes", 10.0)
         if st_c == 200 and body_c:
             (run_dir / f"crashes_after_{mode}_{ori}.json").write_bytes(body_c)
+            pull_new_crashes(ip, run_dir, pre_crashes, body_c, f"miss_{mode}_{ori}")
         meta_end = get_hist_meta(ip)
         (run_dir / f"meta_after_{mode}_{ori}.json").write_text(
             json.dumps({"ori": ori, "pre_meta": pre_meta, "end_meta": meta_end, "cpu": c, "gpu": g}, indent=2) + "\n",
@@ -579,6 +633,9 @@ def pull_diagnostics_and_safari_smoke(ip: str, run_dir: pathlib.Path, pull_gpu_d
         (run_dir / "crashes_post_safari.json").write_bytes(c2)
         if before is not None:
             new_crashes = [f for f in json.loads(c2).get("files", []) if (f["name"], int(f.get("mtime", 0))) not in before]
+            if new_crashes:
+                pre_safari_set = {(str(f.get("dir", "root")), str(f["name"]), int(f.get("mtime", 0))) for f in json.loads(cp.read_bytes()).get("files", [])}
+                pull_new_crashes(ip, run_dir, pre_safari_set, c2, "post_safari")
     log(f"SMOKE_NEW_CRASHES {new_crashes}")
     return new_crashes
 
@@ -765,6 +822,12 @@ def main() -> int:
             else:
                 ok_pre, pre_c, pre_g, pst = pull_db(ip, run_dir, "pre.db")
                 log(f"PRE_DB ok={ok_pre} st={pst} cpu={pre_c} gpu={pre_g}")
+                pre_crashes: set[tuple[str, str, int]] | None = None
+                st_pc, body_pc = http_get(f"http://{ip}:17777/crashes", 10.0)
+                if st_pc == 200 and body_pc:
+                    (run_dir / "pre_crashes.json").write_bytes(body_pc)
+                    pre_crashes = parse_crashes_set(body_pc)
+                    log(f"PRE_CRASHES count={len(pre_crashes)}")
                 time.sleep(8.0)
                 ori0 = detect_orient(run_dir)
                 order = ["landscape", "portrait"] if ori0 == "landscape" else ["portrait", "landscape"]
@@ -773,7 +836,7 @@ def main() -> int:
                 bench_docs: dict[str, Any] = {}
                 for m in modes_to_run:
                     tmo = args.gpu_timeout if m == "gpu" else args.cpu_timeout
-                    ok_m, pre_c, pre_g, doc_m = run_gb6_mode(ip, session, run_dir, ctrl, m, order, pre_c, pre_g, tmo)
+                    ok_m, pre_c, pre_g, doc_m = run_gb6_mode(ip, session, run_dir, ctrl, m, order, pre_c, pre_g, tmo, pre_crashes=pre_crashes)
                     bench_docs[m] = doc_m
                     all_ok = all_ok and ok_m
                 results["benchmarks"] = bench_docs
