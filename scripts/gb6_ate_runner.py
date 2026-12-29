@@ -422,13 +422,27 @@ def restore_stock_and_verify(workbench: pathlib.Path, stock_img: pathlib.Path, r
     return 2
 
 
-def has_high_cpu_load(run_dir: pathlib.Path) -> bool:
+def snapshot_log_offsets(run_dir: pathlib.Path) -> dict[str, int]:
+    offsets: dict[str, int] = {}
+    for log_name in ("console.out.log", "console2.out.log"):
+        p = run_dir / log_name
+        if p.is_file():
+            offsets[log_name] = p.stat().st_size
+    return offsets
+
+
+def has_high_cpu_load(run_dir: pathlib.Path, offsets: dict[str, int] | None = None) -> bool:
     for log_name in ("console.out.log", "console2.out.log"):
         p = run_dir / log_name
         if not p.is_file():
             continue
-        tail = p.read_bytes().decode("utf-8", "replace").splitlines()[-20:]
-        for l in tail:
+        raw = p.read_bytes()
+        start = offsets.get(log_name, 0) if offsets is not None else 0
+        chunk = raw[start:] if start < len(raw) else b""
+        lines = chunk.decode("utf-8", "replace").splitlines()
+        if offsets is None:
+            lines = lines[-200:]
+        for l in lines:
             if "ELDEN_CPU_GOV m=4 running" in l:
                 if re.search(r"b8=(?:[0-9]+,)*(?:[6-9]\d|100)", l) or re.search(r"tc=(?:8[5-9]|9\d|1\d\d)", l):
                     return True
@@ -469,6 +483,7 @@ def run_gb6_mode(
         time.sleep(7.0)
         send_ctrl(ctrl, session, "tap", x=cfg[mode][0], y=cfg[mode][1])
         time.sleep(3.0)
+        run_offsets = snapshot_log_offsets(run_dir)
         send_ctrl(ctrl, session, "tap", x=cfg["run"][0], y=cfg["run"][1])
 
         t1 = time.monotonic()
@@ -484,11 +499,13 @@ def run_gb6_mode(
             if time.monotonic() - last_ka >= 45.0:
                 send_ctrl(ctrl, session, "tap", x=cfg["keepalive"][0], y=cfg["keepalive"][1])
                 last_ka = time.monotonic()
-            # SplashBoard-calibrated retry: if CPU run didn't spike load within 25s, tap full row center
+            # SplashBoard-calibrated retry: only tap full row center if NO new high CPU load since Run tap
             if mode == "cpu" and not retried_alt and el >= 25.0:
-                if not has_high_cpu_load(run_dir):
+                if not has_high_cpu_load(run_dir, run_offsets):
                     log(f"RETRY_ALT el={int(el)}s no high CPU load -> tapping row center {cfg['run_alt']}")
                     send_ctrl(ctrl, session, "tap", x=cfg["run_alt"][0], y=cfg["run_alt"][1])
+                else:
+                    log(f"RUN_ACTIVE el={int(el)}s high CPU load confirmed; skipping RETRY_ALT")
                 retried_alt = True
             if el < min_wait:
                 if time.monotonic() - last_ping >= 15.0:
@@ -521,6 +538,16 @@ def run_gb6_mode(
             final_db.write_bytes((run_dir / "poll.db").read_bytes())
             log(f"{mode.upper()}_DONE_FINAL {ori} cpu={c} gpu={g}")
             return True, c, g, parse_latest_doc(final_db, mode)
+        # Preserve crash & app-data metadata before switching orientation on timeout
+        st_c, body_c = http_get(f"http://{ip}:17777/crashes", 10.0)
+        if st_c == 200 and body_c:
+            (run_dir / f"crashes_after_{mode}_{ori}.json").write_bytes(body_c)
+        meta_end = get_hist_meta(ip)
+        (run_dir / f"meta_after_{mode}_{ori}.json").write_text(
+            json.dumps({"ori": ori, "pre_meta": pre_meta, "end_meta": meta_end, "cpu": c, "gpu": g}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        log(f"MISS {mode}/{ori}: cpu={c} gpu={g} end_meta={meta_end} (saved crashes_after_{mode}_{ori}.json)")
     return False, pre_c, pre_g, None
 
 
