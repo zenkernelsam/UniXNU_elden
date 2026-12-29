@@ -103,7 +103,7 @@ static inline uint32_t elden_gpu_thermal_cap_level(struct elden_gpu_thermal_stat
 {
     uint32_t cap = top_level ? top_level : 1U;
     if (st && thermal_cap_enabled && gpu_mc != ELDEN_GPU_THERMAL_NONE) {
-        const int32_t t1 = (st->stage >= 1U) ? (88000 - ELDEN_GPU_THERMAL_HYST_MC) : 88000;
+        const int32_t t1 = (st->stage >= 1U) ? (85000 - ELDEN_GPU_THERMAL_HYST_MC) : 85000;
         const int32_t t2 = (st->stage >= 2U) ? (92000 - ELDEN_GPU_THERMAL_HYST_MC) : 92000;
         const int32_t t3 = (st->stage >= 3U) ? (96000 - ELDEN_GPU_THERMAL_HYST_MC) : 96000;
         if (gpu_mc >= t3) st->stage = 3U;
@@ -236,7 +236,7 @@ static inline struct elden_gpu_dcvs_decision elden_gpu_dcvs_decide(
 #define ELDEN_GPU_R3B_SOFT_DECI              950           /* 95.0 C Android tj_cfg soft ladder */
 #define ELDEN_GPU_R3B_COOL_DECI              900           /* 90.0 C cool release threshold */
 #define ELDEN_GPU_R3B_HARD_DECI              1000          /* 100.0 C raw hard exit -> cap=1 */
-#define ELDEN_GPU_R3B_HALT_DECI              1050          /* 105.0 C unconditional halt */
+#define ELDEN_GPU_R3B_HALT_DECI              1020          /* 102.0 C unconditional halt */
 #define ELDEN_GPU_R3B_SKIN25_ON_MC           25000
 #define ELDEN_GPU_R3B_SKIN25_OFF_MC          23000
 #define ELDEN_GPU_R3B_SKIN45_ON_MC           45000
@@ -279,7 +279,7 @@ struct elden_gpu_r3b_thermal_state {
     uint8_t entry_rounds; /* consecutive healthy rounds before ready */
     uint8_t ready;        /* 1 once >=2 healthy rounds below softDeci */
     uint8_t healthy;      /* 1 when GPU TSENS + lease are valid */
-    uint8_t halt;         /* 1 when raw >= 105.0 C (unconditional) */
+    uint8_t halt;         /* 1 when raw >= 102.0 C (unconditional) */
     uint8_t filter_valid;
     uint8_t skin25;
     uint8_t skin45;
