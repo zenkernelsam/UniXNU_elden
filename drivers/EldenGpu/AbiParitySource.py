@@ -1894,6 +1894,31 @@ def client_cpp(text):
 
 def hwinit_cpp(text):
     text = once(text,
+        '#include "AdrenoPM4.h"\n',
+        '#include "AdrenoPM4.h"\n'
+        '#if defined(KERNEL)\n'
+        'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int) __attribute__((weak_import));\n'
+        '#endif\n',
+        'hwinit_cpp PE_parse_boot_argn decl')
+    text = once(text,
+        '    if(!aperture(0) || !write(A830_RBBM_INTERFACE_HANG_INT_CNTL,0x40cfffff) ||\n',
+        '    if(!aperture(0))return fail(kIOReturnIOError);\n'
+        '#if defined(KERNEL)\n'
+        '    {\n'
+        '        /* Goal 14.2-Perf: opt-in single-variable A830 KGSL Noncontext overrides (default 0). */\n'
+        '        uint32_t wantUche=0u,wantTpl1=0u;\n'
+        '        if(&PE_parse_boot_argn) {\n'
+        '            (void)PE_parse_boot_argn("elden-gpu-uche",&wantUche,sizeof(wantUche));\n'
+        '            (void)PE_parse_boot_argn("elden-gpu-tpl1",&wantTpl1,sizeof(wantTpl1));\n'
+        '        }\n'
+        '        if(wantUche && !write(A830_UCHE_CACHE_WAYS,0x00080000u))return fail(kIOReturnIOError);\n'
+        '        if(wantTpl1 && (!write(A830_TPL1_DBG_ECO_CNTL,0x10100000u) ||\n'
+        '                        !write(A830_TPL1_DBG_ECO_CNTL1,0x00000724u)))return fail(kIOReturnIOError);\n'
+        '    }\n'
+        '#endif\n'
+        '    if(!write(A830_RBBM_INTERFACE_HANG_INT_CNTL,0x40cfffff) ||\n',
+        'hwinit_cpp opt-in UCHE_CACHE_WAYS and TPL1_DBG_ECO overrides')
+    text = once(text,
         'IOReturn NativeAdrenoA830HwInit::restoreList(uint8_t *out,size_t capacity,size_t *written)\n'
         '{\n'
         '    constexpr size_t ni=sizeof(NativeAdrenoA830Ifpc)/sizeof(uint32_t);\n'

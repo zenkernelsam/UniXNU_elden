@@ -131,6 +131,7 @@ static inline bool elden_iomfb_black_letterbox_ok(uint32_t update, uint32_t read
     return update == 0x80000001u && bg == 0xff000000u && ((ready & ~0x80000001u) == 0u);
 }
 
+
 /* G11-ROT-A / G12-DISP-SMMU: Verified 21H461 IOSurfaceID (+0x10) & SwapID helpers (0 raw pointers). */
 static inline uint32_t eldenSurfaceId21H461(OSObject *s) {
     if(!s || !s->metaCast("IOSurface"))return 0u;

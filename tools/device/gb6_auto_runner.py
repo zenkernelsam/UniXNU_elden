@@ -131,6 +131,12 @@ def parse_com13_log(log_path: pathlib.Path) -> dict:
         "gov_transient_skips": 0,
         "gov_confirmed": 0,
         "gov_sets": 0,
+        "gov_ts_max": [0, 0],
+        "gov_ts1_ge6": 0,
+        "gov_tc_max": 0,
+        "gov_pm_samples": [],
+        "gov_sc_hits": 0,
+        "gov_mc_hits": 0,
         "dcvs_votes": 0,
         "dcvs_max_opp": 0,
         "dcvs_last": None,
@@ -153,23 +159,41 @@ def parse_com13_log(log_path: pathlib.Path) -> dict:
             m = re.search(r"ips=([0-9.,]+)", line)
             if m:
                 summary["ip_detected"] = m.group(1).split(",")[0]
-        if "ELDEN_CPU_GOV mode=4" in line:
+        if "ELDEN_CPU_GOV mode=4" in line or "ELDEN_CPU_GOV m=4 " in line:
             summary["gov_lines"] += 1
-            if "phase=running" in line or "phase=end" in line:
+            if "phase=running" in line or "phase=end" in line or " m=4 running " in line or " m=4 end " in line:
                 summary["gov_last"] = line.strip()
-                mp = re.search(r"peak-khz=(\d+),(\d+)", line)
+                mp = re.search(r"(?:peak-khz|pk)=(\d+),(\d+)", line)
                 if mp:
                     summary["gov_peak_khz"] = [
                         max(summary["gov_peak_khz"][0], int(mp.group(1))),
                         max(summary["gov_peak_khz"][1], int(mp.group(2))),
                     ]
-                ms = re.search(r"sets=(\d+)\s+confirmed=(\d+)", line)
+                ms = re.search(r"(?:sets=(\d+)\s+confirmed=(\d+)|sc=(\d+)/(\d+))", line)
                 if ms:
-                    summary["gov_sets"] = int(ms.group(1))
-                    summary["gov_confirmed"] = int(ms.group(2))
-                mt = re.search(r"transient=(\d+)", line)
+                    summary["gov_sets"] = int(ms.group(1) or ms.group(3))
+                    summary["gov_confirmed"] = int(ms.group(2) or ms.group(4))
+                mt = re.search(r"(?:transient|e)=(\d+)", line)
                 if mt:
                     summary["gov_transient_skips"] = int(mt.group(1))
+                mts = re.search(r"\bts=(\d+),(\d+)", line)
+                if mts:
+                    t0, t1 = int(mts.group(1)), int(mts.group(2))
+                    summary["gov_ts_max"] = [max(summary["gov_ts_max"][0], t0), max(summary["gov_ts_max"][1], t1)]
+                    if t1 >= 6:
+                        summary["gov_ts1_ge6"] += 1
+                mtc = re.search(r"\btc=(-?\d+),(-?\d+),(-?\d+)", line)
+                if mtc:
+                    hi = max(int(mtc.group(1)), int(mtc.group(2)), int(mtc.group(3)))
+                    summary["gov_tc_max"] = max(summary["gov_tc_max"], hi)
+                mpm = re.search(r"\bpm=(\d+)", line)
+                if mpm and int(mpm.group(1)) > 0:
+                    summary["gov_pm_samples"].append(int(mpm.group(1)))
+            if "sc_hits=" in line:
+                msh = re.search(r"sc_hits=(\d+)\s+mc_hits=(\d+)", line)
+                if msh:
+                    summary["gov_sc_hits"] = int(msh.group(1))
+                    summary["gov_mc_hits"] = int(msh.group(2))
         if "ELDEN_GPU_DCVS_TUNE vote=" in line:
             summary["dcvs_votes"] += 1
             summary["dcvs_last"] = line.strip()
@@ -237,10 +261,14 @@ def format_report_md(label: str, db_info: dict, log_info: dict, session: str) ->
     else:
         lines.append("- **GPU Metal**: *(no GPU run found)*")
     lines.append("")
+    pm_info = f"pm={log_info.get('gov_pm_samples')[-6:]}" if log_info.get("gov_pm_samples") else "pm=quiet"
     lines.append(
         f"- **Telemetry**: `ELDEN_CPU_GOV` peak=`{log_info.get('gov_peak_khz')}` kHz, "
         f"sets/confirmed=`{log_info.get('gov_sets')}/{log_info.get('gov_confirmed')}`, "
-        f"transient=`{log_info.get('gov_transient_skips')}`, "
+        f"errors/transient=`{log_info.get('gov_transient_skips')}`, "
+        f"ts_max=`{log_info.get('gov_ts_max')}` ts1>=6=`{log_info.get('gov_ts1_ge6')}` "
+        f"tc_max=`{log_info.get('gov_tc_max')}C` {pm_info} "
+        f"sc/mc_hits=`{log_info.get('gov_sc_hits')}/{log_info.get('gov_mc_hits')}`, "
         f"DCVS votes=`{log_info.get('dcvs_votes')}` maxOPP=`{log_info.get('dcvs_max_opp')}`, "
         f"GPU_FAULT=`{log_info.get('gpu_faults')}`, SMMU_FAULT=`{log_info.get('smmu_faults')}`, "
         f"panics=`{log_info.get('panics')}`"
