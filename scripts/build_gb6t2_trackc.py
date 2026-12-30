@@ -376,8 +376,11 @@ def main():
         m = re.search(r'args\s*=\s*"([^"]+)"', toml_tmpl)
         assert m
         new_args_tmpl = m.group(1)
-        assert 'elden-audio=0' in new_args_tmpl and 'egds=2' in new_args_tmpl
-        assert 'efcc=1' not in new_args_tmpl and 'elden-dpu-panel-off=1' not in new_args_tmpl and 'elden-dpu-panel-off=2' not in new_args_tmpl
+        toks = new_args_tmpl.split()
+        assert 'elden-audio=0' in toks and 'egds=2' in toks
+        assert 'efcc=0' in toks and 'elden-dpu-panel-off=0' in toks
+        assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        assert 'elden-mmcx-off=1' not in toks
         ident = (
             ek_b + toml_tmpl.encode('utf-8')
             + files['EFI/UniXNU/Payloads/kernel.macho.adt']

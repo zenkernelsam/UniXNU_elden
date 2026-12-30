@@ -201,8 +201,15 @@ static Registry gRegistry;
 static IOLock  *gLock = nullptr;
 
 static inline void initKernelRegistry() {
-    if (!gLock) {
-        gLock = IOLockAlloc();
+    if (__atomic_load_n(&gLock, __ATOMIC_ACQUIRE) != nullptr) {
+        return;
+    }
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
     }
 }
 

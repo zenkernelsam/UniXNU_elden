@@ -1439,6 +1439,15 @@ static __attribute__((noinline)) bool tryDirectUbwcScanout(OSObject *surface,
 
     const uint32_t flagsIova = elden_dpu_smmu::slotIova(static_cast<uint32_t>(slot));
     const uint32_t pixelIova = flagsIova + static_cast<uint32_t>(pixelOffset);
+    if (rt.flipGuardOptIn && rt.flipVTotal != 0u) {
+        /* G2-DPU-04 parity: bounded <=200us avoid of [vt-24..vt-1, 0..7] latch hazard on UBWC path too. */
+        for (unsigned spin = 0u; spin < 10u; ++spin) {
+            const uint32_t line = rdMdp(rt, kIntf1Base + kIntfLineCount);
+            if (!lineInUnsafeWindow(line, rt.flipVTotal)) break;
+            if (spin == 0u) rt.flipGuardWaits++;
+            IODelay(20);
+        }
+    }
     programUbwcPipeRowsLocked(rt, flagsIova, flagsRowBytes);
     /* UBWC source-split pipes both point at the same compressed plane-0 base IOVA. */
     wrMdpGuarded(rt, kVig0Src0AddrOff, pixelIova);
