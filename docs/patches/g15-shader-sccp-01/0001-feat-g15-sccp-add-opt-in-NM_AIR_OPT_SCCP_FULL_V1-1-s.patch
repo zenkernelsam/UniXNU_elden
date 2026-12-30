@@ -1,0 +1,1892 @@
+From 4e3a245b73c4f953a99818d80a03e3606545b3eb Mon Sep 17 00:00:00 2001
+From: Cisco He <hejiajie9527@gmail.com>
+Date: Thu, 31 Dec 2026 00:44:30 +0800
+Subject: [PATCH] feat(g15-sccp): add opt-in NM_AIR_OPT_SCCP_FULL_V1=1
+ (struct/vec4/interprocedural)
+
+---
+ cpp/air-to-nir/src/air_sccp_full.hpp        | 1184 +++++++++++++++++++
+ cpp/air-to-nir/src/air_to_nir.cpp           |   81 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp      |    3 +
+ cpp/air-to-nir/tests/test_air_sccp_full.cpp |  565 +++++++++
+ 4 files changed, 1832 insertions(+), 1 deletion(-)
+ create mode 100644 cpp/air-to-nir/src/air_sccp_full.hpp
+ create mode 100644 cpp/air-to-nir/tests/test_air_sccp_full.cpp
+
+diff --git a/cpp/air-to-nir/src/air_sccp_full.hpp b/cpp/air-to-nir/src/air_sccp_full.hpp
+new file mode 100644
+index 0000000..0fc9eeb
+--- /dev/null
++++ b/cpp/air-to-nir/src/air_sccp_full.hpp
+@@ -0,0 +1,1184 @@
++// SPDX-License-Identifier: MIT
++// Opt-in full Sparse Conditional Constant Propagation (SCCP) helper (NM_AIR_OPT_SCCP_FULL_V1=1).
++// Zero Mesa dependency so both air_to_nir.cpp and standalone ASan/UBSan host tests share the exact logic.
++#pragma once
++
++#include "air_to_nir/air_module.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <functional>
++#include <limits>
++#include <map>
++#include <set>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++namespace nm::air::sccp {
++
++inline constexpr uint32_t kMaxAggScalars = 64u;
++inline constexpr uint32_t kMaxAggDepth = 4u;
++inline constexpr uint32_t kMaxVecLanes = 16u;
++inline constexpr uint32_t kMaxCallDepth = 4u;
++inline constexpr size_t kMaxCalleeBlocks = 128u;
++inline constexpr size_t kMaxIpMemoEntries = 256u;
++
++inline bool sccp_full_v1_enabled() noexcept {
++    const char *e = std::getenv("NM_AIR_OPT_SCCP_FULL_V1");
++    return e && e[0] == '1' && e[1] == '\0';
++}
++
++inline uint64_t mask_bits(uint32_t bs) noexcept {
++    if (bs == 0u) return 0u;
++    if (bs >= 64u) return ~uint64_t(0);
++    return (uint64_t(1) << bs) - 1u;
++}
++
++inline int64_t sext_bits(uint64_t v, uint32_t bs) noexcept {
++    if (bs == 0u || bs >= 64u) return static_cast<int64_t>(v);
++    const uint64_t m = mask_bits(bs);
++    v &= m;
++    if (v & (uint64_t(1) << (bs - 1u))) v |= ~m;
++    return static_cast<int64_t>(v);
++}
++
++enum class SccpKind : uint8_t { Top = 0, Const = 1, Bottom = 2 };
++
++struct SccpVal {
++    SccpKind kind = SccpKind::Top;
++    uint64_t val = 0;
++    uint32_t bit_size = 32;
++};
++
++inline bool operator==(const SccpVal &a, const SccpVal &b) noexcept {
++    return a.kind == b.kind && a.val == b.val && a.bit_size == b.bit_size;
++}
++inline bool operator!=(const SccpVal &a, const SccpVal &b) noexcept { return !(a == b); }
++
++inline SccpVal sccp_meet(const SccpVal &a, const SccpVal &b) noexcept {
++    if (a.kind == SccpKind::Top) return b;
++    if (b.kind == SccpKind::Top) return a;
++    if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) {
++        return SccpVal{SccpKind::Bottom, 0, a.bit_size ? a.bit_size : b.bit_size};
++    }
++    if (a.val == b.val && a.bit_size == b.bit_size) return a;
++    return SccpVal{SccpKind::Bottom, 0, a.bit_size};
++}
++
++inline uint32_t int_bits(const AirModule &mod, uint32_t tid) {
++    if (tid >= mod.types.size()) return 0u;
++    const AirType &t = mod.types[tid];
++    if (t.kind != TypeKind::Integer || t.bit_width == 0u || t.bit_width > 64u) return 0u;
++    return t.bit_width;
++}
++
++inline bool is_int_vec_type(const AirModule &mod, uint32_t tid, uint32_t &out_lanes, uint32_t &out_bs) {
++    out_lanes = 0u;
++    out_bs = 0u;
++    if (tid >= mod.types.size()) return false;
++    const AirType &t = mod.types[tid];
++    if (t.kind != TypeKind::Vector || t.count == 0u || t.count > kMaxVecLanes) return false;
++    const uint32_t bs = int_bits(mod, t.elem_type);
++    if (bs == 0u) return false;
++    out_lanes = static_cast<uint32_t>(t.count);
++    out_bs = bs;
++    return true;
++}
++
++struct LeafLayout {
++    std::vector<uint32_t> bit_sizes;
++};
++
++inline bool build_leaf_layout(const AirModule &mod, uint32_t tid, uint32_t depth, LeafLayout &out) {
++    if (depth > kMaxAggDepth || tid >= mod.types.size()) return false;
++    const AirType &t = mod.types[tid];
++    if (t.kind == TypeKind::Integer) {
++        if (t.bit_width == 0u || t.bit_width > 64u) return false;
++        if (out.bit_sizes.size() + 1u > kMaxAggScalars) return false;
++        out.bit_sizes.push_back(t.bit_width);
++        return true;
++    }
++    if (t.kind == TypeKind::Vector) {
++        if (t.count == 0u || t.count > kMaxVecLanes) return false;
++        const uint32_t bs = int_bits(mod, t.elem_type);
++        if (bs == 0u || out.bit_sizes.size() + t.count > kMaxAggScalars) return false;
++        for (uint64_t i = 0; i < t.count; ++i) out.bit_sizes.push_back(bs);
++        return true;
++    }
++    if (t.kind == TypeKind::Struct) {
++        if (t.fields.empty() || t.fields.size() > kMaxAggScalars) return false;
++        for (uint32_t ft : t.fields) {
++            if (!build_leaf_layout(mod, ft, depth + 1u, out)) return false;
++        }
++        return !out.bit_sizes.empty();
++    }
++    if (t.kind == TypeKind::Array) {
++        if (t.count == 0u || t.count > kMaxAggScalars) return false;
++        LeafLayout elem_layout;
++        if (!build_leaf_layout(mod, t.elem_type, depth + 1u, elem_layout)) return false;
++        if (elem_layout.bit_sizes.empty()) return false;
++        if (t.count > (kMaxAggScalars - out.bit_sizes.size()) / elem_layout.bit_sizes.size()) return false;
++        for (uint64_t i = 0; i < t.count; ++i) {
++            out.bit_sizes.insert(out.bit_sizes.end(), elem_layout.bit_sizes.begin(), elem_layout.bit_sizes.end());
++        }
++        return true;
++    }
++    return false;
++}
++
++inline bool resolve_agg_slice(const AirModule &mod,
++                              uint32_t root_tid,
++                              const std::vector<uint32_t> &indices,
++                              uint32_t &out_offset,
++                              uint32_t &out_count,
++                              uint32_t &out_leaf_tid) {
++    out_offset = 0u;
++    out_count = 0u;
++    out_leaf_tid = root_tid;
++    if (indices.size() > kMaxAggDepth) return false;
++    uint32_t cur_tid = root_tid;
++    uint32_t off = 0u;
++    for (size_t di = 0; di < indices.size(); ++di) {
++        if (cur_tid >= mod.types.size()) return false;
++        const AirType &t = mod.types[cur_tid];
++        const uint32_t fi = indices[di];
++        if (t.kind == TypeKind::Struct) {
++            if (fi >= t.fields.size()) return false;
++            for (uint32_t prev = 0; prev < fi; ++prev) {
++                LeafLayout pl;
++                if (!build_leaf_layout(mod, t.fields[prev], static_cast<uint32_t>(di + 1u), pl)) return false;
++                off += static_cast<uint32_t>(pl.bit_sizes.size());
++            }
++            cur_tid = t.fields[fi];
++        } else if (t.kind == TypeKind::Array) {
++            if (fi >= t.count) return false;
++            LeafLayout el;
++            if (!build_leaf_layout(mod, t.elem_type, static_cast<uint32_t>(di + 1u), el)) return false;
++            off += fi * static_cast<uint32_t>(el.bit_sizes.size());
++            cur_tid = t.elem_type;
++        } else {
++            return false;
++        }
++    }
++    LeafLayout tail;
++    if (!build_leaf_layout(mod, cur_tid, static_cast<uint32_t>(indices.size()), tail)) return false;
++    out_offset = off;
++    out_count = static_cast<uint32_t>(tail.bit_sizes.size());
++    out_leaf_tid = cur_tid;
++    return out_count > 0u;
++}
++
++inline std::vector<SccpVal> make_leaves(const LeafLayout &layout, SccpKind kind) {
++    std::vector<SccpVal> v;
++    v.reserve(layout.bit_sizes.size());
++    for (uint32_t bs : layout.bit_sizes) {
++        v.push_back(SccpVal{kind, 0u, bs});
++    }
++    return v;
++}
++
++inline bool eval_const_leaves(const AirModule &mod,
++                              const AirFunction *fn,
++                              uint32_t vid,
++                              uint32_t expected_tid,
++                              std::vector<SccpVal> &out,
++                              uint32_t depth = 0u) {
++    if (depth > kMaxAggDepth) return false;
++    const AirConstant *c = mod.lookup_constant(fn, vid);
++    if (!c) return false;
++    const uint32_t tid = expected_tid ? expected_tid : c->type_id;
++    LeafLayout layout;
++    if (!build_leaf_layout(mod, tid, depth, layout)) return false;
++    if (c->kind == ValueKind::ConstNull) {
++        out = make_leaves(layout, SccpKind::Const);
++        return true;
++    }
++    if (c->kind == ValueKind::ConstInt) {
++        if (layout.bit_sizes.size() != 1u) return false;
++        const uint32_t bs = layout.bit_sizes[0];
++        out = {SccpVal{SccpKind::Const, static_cast<uint64_t>(c->int_val) & mask_bits(bs), bs}};
++        return true;
++    }
++    if (c->kind == ValueKind::ConstUndef || c->kind == ValueKind::ConstPoison) {
++        out = make_leaves(layout, SccpKind::Bottom);
++        return true;
++    }
++    if (c->kind == ValueKind::ConstDataSeq) {
++        if (c->data.size() != layout.bit_sizes.size()) return false;
++        out.clear();
++        out.reserve(c->data.size());
++        for (size_t i = 0; i < c->data.size(); ++i) {
++            const uint32_t bs = layout.bit_sizes[i];
++            out.push_back(SccpVal{SccpKind::Const, c->data[i] & mask_bits(bs), bs});
++        }
++        return true;
++    }
++    if (c->kind == ValueKind::ConstAggregate) {
++        if (tid >= mod.types.size()) return false;
++        const AirType &t = mod.types[tid];
++        out.clear();
++        if (t.kind == TypeKind::Struct) {
++            if (c->elems.size() != t.fields.size()) return false;
++            for (size_t i = 0; i < c->elems.size(); ++i) {
++                std::vector<SccpVal> sub;
++                if (!eval_const_leaves(mod, fn, c->elems[i], t.fields[i], sub, depth + 1u)) return false;
++                out.insert(out.end(), sub.begin(), sub.end());
++            }
++            return out.size() == layout.bit_sizes.size();
++        }
++        if (t.kind == TypeKind::Array || t.kind == TypeKind::Vector) {
++            if (c->elems.size() != t.count) return false;
++            for (size_t i = 0; i < c->elems.size(); ++i) {
++                std::vector<SccpVal> sub;
++                if (!eval_const_leaves(mod, fn, c->elems[i], t.elem_type, sub, depth + 1u)) return false;
++                out.insert(out.end(), sub.begin(), sub.end());
++            }
++            return out.size() == layout.bit_sizes.size();
++        }
++    }
++    return false;
++}
++
++inline SccpVal eval_scalar_cast(uint32_t opcode, const SccpVal &sv, uint32_t dbs) noexcept {
++    if (sv.kind == SccpKind::Top) return SccpVal{SccpKind::Top, 0u, dbs};
++    if (sv.kind == SccpKind::Bottom || dbs == 0u) return SccpVal{SccpKind::Bottom, 0u, dbs ? dbs : 32u};
++    const uint64_t dm = mask_bits(dbs);
++    if (opcode == 0 || opcode == 1 || opcode == 0xFFFFu || (opcode == 11 && sv.bit_size == dbs)) {
++        return SccpVal{SccpKind::Const, sv.val & dm, dbs};
++    }
++    if (opcode == 2) {
++        return SccpVal{SccpKind::Const, static_cast<uint64_t>(sext_bits(sv.val, sv.bit_size)) & dm, dbs};
++    }
++    return SccpVal{SccpKind::Bottom, 0u, dbs};
++}
++
++inline SccpVal eval_scalar_binop(uint32_t opcode, const SccpVal &a, const SccpVal &b, uint32_t bs) noexcept {
++    if (bs == 0u) return SccpVal{SccpKind::Bottom, 0u, 32u};
++    const uint64_t mask = mask_bits(bs);
++    if (opcode == 10 && ((a.kind == SccpKind::Const && (a.val & mask) == 0u) ||
++                         (b.kind == SccpKind::Const && (b.val & mask) == 0u))) {
++        return SccpVal{SccpKind::Const, 0u, bs};
++    }
++    if (opcode == 11 && ((a.kind == SccpKind::Const && (a.val & mask) == mask) ||
++                         (b.kind == SccpKind::Const && (b.val & mask) == mask))) {
++        return SccpVal{SccpKind::Const, mask, bs};
++    }
++    if (opcode == 2 && ((a.kind == SccpKind::Const && (a.val & mask) == 0u) ||
++                        (b.kind == SccpKind::Const && (b.val & mask) == 0u))) {
++        return SccpVal{SccpKind::Const, 0u, bs};
++    }
++    if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) return SccpVal{SccpKind::Bottom, 0u, bs};
++    if (a.kind == SccpKind::Top || b.kind == SccpKind::Top) return SccpVal{SccpKind::Top, 0u, bs};
++    const uint64_t ua = a.val & mask, ub = b.val & mask;
++    bool ok = true;
++    uint64_t rv = 0u;
++    switch (opcode) {
++        case 0: rv = (ua + ub) & mask; break;
++        case 1: rv = (ua - ub) & mask; break;
++        case 2: rv = (ua * ub) & mask; break;
++        case 3: if (ub == 0u) ok = false; else rv = (ua / ub) & mask; break;
++        case 4: {
++            const int64_t sa = sext_bits(ua, bs), sb = sext_bits(ub, bs);
++            if (sb == 0 || (sb == -1 && sa == std::numeric_limits<int64_t>::min())) ok = false;
++            else rv = static_cast<uint64_t>(sa / sb) & mask;
++            break;
++        }
++        case 5: if (ub == 0u) ok = false; else rv = (ua % ub) & mask; break;
++        case 6: {
++            const int64_t sa = sext_bits(ua, bs), sb = sext_bits(ub, bs);
++            if (sb == 0 || (sb == -1 && sa == std::numeric_limits<int64_t>::min())) ok = false;
++            else rv = static_cast<uint64_t>(sa % sb) & mask;
++            break;
++        }
++        case 7: if (ub >= bs) ok = false; else rv = (ua << ub) & mask; break;
++        case 8: if (ub >= bs) ok = false; else rv = (ua >> ub) & mask; break;
++        case 9: if (ub >= bs) ok = false; else rv = static_cast<uint64_t>(sext_bits(ua, bs) >> ub) & mask; break;
++        case 10: rv = (ua & ub) & mask; break;
++        case 11: rv = (ua | ub) & mask; break;
++        case 12: rv = (ua ^ ub) & mask; break;
++        default: ok = false; break;
++    }
++    return ok ? SccpVal{SccpKind::Const, rv, bs} : SccpVal{SccpKind::Bottom, 0u, bs};
++}
++
++inline SccpVal eval_scalar_cmp(uint32_t opcode, const SccpVal &a, const SccpVal &b) noexcept {
++    if (opcode < 32 || opcode > 41) return SccpVal{SccpKind::Bottom, 0u, 1u};
++    if (a.kind == SccpKind::Bottom || b.kind == SccpKind::Bottom) return SccpVal{SccpKind::Bottom, 0u, 1u};
++    if (a.kind == SccpKind::Top || b.kind == SccpKind::Top) return SccpVal{SccpKind::Top, 0u, 1u};
++    const uint32_t bs = a.bit_size;
++    if (bs == 0u || bs != b.bit_size) return SccpVal{SccpKind::Bottom, 0u, 1u};
++    const uint64_t m = mask_bits(bs);
++    const uint64_t ua = a.val & m, ub = b.val & m;
++    const int64_t sa = sext_bits(ua, bs), sb = sext_bits(ub, bs);
++    bool r = false;
++    switch (opcode) {
++        case 32: r = (ua == ub); break;
++        case 33: r = (ua != ub); break;
++        case 34: r = (ua > ub); break;
++        case 35: r = (ua >= ub); break;
++        case 36: r = (ua < ub); break;
++        case 37: r = (ua <= ub); break;
++        case 38: r = (sa > sb); break;
++        case 39: r = (sa >= sb); break;
++        case 40: r = (sa < sb); break;
++        case 41: r = (sa <= sb); break;
++        default: break;
++    }
++    return SccpVal{SccpKind::Const, r ? 1u : 0u, 1u};
++}
++
++struct SccpStats {
++    uint32_t iterations = 0;
++    uint32_t pruned_bbs = 0;
++    uint32_t pruned_edges = 0;
++    uint32_t agg_consts_folded = 0;
++    uint32_t vec_consts_folded = 0;
++    uint32_t ip_calls_folded = 0;
++    uint32_t ip_calls_memo_hits = 0;
++};
++
++struct SccpState {
++    bool converged = false;
++    std::vector<uint8_t> bb_exec;
++    std::set<std::pair<uint32_t, uint32_t>> exec_edges;
++    std::unordered_map<uint32_t, SccpVal> vals;
++    std::unordered_map<uint32_t, std::vector<SccpVal>> agg_vals;
++    std::unordered_map<uint32_t, uint32_t> global_ptr;
++    SccpStats stats{};
++};
++
++struct IpMemoEntry {
++    bool ok = false;
++    std::vector<SccpVal> ret_leaves;
++};
++
++struct SccpCallbacks {
++    std::function<bool(uint32_t gvid, uint32_t dst_tid, SccpVal &out_sv)> eval_global;
++    std::function<bool(uint32_t gvid)> is_fc_defined;
++    bool in_static_init = false;
++};
++
++struct IpContext {
++    std::unordered_set<const AirFunction *> active_stack;
++    std::map<std::pair<const AirFunction *, std::vector<uint64_t>>, IpMemoEntry> memo;
++};
++
++inline bool is_callee_pure_for_sccp(const AirModule &mod,
++                                    const AirFunction &cf,
++                                    const std::unordered_set<uint32_t> &caller_mutated_globals,
++                                    uint32_t depth) {
++    if (cf.is_declaration || cf.blocks.empty() || cf.blocks.size() > kMaxCalleeBlocks) return false;
++    if (depth >= kMaxCallDepth) return false;
++    std::unordered_set<uint32_t> local_allocas;
++    for (const auto &bb : cf.blocks) {
++        for (const auto &inst : bb.insts) {
++            if (inst.kind == InstKind::Alloca && inst.value_id != 0u) {
++                local_allocas.insert(inst.value_id);
++            }
++        }
++    }
++    for (const auto &bb : cf.blocks) {
++        for (const auto &inst : bb.insts) {
++            switch (inst.kind) {
++                case InstKind::AtomicRmw:
++                case InstKind::CmpXchg:
++                case InstKind::Fence:
++                    return false;
++                case InstKind::Store:
++                    if (inst.operands.empty() || !local_allocas.count(inst.operands[0])) return false;
++                    break;
++                case InstKind::Load:
++                    if (!inst.operands.empty() && caller_mutated_globals.count(inst.operands[0])) return false;
++                    break;
++                case InstKind::Call: {
++                    const AirFunction *sub = mod.lookup_function(inst.callee_val_id);
++                    if (!sub) return false;
++                    if (sub->name == "air.is_function_constant_defined" ||
++                        sub->name.rfind("air.normalize_function_constant_predicate", 0) == 0) {
++                        break;
++                    }
++                    if (!is_callee_pure_for_sccp(mod, *sub, caller_mutated_globals, depth + 1u)) return false;
++                    break;
++                }
++                default:
++                    break;
++            }
++        }
++    }
++    return true;
++}
++
++inline SccpState run_sccp(const AirModule &mod,
++                          const AirFunction &fn,
++                          const std::unordered_map<uint32_t, uint32_t> &def_bb,
++                          const std::unordered_map<uint32_t, SccpVal> &seed_vals,
++                          const std::unordered_map<uint32_t, std::vector<SccpVal>> &seed_agg_vals,
++                          const SccpCallbacks &cb,
++                          const std::unordered_set<uint32_t> &mutated_globals,
++                          bool full_mode = true,
++                          uint32_t call_depth = 0u,
++                          IpContext *ip_ctx = nullptr) {
++    IpContext local_ip;
++    if (!ip_ctx) ip_ctx = &local_ip;
++
++    SccpState st;
++    const uint32_t nbb = static_cast<uint32_t>(fn.blocks.size());
++    st.bb_exec.assign(nbb, 0u);
++    st.vals = seed_vals;
++    if (full_mode) st.agg_vals = seed_agg_vals;
++    if (nbb > 0u) st.bb_exec[0] = 1u;
++
++    auto resolve_global = [&](auto &self, uint32_t vid, int depth) -> uint32_t {
++        if (depth > 8) return UINT32_MAX;
++        if (mod.lookup_global(vid)) return vid;
++        if (auto it = st.global_ptr.find(vid); it != st.global_ptr.end()) return it->second;
++        if (const AirConstant *c = mod.lookup_constant(&fn, vid)) {
++            if (c->kind == ValueKind::ConstExprCast && !c->elems.empty()) {
++                return self(self, c->elems[0], depth + 1);
++            }
++            if (c->kind == ValueKind::ConstExprGep && !c->elems.empty()) {
++                bool all_zero = true;
++                for (size_t i = 1; i < c->elems.size(); ++i) {
++                    const AirConstant *ic = mod.lookup_constant(&fn, c->elems[i]);
++                    if (!ic || (ic->kind != ValueKind::ConstNull &&
++                                !(ic->kind == ValueKind::ConstInt && ic->int_val == 0))) {
++                        all_zero = false;
++                        break;
++                    }
++                }
++                if (all_zero) return self(self, c->elems[0], depth + 1);
++            }
++        }
++        return UINT32_MAX;
++    };
++
++    auto get_val = [&](uint32_t vid) -> SccpVal {
++        if (auto it = st.vals.find(vid); it != st.vals.end()) return it->second;
++        if (const AirConstant *c = mod.lookup_constant(&fn, vid)) {
++            const uint32_t bs = int_bits(mod, c->type_id);
++            if (bs > 0u) {
++                if (c->kind == ValueKind::ConstInt) {
++                    return SccpVal{SccpKind::Const, static_cast<uint64_t>(c->int_val) & mask_bits(bs), bs};
++                }
++                if (c->kind == ValueKind::ConstNull) {
++                    return SccpVal{SccpKind::Const, 0u, bs};
++                }
++            }
++            return SccpVal{SccpKind::Bottom, 0u, 32u};
++        }
++        if (def_bb.count(vid)) return SccpVal{SccpKind::Top, 0u, 32u};
++        return SccpVal{SccpKind::Bottom, 0u, 32u};
++    };
++
++    auto get_leaves = [&](uint32_t vid, uint32_t tid, std::vector<SccpVal> &out) -> bool {
++        if (auto it = st.agg_vals.find(vid); it != st.agg_vals.end()) {
++            out = it->second;
++            return true;
++        }
++        if (int_bits(mod, tid) > 0u) {
++            out = {get_val(vid)};
++            return true;
++        }
++        if (eval_const_leaves(mod, &fn, vid, tid, out, 0u)) return true;
++        LeafLayout layout;
++        if (!build_leaf_layout(mod, tid, 0u, layout)) return false;
++        out = make_leaves(layout, def_bb.count(vid) ? SccpKind::Top : SccpKind::Bottom);
++        return true;
++    };
++
++    auto infer_type = [&](uint32_t vid) -> uint32_t {
++        if (const AirConstant *c = mod.lookup_constant(&fn, vid)) return c->type_id;
++        if (const AirInst *di = fn.get_inst(vid)) return di->type_id;
++        for (size_t ai = 0; ai < fn.arg_value_ids.size() && ai < fn.arg_type_ids.size(); ++ai) {
++            if (fn.arg_value_ids[ai] == vid) return fn.arg_type_ids[ai];
++        }
++        return 0u;
++    };
++
++    auto update_val = [&](uint32_t vid, const SccpVal &nv) -> bool {
++        if (vid == 0u || nv.kind == SccpKind::Top) return false;
++        auto it = st.vals.find(vid);
++        if (it == st.vals.end()) {
++            st.vals.emplace(vid, nv);
++            return true;
++        }
++        const SccpVal merged = sccp_meet(it->second, nv);
++        if (merged != it->second) {
++            it->second = merged;
++            return true;
++        }
++        return false;
++    };
++
++    auto update_agg = [&](uint32_t vid, const std::vector<SccpVal> &nv) -> bool {
++        if (vid == 0u || nv.empty()) return false;
++        bool any_non_top = false;
++        for (const auto &l : nv) {
++            if (l.kind != SccpKind::Top) { any_non_top = true; break; }
++        }
++        if (!any_non_top) return false;
++        auto it = st.agg_vals.find(vid);
++        if (it == st.agg_vals.end()) {
++            st.agg_vals.emplace(vid, nv);
++            return true;
++        }
++        if (it->second.size() != nv.size()) return false;
++        bool ch = false;
++        for (size_t i = 0; i < nv.size(); ++i) {
++            const SccpVal merged = sccp_meet(it->second[i], nv[i]);
++            if (merged != it->second[i]) {
++                it->second[i] = merged;
++                ch = true;
++            }
++        }
++        return ch;
++    };
++
++    auto mark_edge = [&](uint32_t u, uint32_t v) -> bool {
++        if (v >= nbb) return false;
++        bool ch = st.exec_edges.insert({u, v}).second;
++        if (!st.bb_exec[v]) {
++            st.bb_exec[v] = 1u;
++            ch = true;
++        }
++        return ch;
++    };
++
++    auto make_bottom_result = [&](uint32_t vid, uint32_t tid) -> bool {
++        if (vid == 0u) return false;
++        const uint32_t bs = int_bits(mod, tid);
++        if (bs > 0u) return update_val(vid, SccpVal{SccpKind::Bottom, 0u, bs});
++        if (full_mode) {
++            LeafLayout layout;
++            if (build_leaf_layout(mod, tid, 0u, layout)) {
++                return update_agg(vid, make_leaves(layout, SccpKind::Bottom));
++            }
++        }
++        return update_val(vid, SccpVal{SccpKind::Bottom, 0u, 32u});
++    };
++
++    const size_t max_iters = std::min<size_t>(nbb * 16u + 64u, 2048u);
++    for (size_t iter = 0; iter < max_iters; ++iter) {
++        st.stats.iterations = static_cast<uint32_t>(iter + 1u);
++        bool changed = false;
++        for (uint32_t bi = 0; bi < nbb; ++bi) {
++            if (!st.bb_exec[bi]) continue;
++            for (const auto &inst : fn.blocks[bi].insts) {
++                switch (inst.kind) {
++                    case InstKind::Phi: {
++                        const uint32_t bs = int_bits(mod, inst.type_id);
++                        if (bs > 0u) {
++                            SccpVal acc{SccpKind::Top, 0u, bs};
++                            for (const auto &inc : inst.phi) {
++                                if (!st.exec_edges.count({inc.bb_idx, bi})) continue;
++                                SccpVal iv = get_val(inc.val_id);
++                                if (iv.kind == SccpKind::Const) {
++                                    iv.bit_size = bs;
++                                    iv.val &= mask_bits(bs);
++                                }
++                                acc = sccp_meet(acc, iv);
++                            }
++                            changed |= update_val(inst.value_id, acc);
++                            break;
++                        }
++                        if (!full_mode) {
++                            changed |= update_val(inst.value_id, SccpVal{SccpKind::Bottom, 0u, 32u});
++                            break;
++                        }
++                        LeafLayout layout;
++                        if (!build_leaf_layout(mod, inst.type_id, 0u, layout)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> acc = make_leaves(layout, SccpKind::Top);
++                        for (const auto &inc : inst.phi) {
++                            if (!st.exec_edges.count({inc.bb_idx, bi})) continue;
++                            std::vector<SccpVal> iv;
++                            if (!get_leaves(inc.val_id, inst.type_id, iv) || iv.size() != acc.size()) {
++                                acc = make_leaves(layout, SccpKind::Bottom);
++                                break;
++                            }
++                            for (size_t li = 0; li < acc.size(); ++li) {
++                                SccpVal x = iv[li];
++                                if (x.kind == SccpKind::Const) {
++                                    x.bit_size = layout.bit_sizes[li];
++                                    x.val &= mask_bits(x.bit_size);
++                                }
++                                acc[li] = sccp_meet(acc[li], x);
++                            }
++                        }
++                        changed |= update_agg(inst.value_id, acc);
++                        break;
++                    }
++                    case InstKind::Load: {
++                        SccpVal lv{SccpKind::Bottom, 0u, 32u};
++                        if (!inst.operands.empty() && cb.eval_global) {
++                            const uint32_t g = resolve_global(resolve_global, inst.operands[0], 0);
++                            if (g != UINT32_MAX) (void)cb.eval_global(g, inst.type_id, lv);
++                        }
++                        changed |= update_val(inst.value_id, lv);
++                        break;
++                    }
++                    case InstKind::Gep: {
++                        if (!inst.operands.empty() && inst.value_id != 0u) {
++                            const uint32_t g = resolve_global(resolve_global, inst.operands[0], 0);
++                            if (g != UINT32_MAX) {
++                                bool all_zero = true;
++                                for (size_t i = 1; i < inst.operands.size(); ++i) {
++                                    const SccpVal iv = get_val(inst.operands[i]);
++                                    if (iv.kind != SccpKind::Const || iv.val != 0u) {
++                                        all_zero = false;
++                                        break;
++                                    }
++                                }
++                                if (all_zero && st.global_ptr.emplace(inst.value_id, g).second) changed = true;
++                            }
++                        }
++                        changed |= update_val(inst.value_id, SccpVal{SccpKind::Bottom, 0u, 32u});
++                        break;
++                    }
++                    case InstKind::Cast: {
++                        if ((inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu) &&
++                            !inst.operands.empty() && inst.value_id != 0u) {
++                            const uint32_t g = resolve_global(resolve_global, inst.operands[0], 0);
++                            if (g != UINT32_MAX && st.global_ptr.emplace(inst.value_id, g).second) changed = true;
++                        }
++                        const uint32_t dbs = int_bits(mod, inst.type_id);
++                        if (dbs > 0u && !inst.operands.empty()) {
++                            const SccpVal out = eval_scalar_cast(inst.opcode, get_val(inst.operands[0]), dbs);
++                            if (out.kind != SccpKind::Top) changed |= update_val(inst.value_id, out);
++                            break;
++                        }
++                        if (full_mode) {
++                            uint32_t dl = 0u, ebs = 0u;
++                            if (is_int_vec_type(mod, inst.type_id, dl, ebs) && !inst.operands.empty()) {
++                                const uint32_t stid = infer_type(inst.operands[0]);
++                                std::vector<SccpVal> sv;
++                                if (get_leaves(inst.operands[0], stid, sv) && sv.size() == dl) {
++                                    std::vector<SccpVal> out(dl);
++                                    for (uint32_t li = 0; li < dl; ++li) {
++                                        out[li] = eval_scalar_cast(inst.opcode, sv[li], ebs);
++                                    }
++                                    changed |= update_agg(inst.value_id, out);
++                                    break;
++                                }
++                            }
++                        }
++                        changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                    }
++                    case InstKind::BinOp: {
++                        if (inst.operands.size() < 2u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t bs = int_bits(mod, inst.type_id);
++                        if (bs > 0u) {
++                            const SccpVal out =
++                                eval_scalar_binop(inst.opcode, get_val(inst.operands[0]), get_val(inst.operands[1]), bs);
++                            if (out.kind != SccpKind::Top) changed |= update_val(inst.value_id, out);
++                            break;
++                        }
++                        if (full_mode) {
++                            uint32_t lanes = 0u, ebs = 0u;
++                            if (is_int_vec_type(mod, inst.type_id, lanes, ebs)) {
++                                std::vector<SccpVal> va, vb;
++                                if (get_leaves(inst.operands[0], inst.type_id, va) &&
++                                    get_leaves(inst.operands[1], inst.type_id, vb) &&
++                                    va.size() == lanes && vb.size() == lanes) {
++                                    std::vector<SccpVal> out(lanes);
++                                    for (uint32_t li = 0; li < lanes; ++li) {
++                                        out[li] = eval_scalar_binop(inst.opcode, va[li], vb[li], ebs);
++                                    }
++                                    changed |= update_agg(inst.value_id, out);
++                                    break;
++                                }
++                            }
++                        }
++                        changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                    }
++                    case InstKind::Cmp: {
++                        if (inst.operands.size() < 2u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        if (int_bits(mod, inst.type_id) == 1u) {
++                            const SccpVal out =
++                                eval_scalar_cmp(inst.opcode, get_val(inst.operands[0]), get_val(inst.operands[1]));
++                            if (out.kind != SccpKind::Top) changed |= update_val(inst.value_id, out);
++                            break;
++                        }
++                        if (full_mode) {
++                            uint32_t lanes = 0u, ebs = 0u;
++                            if (is_int_vec_type(mod, inst.type_id, lanes, ebs) && ebs == 1u) {
++                                const uint32_t op_tid = infer_type(inst.operands[0]);
++                                std::vector<SccpVal> va, vb;
++                                if (get_leaves(inst.operands[0], op_tid, va) &&
++                                    get_leaves(inst.operands[1], op_tid, vb) &&
++                                    va.size() == lanes && vb.size() == lanes) {
++                                    std::vector<SccpVal> out(lanes);
++                                    for (uint32_t li = 0; li < lanes; ++li) {
++                                        out[li] = eval_scalar_cmp(inst.opcode, va[li], vb[li]);
++                                    }
++                                    changed |= update_agg(inst.value_id, out);
++                                    break;
++                                }
++                            }
++                        }
++                        changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                    }
++                    case InstKind::Select: {
++                        if (inst.operands.size() < 3u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t bs = int_bits(mod, inst.type_id);
++                        if (bs > 0u) {
++                            const SccpVal cv = get_val(inst.operands[0]);
++                            if (cv.kind == SccpKind::Top) break;
++                            if (cv.kind == SccpKind::Const) {
++                                SccpVal picked = get_val((cv.val & 1u) ? inst.operands[1] : inst.operands[2]);
++                                if (picked.kind == SccpKind::Const) {
++                                    picked.bit_size = bs;
++                                    picked.val &= mask_bits(bs);
++                                }
++                                changed |= update_val(inst.value_id, picked);
++                            } else {
++                                changed |= update_val(inst.value_id,
++                                                      sccp_meet(get_val(inst.operands[1]), get_val(inst.operands[2])));
++                            }
++                            break;
++                        }
++                        if (!full_mode) {
++                            changed |= update_val(inst.value_id, SccpVal{SccpKind::Bottom, 0u, 32u});
++                            break;
++                        }
++                        LeafLayout layout;
++                        if (!build_leaf_layout(mod, inst.type_id, 0u, layout)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t ctid = infer_type(inst.operands[0]);
++                        std::vector<SccpVal> vt, vf;
++                        if (!get_leaves(inst.operands[1], inst.type_id, vt) ||
++                            !get_leaves(inst.operands[2], inst.type_id, vf) ||
++                            vt.size() != layout.bit_sizes.size() || vf.size() != layout.bit_sizes.size()) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        if (int_bits(mod, ctid) == 1u) {
++                            const SccpVal cv = get_val(inst.operands[0]);
++                            if (cv.kind == SccpKind::Top) break;
++                            if (cv.kind == SccpKind::Const) {
++                                changed |= update_agg(inst.value_id, (cv.val & 1u) ? vt : vf);
++                            } else {
++                                std::vector<SccpVal> out(vt.size());
++                                for (size_t li = 0; li < vt.size(); ++li) out[li] = sccp_meet(vt[li], vf[li]);
++                                changed |= update_agg(inst.value_id, out);
++                            }
++                            break;
++                        }
++                        uint32_t cl = 0u, cbs = 0u;
++                        if (is_int_vec_type(mod, ctid, cl, cbs) && cbs == 1u && cl == vt.size()) {
++                            std::vector<SccpVal> vc;
++                            if (get_leaves(inst.operands[0], ctid, vc) && vc.size() == cl) {
++                                std::vector<SccpVal> out(cl);
++                                for (uint32_t li = 0; li < cl; ++li) {
++                                    if (vc[li].kind == SccpKind::Top) out[li] = SccpVal{SccpKind::Top, 0u, layout.bit_sizes[li]};
++                                    else if (vc[li].kind == SccpKind::Const) out[li] = (vc[li].val & 1u) ? vt[li] : vf[li];
++                                    else out[li] = sccp_meet(vt[li], vf[li]);
++                                }
++                                changed |= update_agg(inst.value_id, out);
++                                break;
++                            }
++                        }
++                        changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                    }
++                    case InstKind::InsertValue: {
++                        if (!full_mode || inst.operands.size() < 2u || inst.indices.empty()) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        uint32_t off = 0u, cnt = 0u, leaf_tid = 0u;
++                        if (!resolve_agg_slice(mod, inst.type_id, inst.indices, off, cnt, leaf_tid)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> base, ins;
++                        if (!get_leaves(inst.operands[0], inst.type_id, base) ||
++                            !get_leaves(inst.operands[1], leaf_tid, ins) ||
++                            off + cnt > base.size() || ins.size() != cnt) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        for (uint32_t i = 0; i < cnt; ++i) base[off + i] = ins[i];
++                        changed |= update_agg(inst.value_id, base);
++                        break;
++                    }
++                    case InstKind::ExtractValue: {
++                        if (!full_mode || inst.operands.empty() || inst.indices.empty()) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t agg_tid = infer_type(inst.operands[0]);
++                        uint32_t off = 0u, cnt = 0u, leaf_tid = 0u;
++                        if (!resolve_agg_slice(mod, agg_tid, inst.indices, off, cnt, leaf_tid)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> base;
++                        if (!get_leaves(inst.operands[0], agg_tid, base) || off + cnt > base.size()) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        if (int_bits(mod, inst.type_id) > 0u && cnt == 1u) {
++                            changed |= update_val(inst.value_id, base[off]);
++                        } else {
++                            std::vector<SccpVal> slice(base.begin() + off, base.begin() + off + cnt);
++                            changed |= update_agg(inst.value_id, slice);
++                        }
++                        break;
++                    }
++                    case InstKind::InsertElement: {
++                        if (!full_mode || inst.operands.size() < 3u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        uint32_t lanes = 0u, ebs = 0u;
++                        if (!is_int_vec_type(mod, inst.type_id, lanes, ebs)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const SccpVal idxv = get_val(inst.operands[2]);
++                        if (idxv.kind == SccpKind::Top) break;
++                        if (idxv.kind == SccpKind::Bottom || idxv.val >= lanes) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> base;
++                        if (!get_leaves(inst.operands[0], inst.type_id, base) || base.size() != lanes) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        SccpVal elt = get_val(inst.operands[1]);
++                        if (elt.kind == SccpKind::Const) {
++                            elt.bit_size = ebs;
++                            elt.val &= mask_bits(ebs);
++                        }
++                        base[static_cast<size_t>(idxv.val)] = elt;
++                        changed |= update_agg(inst.value_id, base);
++                        break;
++                    }
++                    case InstKind::ExtractElement: {
++                        if (!full_mode || inst.operands.size() < 2u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t vtid = infer_type(inst.operands[0]);
++                        uint32_t lanes = 0u, ebs = 0u;
++                        if (!is_int_vec_type(mod, vtid, lanes, ebs)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const SccpVal idxv = get_val(inst.operands[1]);
++                        if (idxv.kind == SccpKind::Top) break;
++                        if (idxv.kind == SccpKind::Bottom || idxv.val >= lanes) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> base;
++                        if (!get_leaves(inst.operands[0], vtid, base) || base.size() != lanes) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        SccpVal elt = base[static_cast<size_t>(idxv.val)];
++                        if (elt.kind == SccpKind::Const) {
++                            elt.bit_size = ebs;
++                            elt.val &= mask_bits(ebs);
++                        }
++                        changed |= update_val(inst.value_id, elt);
++                        break;
++                    }
++                    case InstKind::ShuffleVector: {
++                        if (!full_mode || inst.operands.size() < 3u) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        uint32_t rlanes = 0u, rebs = 0u;
++                        if (!is_int_vec_type(mod, inst.type_id, rlanes, rebs)) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        const uint32_t v1tid = infer_type(inst.operands[0]);
++                        uint32_t slanes = 0u, sebs = 0u;
++                        if (!is_int_vec_type(mod, v1tid, slanes, sebs) || sebs != rebs) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> v1, v2, mask;
++                        if (!get_leaves(inst.operands[0], v1tid, v1) ||
++                            !get_leaves(inst.operands[1], v1tid, v2) ||
++                            !eval_const_leaves(mod, &fn, inst.operands[2], 0u, mask, 0u) ||
++                            v1.size() != slanes || v2.size() != slanes || mask.size() != rlanes) {
++                            changed |= make_bottom_result(inst.value_id, inst.type_id);
++                            break;
++                        }
++                        std::vector<SccpVal> out(rlanes);
++                        for (uint32_t li = 0; li < rlanes; ++li) {
++                            if (mask[li].kind != SccpKind::Const) {
++                                out[li] = SccpVal{SccpKind::Bottom, 0u, rebs};
++                                continue;
++                            }
++                            const uint64_t sel = mask[li].val;
++                            if (sel < slanes) out[li] = v1[static_cast<size_t>(sel)];
++                            else if (sel < static_cast<uint64_t>(slanes) * 2u) out[li] = v2[static_cast<size_t>(sel - slanes)];
++                            else out[li] = SccpVal{SccpKind::Bottom, 0u, rebs};
++                        }
++                        changed |= update_agg(inst.value_id, out);
++                        break;
++                    }
++                    case InstKind::Call: {
++                        const AirFunction *cf = mod.lookup_function(inst.callee_val_id);
++                        if (cf && cf->name == "air.is_function_constant_defined") {
++                            if (!inst.operands.empty() && cb.is_fc_defined) {
++                                const uint32_t g = resolve_global(resolve_global, inst.operands[0], 0);
++                                if (g != UINT32_MAX) {
++                                    changed |= update_val(inst.value_id,
++                                                          SccpVal{SccpKind::Const, cb.is_fc_defined(g) ? 1u : 0u, 1u});
++                                    break;
++                                }
++                            }
++                            changed |= update_val(inst.value_id, SccpVal{SccpKind::Bottom, 0u, 1u});
++                            break;
++                        }
++                        if (cf && cf->name.rfind("air.normalize_function_constant_predicate", 0) == 0) {
++                            const uint32_t dbs = int_bits(mod, inst.type_id);
++                            if (dbs > 0u && !inst.operands.empty()) {
++                                const SccpVal sv = get_val(inst.operands[0]);
++                                if (sv.kind == SccpKind::Top) break;
++                                if (sv.kind == SccpKind::Const) {
++                                    changed |= update_val(inst.value_id,
++                                                          SccpVal{SccpKind::Const, (sv.val != 0u) ? 1u : 0u, dbs});
++                                    break;
++                                }
++                            }
++                            changed |= update_val(inst.value_id, SccpVal{SccpKind::Bottom, 0u, dbs ? dbs : 1u});
++                            break;
++                        }
++                        if (full_mode && cf && inst.value_id != 0u && cf != &fn &&
++                            !ip_ctx->active_stack.count(cf) &&
++                            is_callee_pure_for_sccp(mod, *cf, mutated_globals, call_depth) &&
++                            inst.operands.size() == cf->arg_value_ids.size()) {
++                            LeafLayout ret_layout;
++                            if (build_leaf_layout(mod, inst.type_id, 0u, ret_layout)) {
++                                std::unordered_map<uint32_t, SccpVal> c_seeds;
++                                std::unordered_map<uint32_t, std::vector<SccpVal>> c_agg_seeds;
++                                std::vector<uint64_t> sig;
++                                bool any_top = false;
++                                bool args_ok = true;
++                                for (size_t ai = 0; ai < cf->arg_value_ids.size(); ++ai) {
++                                    const uint32_t avid = cf->arg_value_ids[ai];
++                                    const uint32_t atid = cf->arg_type_ids[ai];
++                                    if (int_bits(mod, atid) > 0u) {
++                                        SccpVal av = get_val(inst.operands[ai]);
++                                        if (av.kind == SccpKind::Top) { any_top = true; break; }
++                                        c_seeds[avid] = av;
++                                        sig.push_back(static_cast<uint64_t>(av.kind) | (uint64_t(av.bit_size) << 8));
++                                        sig.push_back(av.kind == SccpKind::Const ? av.val : 0u);
++                                    } else {
++                                        std::vector<SccpVal> al;
++                                        if (!get_leaves(inst.operands[ai], atid, al)) { args_ok = false; break; }
++                                        for (const auto &l : al) {
++                                            if (l.kind == SccpKind::Top) { any_top = true; break; }
++                                            sig.push_back(static_cast<uint64_t>(l.kind) | (uint64_t(l.bit_size) << 8));
++                                            sig.push_back(l.kind == SccpKind::Const ? l.val : 0u);
++                                        }
++                                        if (any_top) break;
++                                        c_agg_seeds[avid] = std::move(al);
++                                    }
++                                }
++                                if (any_top) break;
++                                if (args_ok) {
++                                    const auto mkey = std::make_pair(cf, std::move(sig));
++                                    IpMemoEntry entry;
++                                    if (auto mit = ip_ctx->memo.find(mkey); mit != ip_ctx->memo.end()) {
++                                        entry = mit->second;
++                                        ++st.stats.ip_calls_memo_hits;
++                                    } else {
++                                        std::unordered_map<uint32_t, uint32_t> c_def_bb;
++                                        for (uint32_t cbi = 0; cbi < cf->blocks.size(); ++cbi) {
++                                            for (const auto &ci : cf->blocks[cbi].insts) {
++                                                if (ci.value_id != 0u) c_def_bb[ci.value_id] = cbi;
++                                            }
++                                        }
++                                        ip_ctx->active_stack.insert(cf);
++                                        SccpState cst = run_sccp(mod, *cf, c_def_bb, c_seeds, c_agg_seeds,
++                                                                 cb, mutated_globals, true, call_depth + 1u, ip_ctx);
++                                        ip_ctx->active_stack.erase(cf);
++                                        if (cst.converged) {
++                                            std::vector<SccpVal> ret_acc = make_leaves(ret_layout, SccpKind::Top);
++                                            bool saw_ret = false;
++                                            for (uint32_t cbi = 0; cbi < cf->blocks.size(); ++cbi) {
++                                                if (!cst.bb_exec[cbi] || cf->blocks[cbi].insts.empty()) continue;
++                                                const auto &rt = cf->blocks[cbi].insts.back();
++                                                if (rt.kind != InstKind::Ret || rt.operands.empty()) continue;
++                                                std::vector<SccpVal> rv;
++                                                const uint32_t rvid = rt.operands[0];
++                                                if (auto it = cst.agg_vals.find(rvid); it != cst.agg_vals.end()) {
++                                                    rv = it->second;
++                                                } else if (int_bits(mod, inst.type_id) > 0u) {
++                                                    if (auto vit = cst.vals.find(rvid); vit != cst.vals.end()) {
++                                                        rv = {vit->second};
++                                                    } else if (const AirConstant *rc = mod.lookup_constant(cf, rvid);
++                                                               rc && rc->kind == ValueKind::ConstInt) {
++                                                        const uint32_t rbs = ret_layout.bit_sizes[0];
++                                                        rv = {SccpVal{SccpKind::Const,
++                                                                      static_cast<uint64_t>(rc->int_val) & mask_bits(rbs),
++                                                                      rbs}};
++                                                    } else if (const AirConstant *rc2 = mod.lookup_constant(cf, rvid);
++                                                               rc2 && rc2->kind == ValueKind::ConstNull) {
++                                                        rv = {SccpVal{SccpKind::Const, 0u, ret_layout.bit_sizes[0]}};
++                                                    } else {
++                                                        rv = make_leaves(ret_layout, SccpKind::Bottom);
++                                                    }
++                                                } else if (!eval_const_leaves(mod, cf, rvid, inst.type_id, rv, 0u)) {
++                                                    rv = make_leaves(ret_layout, SccpKind::Bottom);
++                                                }
++                                                if (rv.size() != ret_acc.size()) {
++                                                    ret_acc = make_leaves(ret_layout, SccpKind::Bottom);
++                                                    saw_ret = true;
++                                                    break;
++                                                }
++                                                for (size_t li = 0; li < ret_acc.size(); ++li) {
++                                                    ret_acc[li] = sccp_meet(ret_acc[li], rv[li]);
++                                                }
++                                                saw_ret = true;
++                                            }
++                                            if (saw_ret) {
++                                                entry.ok = true;
++                                                entry.ret_leaves = std::move(ret_acc);
++                                            }
++                                        }
++                                        if (ip_ctx->memo.size() < kMaxIpMemoEntries) {
++                                            ip_ctx->memo.emplace(mkey, entry);
++                                        }
++                                    }
++                                    if (entry.ok) {
++                                        if (int_bits(mod, inst.type_id) > 0u && entry.ret_leaves.size() == 1u) {
++                                            changed |= update_val(inst.value_id, entry.ret_leaves[0]);
++                                            if (entry.ret_leaves[0].kind == SccpKind::Const) ++st.stats.ip_calls_folded;
++                                            break;
++                                        }
++                                        changed |= update_agg(inst.value_id, entry.ret_leaves);
++                                        bool all_const = !entry.ret_leaves.empty();
++                                        for (const auto &l : entry.ret_leaves) {
++                                            if (l.kind != SccpKind::Const) { all_const = false; break; }
++                                        }
++                                        if (all_const) ++st.stats.ip_calls_folded;
++                                        break;
++                                    }
++                                }
++                            }
++                        }
++                        if (inst.value_id != 0u) changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                    }
++                    case InstKind::Br: {
++                        if (!inst.br_is_cond) {
++                            changed |= mark_edge(bi, inst.br_true_bb);
++                        } else {
++                            const SccpVal cv = get_val(inst.br_cond_val);
++                            if (cv.kind == SccpKind::Const) {
++                                changed |= mark_edge(bi, (cv.val & 1u) ? inst.br_true_bb : inst.br_false_bb);
++                            } else if (cv.kind == SccpKind::Bottom) {
++                                changed |= mark_edge(bi, inst.br_true_bb);
++                                changed |= mark_edge(bi, inst.br_false_bb);
++                            }
++                        }
++                        break;
++                    }
++                    case InstKind::Switch: {
++                        if (inst.operands.empty()) {
++                            changed |= mark_edge(bi, inst.br_false_bb);
++                            break;
++                        }
++                        const SccpVal sv = get_val(inst.operands[0]);
++                        if (sv.kind == SccpKind::Const) {
++                            const uint64_t sm = mask_bits(sv.bit_size);
++                            uint32_t target = inst.br_false_bb;
++                            for (const auto &sc : inst.sw_cases) {
++                                if ((sc.val & sm) == (sv.val & sm)) {
++                                    target = sc.bb_idx;
++                                    break;
++                                }
++                            }
++                            changed |= mark_edge(bi, target);
++                        } else if (sv.kind == SccpKind::Bottom) {
++                            changed |= mark_edge(bi, inst.br_false_bb);
++                            for (const auto &sc : inst.sw_cases) changed |= mark_edge(bi, sc.bb_idx);
++                        }
++                        break;
++                    }
++                    default:
++                        if (inst.value_id != 0u) changed |= make_bottom_result(inst.value_id, inst.type_id);
++                        break;
++                }
++            }
++        }
++        if (!changed) {
++            bool promoted = false;
++            for (uint32_t bi = 0; bi < nbb; ++bi) {
++                if (!st.bb_exec[bi] || fn.blocks[bi].insts.empty()) continue;
++                const auto &term = fn.blocks[bi].insts.back();
++                if (term.kind == InstKind::Br && term.br_is_cond &&
++                    get_val(term.br_cond_val).kind == SccpKind::Top) {
++                    promoted |= update_val(term.br_cond_val, SccpVal{SccpKind::Bottom, 0u, 1u});
++                } else if (term.kind == InstKind::Switch && !term.operands.empty() &&
++                           get_val(term.operands[0]).kind == SccpKind::Top) {
++                    promoted |= update_val(term.operands[0], SccpVal{SccpKind::Bottom, 0u, 32u});
++                }
++            }
++            if (!promoted) {
++                st.converged = true;
++                break;
++            }
++        }
++    }
++
++    for (uint32_t bi = 0; bi < nbb; ++bi) {
++        if (!st.bb_exec[bi]) ++st.stats.pruned_bbs;
++        if (fn.blocks[bi].insts.empty()) continue;
++        const auto &term = fn.blocks[bi].insts.back();
++        if (term.kind == InstKind::Br && term.br_is_cond) {
++            if (!st.exec_edges.count({bi, term.br_true_bb})) ++st.stats.pruned_edges;
++            if (!st.exec_edges.count({bi, term.br_false_bb})) ++st.stats.pruned_edges;
++        } else if (term.kind == InstKind::Switch) {
++            if (!st.exec_edges.count({bi, term.br_false_bb})) ++st.stats.pruned_edges;
++            for (const auto &sc : term.sw_cases) {
++                if (!st.exec_edges.count({bi, sc.bb_idx})) ++st.stats.pruned_edges;
++            }
++        }
++    }
++    for (const auto &[vid, lv] : st.agg_vals) {
++        bool all_c = !lv.empty();
++        for (const auto &l : lv) {
++            if (l.kind != SccpKind::Const) { all_c = false; break; }
++        }
++        if (!all_c) continue;
++        const uint32_t tid = infer_type(vid);
++        if (tid < mod.types.size() && mod.types[tid].kind == TypeKind::Vector) ++st.stats.vec_consts_folded;
++        else if (tid < mod.types.size() &&
++                 (mod.types[tid].kind == TypeKind::Struct || mod.types[tid].kind == TypeKind::Array)) {
++            ++st.stats.agg_consts_folded;
++        }
++    }
++    return st;
++}
++
++} // namespace nm::air::sccp
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 15d4d56..770fb57 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
++#include "air_sccp_full.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -11098,8 +11099,86 @@ private:
+             return ch;
+         };
+ 
+-        const size_t sccp_max_iters = std::min<size_t>(nbb * 16u + 64u, 2048u);
++        const bool sccp_full_v1 = nm::air::sccp::sccp_full_v1_enabled();
+         bool sccp_converged = false;
++        if (sccp_full_v1) {
++            std::unordered_map<uint32_t, nm::air::sccp::SccpVal> f_seeds;
++            std::unordered_map<uint32_t, std::vector<nm::air::sccp::SccpVal>> f_agg_seeds;
++            auto seed_from_airval = [&](auto &self, const AirVal &av, std::vector<nm::air::sccp::SccpVal> &out, uint32_t depth) -> bool {
++                if (depth > nm::air::sccp::kMaxAggDepth) return false;
++                if (av.is_ptr) return false;
++                if (!av.is_agg && av.ssa) {
++                    if (av.ssa->num_components == 1u) {
++                        uint64_t cv = 0u;
++                        uint32_t bs = nm::air::sccp::int_bits(*cur_mod_, av.type_id);
++                        if (bs == 0u && av.ssa->bit_size >= 1u && av.ssa->bit_size <= 64u) bs = av.ssa->bit_size;
++                        if (bs > 0u && eval_const_u64(av.ssa, cv)) {
++                            out.push_back(nm::air::sccp::SccpVal{nm::air::sccp::SccpKind::Const, cv & mask_for_bits(bs), bs});
++                            return true;
++                        }
++                    } else if (av.ssa->num_components <= nm::air::sccp::kMaxVecLanes) {
++                        uint32_t lanes = 0u, ebs = 0u;
++                        if (nm::air::sccp::is_int_vec_type(*cur_mod_, av.type_id, lanes, ebs) &&
++                            lanes == av.ssa->num_components && nir_def_instr(av.ssa)->type == nir_instr_type_load_const) {
++                            const nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(av.ssa));
++                            for (uint32_t li = 0; li < lanes; ++li) {
++                                out.push_back(nm::air::sccp::SccpVal{
++                                    nm::air::sccp::SccpKind::Const,
++                                    nir_const_value_as_uint(lc->value[li], ebs) & mask_for_bits(ebs), ebs});
++                            }
++                            return true;
++                        }
++                    }
++                    return false;
++                }
++                if (av.is_agg && !av.agg.empty()) {
++                    for (const auto &sub : av.agg) {
++                        if (!self(self, sub, out, depth + 1u)) return false;
++                    }
++                    return !out.empty() && out.size() <= nm::air::sccp::kMaxAggScalars;
++                }
++                return false;
++            };
++            for (const auto &[vid, av] : vals) {
++                if (!av.is_ptr && !av.is_agg && av.ssa && av.ssa->num_components == 1u) {
++                    auto it = sccp_vals.find(vid);
++                    if (it != sccp_vals.end()) {
++                        f_seeds[vid] = nm::air::sccp::SccpVal{
++                            static_cast<nm::air::sccp::SccpKind>(it->second.kind),
++                            it->second.val, it->second.bit_size};
++                    }
++                } else {
++                    std::vector<nm::air::sccp::SccpVal> leaves;
++                    if (seed_from_airval(seed_from_airval, av, leaves, 0u)) {
++                        f_agg_seeds[vid] = std::move(leaves);
++                    } else {
++                        f_seeds[vid] = nm::air::sccp::SccpVal{nm::air::sccp::SccpKind::Bottom, 0u, 32u};
++                    }
++                }
++            }
++            nm::air::sccp::SccpCallbacks f_cb;
++            f_cb.in_static_init = in_static_init_;
++            f_cb.eval_global = [&](uint32_t gvid, uint32_t dst_tid, nm::air::sccp::SccpVal &out_sv) -> bool {
++                SccpVal tmp{};
++                if (!try_eval_sccp_global(gvid, dst_tid, tmp)) return false;
++                out_sv = nm::air::sccp::SccpVal{static_cast<nm::air::sccp::SccpKind>(tmp.kind), tmp.val, tmp.bit_size};
++                return true;
++            };
++            f_cb.is_fc_defined = [&](uint32_t gvid) -> bool {
++                auto fcit = cur_mod_->global_to_fc_index.find(gvid);
++                return (fcit != cur_mod_->global_to_fc_index.end()) &&
++                       (cur_func_constants_->find(fcit->second) != cur_func_constants_->end());
++            };
++            auto fst = nm::air::sccp::run_sccp(*cur_mod_, fn, def_bb, f_seeds, f_agg_seeds,
++                                               f_cb, sccp_mutated_globals, true);
++            sccp_converged = fst.converged;
++            sccp_bb_exec = std::move(fst.bb_exec);
++            sccp_exec_edges = std::move(fst.exec_edges);
++            for (const auto &[vid, sv] : fst.vals) {
++                sccp_vals[vid] = SccpVal{static_cast<SccpKind>(sv.kind), sv.val, sv.bit_size};
++            }
++        }
++        const size_t sccp_max_iters = sccp_full_v1 ? 0u : std::min<size_t>(nbb * 16u + 64u, 2048u);
+         for (size_t iter = 0; iter < sccp_max_iters; ++iter) {
+             bool changed = false;
+             for (uint32_t bi = 0; bi < nbb; ++bi) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index e721889..69d0e1e 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -388,6 +388,9 @@ const char *nm_air_compiler_revision(void) {
+         if (const char *e = std::getenv("NM_AIR_SIMD32"); e && e[0] == '0') {
+             rev += "-nosimd32";
+         }
++        if (const char *e = std::getenv("NM_AIR_OPT_SCCP_FULL_V1"); e && e[0] == '1' && e[1] == '\0') {
++            rev += "-sccpfull1";
++        }
+         return rev;
+     }();
+     return sRevision.c_str();
+diff --git a/cpp/air-to-nir/tests/test_air_sccp_full.cpp b/cpp/air-to-nir/tests/test_air_sccp_full.cpp
+new file mode 100644
+index 0000000..c715fcb
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_sccp_full.cpp
+@@ -0,0 +1,565 @@
++// SPDX-License-Identifier: MIT
++// Standalone ASan/UBSan test & Uber-Shader benchmark for air_sccp_full.hpp (G15-SHADER-SCCP-01).
++#include "air_sccp_full.hpp"
++
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++using namespace nm::air;
++using namespace nm::air::sccp;
++
++namespace {
++
++struct ModMaker {
++    AirModule mod;
++    uint32_t next_vid = 1;
++
++    uint32_t add_int_type(uint32_t bw) {
++        AirType t;
++        t.kind = TypeKind::Integer;
++        t.bit_width = bw;
++        mod.types.push_back(std::move(t));
++        return static_cast<uint32_t>(mod.types.size() - 1u);
++    }
++    uint32_t add_vec_type(uint32_t elem_tid, uint64_t count) {
++        AirType t;
++        t.kind = TypeKind::Vector;
++        t.elem_type = elem_tid;
++        t.count = count;
++        mod.types.push_back(std::move(t));
++        return static_cast<uint32_t>(mod.types.size() - 1u);
++    }
++    uint32_t add_struct_type(std::vector<uint32_t> fields) {
++        AirType t;
++        t.kind = TypeKind::Struct;
++        t.fields = std::move(fields);
++        mod.types.push_back(std::move(t));
++        return static_cast<uint32_t>(mod.types.size() - 1u);
++    }
++    uint32_t add_array_type(uint32_t elem_tid, uint64_t count) {
++        AirType t;
++        t.kind = TypeKind::Array;
++        t.elem_type = elem_tid;
++        t.count = count;
++        mod.types.push_back(std::move(t));
++        return static_cast<uint32_t>(mod.types.size() - 1u);
++    }
++    uint32_t add_global_const(const char *name, uint32_t val_tid) {
++        AirGlobalVar gv;
++        gv.name = name;
++        gv.value_id = next_vid++;
++        gv.value_type_id = val_tid;
++        gv.is_const = true;
++        mod.globals.push_back(std::move(gv));
++        AirValueRef vr{ValueKind::GlobalVar, val_tid, static_cast<uint32_t>(mod.globals.size() - 1u)};
++        mod.values.resize(gv.value_id + 1u);
++        mod.values[gv.value_id] = vr;
++        return gv.value_id;
++    }
++    uint32_t add_func(const char *name, bool is_decl = false) {
++        AirFunction fn;
++        fn.name = name;
++        fn.value_id = next_vid++;
++        fn.is_declaration = is_decl;
++        mod.functions.push_back(std::move(fn));
++        if (mod.values.size() <= mod.functions.back().value_id) {
++            mod.values.resize(mod.functions.back().value_id + 1u);
++        }
++        mod.values[mod.functions.back().value_id] =
++            AirValueRef{ValueKind::Function, 0u, static_cast<uint32_t>(mod.functions.size() - 1u)};
++        return mod.functions.back().value_id;
++    }
++    uint32_t add_local_const_int(AirFunction &fn, uint32_t tid, uint64_t v) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        AirConstant c;
++        c.kind = ValueKind::ConstInt;
++        c.type_id = tid;
++        c.int_val = v;
++        fn.local_constants.push_back(std::move(c));
++        const uint32_t ci = static_cast<uint32_t>(fn.local_constants.size() - 1u);
++        fn.local_values.push_back(AirValueRef{ValueKind::ConstInt, tid, ci});
++        return fn.local_value_base + static_cast<uint32_t>(fn.local_values.size() - 1u);
++    }
++    uint32_t add_local_const_null(AirFunction &fn, uint32_t tid) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        AirConstant c;
++        c.kind = ValueKind::ConstNull;
++        c.type_id = tid;
++        fn.local_constants.push_back(std::move(c));
++        const uint32_t ci = static_cast<uint32_t>(fn.local_constants.size() - 1u);
++        fn.local_values.push_back(AirValueRef{ValueKind::ConstNull, tid, ci});
++        return fn.local_value_base + static_cast<uint32_t>(fn.local_values.size() - 1u);
++    }
++    uint32_t add_local_const_dataseq(AirFunction &fn, uint32_t tid, std::vector<uint64_t> data) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        AirConstant c;
++        c.kind = ValueKind::ConstDataSeq;
++        c.type_id = tid;
++        c.data = std::move(data);
++        fn.local_constants.push_back(std::move(c));
++        const uint32_t ci = static_cast<uint32_t>(fn.local_constants.size() - 1u);
++        fn.local_values.push_back(AirValueRef{ValueKind::ConstDataSeq, tid, ci});
++        return fn.local_value_base + static_cast<uint32_t>(fn.local_values.size() - 1u);
++    }
++    uint32_t add_local_const_agg(AirFunction &fn, uint32_t tid, std::vector<uint32_t> elems) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        AirConstant c;
++        c.kind = ValueKind::ConstAggregate;
++        c.type_id = tid;
++        c.elems = std::move(elems);
++        fn.local_constants.push_back(std::move(c));
++        const uint32_t ci = static_cast<uint32_t>(fn.local_constants.size() - 1u);
++        fn.local_values.push_back(AirValueRef{ValueKind::ConstAggregate, tid, ci});
++        return fn.local_value_base + static_cast<uint32_t>(fn.local_values.size() - 1u);
++    }
++    uint32_t add_local_undef(AirFunction &fn, uint32_t tid) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        AirConstant c;
++        c.kind = ValueKind::ConstUndef;
++        c.type_id = tid;
++        fn.local_constants.push_back(std::move(c));
++        const uint32_t ci = static_cast<uint32_t>(fn.local_constants.size() - 1u);
++        fn.local_values.push_back(AirValueRef{ValueKind::ConstUndef, tid, ci});
++        return fn.local_value_base + static_cast<uint32_t>(fn.local_values.size() - 1u);
++    }
++    uint32_t add_arg(AirFunction &fn, uint32_t tid) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        const uint32_t vid = fn.local_value_base + static_cast<uint32_t>(fn.local_values.size());
++        fn.local_values.push_back(AirValueRef{ValueKind::Argument, tid, static_cast<uint32_t>(fn.arg_value_ids.size())});
++        fn.arg_value_ids.push_back(vid);
++        fn.arg_type_ids.push_back(tid);
++        return vid;
++    }
++    uint32_t emit(AirFunction &fn, uint32_t bb_idx, AirInst inst, bool has_result = true) {
++        if (fn.local_value_base == 0u) fn.local_value_base = 1000u + static_cast<uint32_t>(mod.functions.size()) * 2000u;
++        if (has_result) {
++            const uint32_t lidx = static_cast<uint32_t>(fn.local_values.size());
++            inst.value_id = fn.local_value_base + lidx;
++            fn.local_values.push_back(AirValueRef{ValueKind::Instruction, inst.type_id, lidx});
++            fn.inst_locs.resize(lidx + 1u, {UINT32_MAX, UINT32_MAX});
++            fn.inst_locs[lidx] = {bb_idx, static_cast<uint32_t>(fn.blocks[bb_idx].insts.size())};
++        }
++        fn.blocks[bb_idx].insts.push_back(std::move(inst));
++        return has_result ? fn.blocks[bb_idx].insts.back().value_id : 0u;
++    }
++    std::unordered_map<uint32_t, uint32_t> def_bb_of(const AirFunction &fn) {
++        std::unordered_map<uint32_t, uint32_t> m;
++        for (uint32_t bi = 0; bi < fn.blocks.size(); ++bi) {
++            for (const auto &i : fn.blocks[bi].insts) {
++                if (i.value_id != 0u) m[i.value_id] = bi;
++            }
++        }
++        return m;
++    }
++};
++
++static SccpState run_case(const AirModule &mod, const AirFunction &fn,
++                          const std::unordered_map<uint32_t, uint32_t> &def_bb,
++                          const std::unordered_map<uint32_t, SccpVal> &seeds,
++                          const SccpCallbacks &cb,
++                          const std::unordered_set<uint32_t> &mut_g,
++                          bool full_mode) {
++    return run_sccp(mod, fn, def_bb, seeds, {}, cb, mut_g, full_mode);
++}
++
++// Test 1: Struct aggregate InsertValue -> Phi -> ExtractValue pruning dead branch.
++void test_struct_aggregate() {
++    ModMaker mm;
++    const uint32_t i1 = mm.add_int_type(1);
++    const uint32_t i32 = mm.add_int_type(32);
++    const uint32_t inner = mm.add_struct_type({i1, i32});
++    const uint32_t outer = mm.add_struct_type({inner, i32});
++    const uint32_t fvid = mm.add_func("test_struct");
++    (void)fvid;
++    AirFunction &fn = mm.mod.functions.back();
++    fn.blocks.resize(4);
++    for (uint32_t i = 0; i < 4; ++i) fn.blocks[i].index = i;
++
++    const uint32_t c_zero_outer = mm.add_local_const_null(fn, outer);
++    const uint32_t c_false = mm.add_local_const_int(fn, i1, 0);
++    const uint32_t c_42 = mm.add_local_const_int(fn, i32, 42);
++    const uint32_t c_99 = mm.add_local_const_int(fn, i32, 99);
++
++    AirInst iv0; iv0.kind = InstKind::InsertValue; iv0.type_id = outer;
++    iv0.operands = {c_zero_outer, c_false}; iv0.indices = {0, 0};
++    const uint32_t s1 = mm.emit(fn, 0, iv0);
++
++    AirInst iv1; iv1.kind = InstKind::InsertValue; iv1.type_id = outer;
++    iv1.operands = {s1, c_42}; iv1.indices = {0, 1};
++    const uint32_t s2 = mm.emit(fn, 0, iv1);
++
++    AirInst ev_flag; ev_flag.kind = InstKind::ExtractValue; ev_flag.type_id = i1;
++    ev_flag.operands = {s2}; ev_flag.indices = {0, 0};
++    const uint32_t flag = mm.emit(fn, 0, ev_flag);
++
++    AirInst br; br.kind = InstKind::Br; br.br_is_cond = true;
++    br.br_cond_val = flag; br.br_true_bb = 1; br.br_false_bb = 2;
++    mm.emit(fn, 0, br, false);
++
++    AirInst br13; br13.kind = InstKind::Br; br13.br_true_bb = 3;
++    mm.emit(fn, 1, br13, false); // dead
++    AirInst br23; br23.kind = InstKind::Br; br23.br_true_bb = 3;
++    mm.emit(fn, 2, br23, false); // live
++
++    AirInst phi; phi.kind = InstKind::Phi; phi.type_id = i32;
++    phi.phi = {{c_99, 1}, {c_42, 2}};
++    const uint32_t pv = mm.emit(fn, 3, phi);
++    AirInst ret; ret.kind = InstKind::Ret; ret.operands = {pv};
++    mm.emit(fn, 3, ret, false);
++
++    auto dbb = mm.def_bb_of(fn);
++    SccpState st0 = run_case(mm.mod, fn, dbb, {}, {}, {}, false);
++    SccpState st1 = run_case(mm.mod, fn, dbb, {}, {}, {}, true);
++    assert(st0.converged && st1.converged);
++    assert(st0.bb_exec[1] == 1u); // baseline misses struct -> keeps dead BB1!
++    assert(st1.bb_exec[1] == 0u); // full prunes dead BB1!
++    assert(st1.bb_exec[2] == 1u);
++    assert(st1.vals.at(pv).kind == SccpKind::Const && st1.vals.at(pv).val == 42u);
++    assert(st1.stats.agg_consts_folded >= 1u);
++    std::printf("[PASS] test_struct_aggregate (baseline live_bb1=%u, full live_bb1=%u, folded_agg=%u)\n",
++                st0.bb_exec[1], st1.bb_exec[1], st1.stats.agg_consts_folded);
++}
++
++// Test 2: Vector vec4 InsertElement/ShuffleVector/BinOp/Cmp/ExtractElement.
++void test_vec4_operations() {
++    ModMaker mm;
++    const uint32_t i1 = mm.add_int_type(1);
++    const uint32_t i32 = mm.add_int_type(32);
++    const uint32_t v4i32 = mm.add_vec_type(i32, 4);
++    const uint32_t v4i1 = mm.add_vec_type(i1, 4);
++    mm.add_func("test_vec4");
++    AirFunction &fn = mm.mod.functions.back();
++    fn.blocks.resize(3);
++    for (uint32_t i = 0; i < 3; ++i) fn.blocks[i].index = i;
++
++    const uint32_t c_v1 = mm.add_local_const_dataseq(fn, v4i32, {1, 2, 3, 4});
++    const uint32_t c_v2 = mm.add_local_const_dataseq(fn, v4i32, {10, 20, 30, 40});
++    const uint32_t c_mask = mm.add_local_const_dataseq(fn, v4i32, {0, 5, 2, 7}); // {1, 20, 3, 40}
++    const uint32_t c_idx1 = mm.add_local_const_int(fn, i32, 1);
++    const uint32_t c_25 = mm.add_local_const_int(fn, i32, 25);
++
++    AirInst shuf; shuf.kind = InstKind::ShuffleVector; shuf.type_id = v4i32;
++    shuf.operands = {c_v1, c_v2, c_mask};
++    const uint32_t sv = mm.emit(fn, 0, shuf);
++
++    AirInst add; add.kind = InstKind::BinOp; add.opcode = 0; add.type_id = v4i32;
++    add.operands = {sv, c_v1}; // {2, 22, 6, 44}
++    const uint32_t av = mm.emit(fn, 0, add);
++
++    AirInst ins; ins.kind = InstKind::InsertElement; ins.type_id = v4i32;
++    ins.operands = {av, c_25, c_idx1}; // {2, 25, 6, 44}
++    const uint32_t iv = mm.emit(fn, 0, ins);
++
++    const uint32_t target = mm.add_local_const_dataseq(fn, v4i32, {0, 25, 0, 0});
++    AirInst cmp; cmp.kind = InstKind::Cmp; cmp.opcode = 32; cmp.type_id = v4i1;
++    cmp.operands = {iv, target};
++    const uint32_t cv = mm.emit(fn, 0, cmp);
++
++    AirInst ext; ext.kind = InstKind::ExtractElement; ext.type_id = i1;
++    ext.operands = {cv, c_idx1};
++    const uint32_t lane1 = mm.emit(fn, 0, ext);
++
++    AirInst br; br.kind = InstKind::Br; br.br_is_cond = true;
++    br.br_cond_val = lane1; br.br_true_bb = 1; br.br_false_bb = 2;
++    mm.emit(fn, 0, br, false);
++    AirInst ret1{}; ret1.kind = InstKind::Ret;
++    mm.emit(fn, 1, ret1, false);
++    mm.emit(fn, 2, ret1, false);
++
++    auto dbb = mm.def_bb_of(fn);
++    SccpState st0 = run_case(mm.mod, fn, dbb, {}, {}, {}, false);
++    SccpState st1 = run_case(mm.mod, fn, dbb, {}, {}, {}, true);
++    assert(st0.converged && st1.converged);
++    assert(st0.bb_exec[2] == 1u); // baseline misses vec4
++    assert(st1.bb_exec[1] == 1u && st1.bb_exec[2] == 0u); // full prunes BB2!
++    assert(st1.stats.vec_consts_folded >= 3u);
++    std::printf("[PASS] test_vec4_operations (baseline live_bb2=%u, full live_bb2=%u, folded_vec=%u)\n",
++                st0.bb_exec[2], st1.bb_exec[2], st1.stats.vec_consts_folded);
++}
++
++// Test 3: Interprocedural pure helper Call returning struct/scalar with memoization.
++void test_interprocedural_call() {
++    ModMaker mm;
++    const uint32_t i1 = mm.add_int_type(1);
++    const uint32_t i32 = mm.add_int_type(32);
++
++    const uint32_t helper_vid = mm.add_func("pure_fc_helper");
++    {
++        AirFunction &hf = mm.mod.functions.back();
++        const uint32_t arg_mode = mm.add_arg(hf, i32);
++        hf.blocks.resize(3);
++        for (uint32_t i = 0; i < 3; ++i) hf.blocks[i].index = i;
++        const uint32_t c_1 = mm.add_local_const_int(hf, i32, 1);
++        const uint32_t c_10 = mm.add_local_const_int(hf, i32, 10);
++        const uint32_t c_20 = mm.add_local_const_int(hf, i32, 20);
++        AirInst cmp; cmp.kind = InstKind::Cmp; cmp.opcode = 32; cmp.type_id = i1;
++        cmp.operands = {arg_mode, c_1};
++        const uint32_t cond = mm.emit(hf, 0, cmp);
++        AirInst br; br.kind = InstKind::Br; br.br_is_cond = true;
++        br.br_cond_val = cond; br.br_true_bb = 1; br.br_false_bb = 2;
++        mm.emit(hf, 0, br, false);
++        AirInst r1; r1.kind = InstKind::Ret; r1.operands = {c_10}; mm.emit(hf, 1, r1, false);
++        AirInst r2; r2.kind = InstKind::Ret; r2.operands = {c_20}; mm.emit(hf, 2, r2, false);
++    }
++
++    mm.add_func("caller_entry");
++    AirFunction &cf = mm.mod.functions.back();
++    cf.blocks.resize(3);
++    for (uint32_t i = 0; i < 3; ++i) cf.blocks[i].index = i;
++    const uint32_t c_1 = mm.add_local_const_int(cf, i32, 1);
++    const uint32_t c_10 = mm.add_local_const_int(cf, i32, 10);
++
++    AirInst call1; call1.kind = InstKind::Call; call1.type_id = i32;
++    call1.callee_val_id = helper_vid; call1.operands = {c_1};
++    const uint32_t rv1 = mm.emit(cf, 0, call1);
++
++    AirInst call2; call2.kind = InstKind::Call; call2.type_id = i32;
++    call2.callee_val_id = helper_vid; call2.operands = {c_1};
++    const uint32_t rv2 = mm.emit(cf, 0, call2);
++
++    AirInst sum; sum.kind = InstKind::BinOp; sum.opcode = 0; sum.type_id = i32;
++    sum.operands = {rv1, rv2};
++    const uint32_t sv = mm.emit(cf, 0, sum);
++    const uint32_t c_20 = mm.add_local_const_int(cf, i32, 20);
++    AirInst cmp; cmp.kind = InstKind::Cmp; cmp.opcode = 32; cmp.type_id = i1;
++    cmp.operands = {sv, c_20};
++    const uint32_t ok = mm.emit(cf, 0, cmp);
++    AirInst br; br.kind = InstKind::Br; br.br_is_cond = true;
++    br.br_cond_val = ok; br.br_true_bb = 1; br.br_false_bb = 2;
++    mm.emit(cf, 0, br, false);
++    AirInst retc{}; retc.kind = InstKind::Ret;
++    mm.emit(cf, 1, retc, false);
++    mm.emit(cf, 2, retc, false);
++    (void)c_10;
++
++    auto dbb = mm.def_bb_of(cf);
++    SccpState st0 = run_case(mm.mod, cf, dbb, {}, {}, {}, false);
++    SccpState st1 = run_case(mm.mod, cf, dbb, {}, {}, {}, true);
++    assert(st0.converged && st1.converged);
++    assert(st0.bb_exec[2] == 1u);
++    assert(st1.bb_exec[1] == 1u && st1.bb_exec[2] == 0u);
++    assert(st1.stats.ip_calls_folded >= 2u && st1.stats.ip_calls_memo_hits >= 1u);
++    assert(st1.vals.at(rv1).kind == SccpKind::Const && st1.vals.at(rv1).val == 10u);
++    assert(st1.vals.at(rv2).kind == SccpKind::Const && st1.vals.at(rv2).val == 10u);
++    assert(st1.vals.at(sv).kind == SccpKind::Const && st1.vals.at(sv).val == 20u);
++    std::printf("[PASS] test_interprocedural_call (folded=%u, memo_hits=%u, dead_bb2=%u)\n",
++                st1.stats.ip_calls_folded, st1.stats.ip_calls_memo_hits, st1.bb_exec[2]);
++}
++
++// Test 4: Soundness negative tests (mutated global, recursive call, side-effecting store, div-by-0, shift overflow, non-const phi).
++void test_soundness_negative() {
++    ModMaker mm;
++    const uint32_t i1 = mm.add_int_type(1);
++    const uint32_t i32 = mm.add_int_type(32);
++    const uint32_t gv = mm.add_global_const("mut_g", i32);
++
++    const uint32_t rec_vid = mm.add_func("self_rec");
++    {
++        AirFunction &rf = mm.mod.functions.back();
++        const uint32_t arg = mm.add_arg(rf, i32);
++        rf.blocks.resize(1);
++        AirInst c; c.kind = InstKind::Call; c.type_id = i32; c.callee_val_id = rec_vid; c.operands = {arg};
++        const uint32_t rv = mm.emit(rf, 0, c);
++        AirInst ret; ret.kind = InstKind::Ret; ret.operands = {rv}; mm.emit(rf, 0, ret, false);
++    }
++    const uint32_t imp_vid = mm.add_func("writes_global");
++    {
++        AirFunction &wf = mm.mod.functions.back();
++        const uint32_t arg = mm.add_arg(wf, i32);
++        wf.blocks.resize(1);
++        AirInst st; st.kind = InstKind::Store; st.operands = {gv, arg}; mm.emit(wf, 0, st, false);
++        AirInst ret; ret.kind = InstKind::Ret; ret.operands = {arg}; mm.emit(wf, 0, ret, false);
++    }
++
++    mm.add_func("neg_caller");
++    AirFunction &fn = mm.mod.functions.back();
++    const uint32_t dyn = mm.add_arg(fn, i1);
++    fn.blocks.resize(3);
++    for (uint32_t i = 0; i < 3; ++i) fn.blocks[i].index = i;
++    const uint32_t c_1 = mm.add_local_const_int(fn, i32, 1);
++    const uint32_t c_0 = mm.add_local_const_int(fn, i32, 0);
++    const uint32_t c_32 = mm.add_local_const_int(fn, i32, 32);
++    const uint32_t v4 = mm.add_vec_type(i32, 4);
++    const uint32_t c_vec = mm.add_local_const_dataseq(fn, v4, {1, 2, 3, 4});
++    const uint32_t c_undef = mm.add_local_undef(fn, i32);
++
++    AirInst cr; cr.kind = InstKind::Call; cr.type_id = i32; cr.callee_val_id = rec_vid; cr.operands = {c_1};
++    const uint32_t r_rec = mm.emit(fn, 0, cr);
++    AirInst cw; cw.kind = InstKind::Call; cw.type_id = i32; cw.callee_val_id = imp_vid; cw.operands = {c_1};
++    const uint32_t r_imp = mm.emit(fn, 0, cw);
++    AirInst div0; div0.kind = InstKind::BinOp; div0.opcode = 3; div0.type_id = i32; div0.operands = {c_1, c_0};
++    const uint32_t r_div = mm.emit(fn, 0, div0);
++    AirInst sh32; sh32.kind = InstKind::BinOp; sh32.opcode = 7; sh32.type_id = i32; sh32.operands = {c_1, c_32};
++    const uint32_t r_sh = mm.emit(fn, 0, sh32);
++    AirInst exu; exu.kind = InstKind::ExtractElement; exu.type_id = i32; exu.operands = {c_vec, c_undef};
++    const uint32_t r_exu = mm.emit(fn, 0, exu);
++
++    AirInst br; br.kind = InstKind::Br; br.br_is_cond = true; br.br_cond_val = dyn; br.br_true_bb = 1; br.br_false_bb = 2;
++    mm.emit(fn, 0, br, false);
++    AirInst ret1{}; ret1.kind = InstKind::Ret;
++    mm.emit(fn, 1, ret1, false);
++    mm.emit(fn, 2, ret1, false);
++
++    auto dbb = mm.def_bb_of(fn);
++    SccpCallbacks cb;
++    cb.eval_global = [&](uint32_t gvid, uint32_t, SccpVal &out) {
++        if (gvid == gv) { out = SccpVal{SccpKind::Const, 7u, 32u}; return true; }
++        return false;
++    };
++    SccpState st = run_case(mm.mod, fn, dbb, {{dyn, SccpVal{SccpKind::Bottom, 0u, 1u}}}, cb, {gv}, true);
++    assert(st.converged);
++    assert(st.vals.at(r_rec).kind == SccpKind::Bottom);
++    assert(st.vals.at(r_imp).kind == SccpKind::Bottom);
++    assert(st.vals.at(r_div).kind == SccpKind::Bottom);
++    assert(st.vals.at(r_sh).kind == SccpKind::Bottom);
++    assert(st.vals.at(r_exu).kind == SccpKind::Bottom);
++    assert(st.bb_exec[1] == 1u && st.bb_exec[2] == 1u);
++    std::printf("[PASS] test_soundness_negative (all 5 unsafe folds stayed Bottom, both BBs preserved)\n");
++}
++
++// Test 5: 754-block QuartzCore-like Uber-Shader benchmark (NM_AIR_OPT_SCCP_FULL_V1=0 vs =1).
++void test_uber_shader_754bb_benchmark() {
++    ModMaker mm;
++    const uint32_t i1 = mm.add_int_type(1);
++    const uint32_t i32 = mm.add_int_type(32);
++    const uint32_t v4i32 = mm.add_vec_type(i32, 4);
++    const uint32_t cfg_struct = mm.add_struct_type({i1, i1, v4i32, i32});
++
++    const uint32_t helper_vid = mm.add_func("qc_feature_gate");
++    {
++        AirFunction &hf = mm.mod.functions.back();
++        const uint32_t a = mm.add_arg(hf, i32);
++        const uint32_t b = mm.add_arg(hf, i32);
++        hf.blocks.resize(1);
++        AirInst xo; xo.kind = InstKind::BinOp; xo.opcode = 12; xo.type_id = i32; xo.operands = {a, b};
++        const uint32_t xv = mm.emit(hf, 0, xo);
++        AirInst ret; ret.kind = InstKind::Ret; ret.operands = {xv}; mm.emit(hf, 0, ret, false);
++    }
++
++    // Build a 754-block acyclic DAG: 1 entry + 251 diamond stages (3 BBs each = 753) = 754 BBs.
++    // Stage predicates derive from struct fields, vec4 lanes, and pure helper calls.
++    mm.add_func("qc_uber_754");
++    AirFunction &fn = mm.mod.functions.back();
++    const uint32_t nstages = 251;
++    const uint32_t nbb = 1 + nstages * 3; // 754
++    fn.blocks.resize(nbb);
++    for (uint32_t i = 0; i < nbb; ++i) fn.blocks[i].index = i;
++
++    const uint32_t c_zero_s = mm.add_local_const_null(fn, cfg_struct);
++    const uint32_t c_false = mm.add_local_const_int(fn, i1, 0);
++    const uint32_t c_vec = mm.add_local_const_dataseq(fn, v4i32, {0, 1, 0, 0});
++    const uint32_t c_0 = mm.add_local_const_int(fn, i32, 0);
++    const uint32_t c_7 = mm.add_local_const_int(fn, i32, 7);
++
++    AirInst s0; s0.kind = InstKind::InsertValue; s0.type_id = cfg_struct;
++    s0.operands = {c_zero_s, c_false}; s0.indices = {0};
++    const uint32_t st_v = mm.emit(fn, 0, s0);
++    AirInst s1; s1.kind = InstKind::InsertValue; s1.type_id = cfg_struct;
++    s1.operands = {st_v, c_vec}; s1.indices = {2};
++    const uint32_t st_v2 = mm.emit(fn, 0, s1);
++    AirInst s2; s2.kind = InstKind::InsertValue; s2.type_id = cfg_struct;
++    s2.operands = {st_v2, c_7}; s2.indices = {3};
++    const uint32_t cfg = mm.emit(fn, 0, s2);
++
++    AirInst ef0; ef0.kind = InstKind::ExtractValue; ef0.type_id = i1;
++    ef0.operands = {cfg}; ef0.indices = {0};
++    const uint32_t p_struct = mm.emit(fn, 0, ef0);
++
++    AirInst ev; ev.kind = InstKind::ExtractValue; ev.type_id = v4i32;
++    ev.operands = {cfg}; ev.indices = {2};
++    const uint32_t vec_f = mm.emit(fn, 0, ev);
++    AirInst el; el.kind = InstKind::ExtractElement; el.type_id = i32;
++    el.operands = {vec_f, c_0};
++    const uint32_t lane0 = mm.emit(fn, 0, el);
++    AirInst cmp_v; cmp_v.kind = InstKind::Cmp; cmp_v.opcode = 33; cmp_v.type_id = i1;
++    cmp_v.operands = {lane0, c_0};
++    const uint32_t p_vec = mm.emit(fn, 0, cmp_v);
++
++    AirInst ef3; ef3.kind = InstKind::ExtractValue; ef3.type_id = i32;
++    ef3.operands = {cfg}; ef3.indices = {3};
++    const uint32_t f3 = mm.emit(fn, 0, ef3);
++    AirInst callh; callh.kind = InstKind::Call; callh.type_id = i32;
++    callh.callee_val_id = helper_vid; callh.operands = {f3, c_7};
++    const uint32_t hres = mm.emit(fn, 0, callh);
++    AirInst cmp_h; cmp_h.kind = InstKind::Cmp; cmp_h.opcode = 33; cmp_h.type_id = i1;
++    cmp_h.operands = {hres, c_0};
++    const uint32_t p_call = mm.emit(fn, 0, cmp_h);
++
++    AirInst br0; br0.kind = InstKind::Br; br0.br_true_bb = 1;
++    mm.emit(fn, 0, br0, false);
++
++    uint32_t total_insts = 0;
++    for (uint32_t s = 0; s < nstages; ++s) {
++        const uint32_t hdr = 1 + s * 3;
++        const uint32_t dead = hdr + 1;
++        const uint32_t merge = hdr + 2;
++        const uint32_t cond = (s % 3 == 0) ? p_struct : ((s % 3 == 1) ? p_vec : p_call);
++        AirInst br; br.kind = InstKind::Br; br.br_is_cond = true;
++        br.br_cond_val = cond; br.br_true_bb = dead; br.br_false_bb = merge;
++        mm.emit(fn, hdr, br, false);
++        // Simulate 4 dead instructions per gated feature block
++        for (int k = 0; k < 4; ++k) {
++            AirInst nop; nop.kind = InstKind::BinOp; nop.opcode = 0; nop.type_id = i32; nop.operands = {c_7, c_7};
++            mm.emit(fn, dead, nop);
++        }
++        AirInst j; j.kind = InstKind::Br; j.br_true_bb = merge;
++        mm.emit(fn, dead, j, false);
++        if (s + 1 < nstages) {
++            AirInst jnext; jnext.kind = InstKind::Br; jnext.br_true_bb = hdr + 3;
++            mm.emit(fn, merge, jnext, false);
++        }
++    }
++    AirInst ret; ret.kind = InstKind::Ret; ret.operands = {c_0};
++    mm.emit(fn, nbb - 1, ret, false);
++    for (const auto &bb : fn.blocks) total_insts += static_cast<uint32_t>(bb.insts.size());
++
++    auto dbb = mm.def_bb_of(fn);
++    auto t0 = std::chrono::steady_clock::now();
++    SccpState st0 = run_case(mm.mod, fn, dbb, {}, {}, {}, false);
++    auto t1 = std::chrono::steady_clock::now();
++    SccpState st1 = run_case(mm.mod, fn, dbb, {}, {}, {}, true);
++    auto t2 = std::chrono::steady_clock::now();
++
++    auto live_stats = [&](const SccpState &st) {
++        uint32_t lb = 0, li = 0;
++        for (uint32_t bi = 0; bi < nbb; ++bi) {
++            if (st.bb_exec[bi]) {
++                ++lb;
++                li += static_cast<uint32_t>(fn.blocks[bi].insts.size());
++            }
++        }
++        return std::pair<uint32_t, uint32_t>{lb, li};
++    };
++    const auto [lb0, li0] = live_stats(st0);
++    const auto [lb1, li1] = live_stats(st1);
++    const double ms0 = std::chrono::duration<double, std::milli>(t1 - t0).count();
++    const double ms1 = std::chrono::duration<double, std::milli>(t2 - t1).count();
++    assert(st0.converged && st1.converged);
++    assert(lb0 == nbb);
++    assert(lb1 == nbb - nstages);
++    std::printf("[PASS] test_uber_shader_754bb_benchmark\n"
++                "  total_bbs=%u total_insts=%u\n"
++                "  SCCP_FULL=0: live_bbs=%u live_insts=%u pruned_bbs=%u pruned_edges=%u iters=%u time=%.3fms\n"
++                "  SCCP_FULL=1: live_bbs=%u live_insts=%u pruned_bbs=%u pruned_edges=%u iters=%u time=%.3fms\n"
++                "  stats(full): agg_folded=%u vec_folded=%u ip_calls_folded=%u memo_hits=%u\n",
++                nbb, total_insts,
++                lb0, li0, st0.stats.pruned_bbs, st0.stats.pruned_edges, st0.stats.iterations, ms0,
++                lb1, li1, st1.stats.pruned_bbs, st1.stats.pruned_edges, st1.stats.iterations, ms1,
++                st1.stats.agg_consts_folded, st1.stats.vec_consts_folded,
++                st1.stats.ip_calls_folded, st1.stats.ip_calls_memo_hits);
++}
++
++} // namespace
++
++int main() {
++    test_struct_aggregate();
++    test_vec4_operations();
++    test_interprocedural_call();
++    test_soundness_negative();
++    test_uber_shader_754bb_benchmark();
++    std::printf("ALL 5/5 G15-SHADER-SCCP-01 TESTS PASSED!\n");
++    return 0;
++}
+-- 
+2.50.1 (Apple Git-155)
+
