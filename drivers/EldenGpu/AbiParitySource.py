@@ -90,7 +90,11 @@ def abi_h(text):
         '    NativeAdrenoParamsStatusPage = 32,          /* M4.9 R2-1: RO shared fence/status page (\'STAT\') */\n'
         '    NativeAdrenoParamsSubmitManifestFlex = 64,  /* Method 21 variable-split manifest (0 until wired) */\n'
         '    NativeAdrenoParamsImportRwCoherent = 128,   /* PR #37 Fix A: opt-in WB-IS RW import coherent (elden-gpu-impw-coherent=1) */\n'
-        '    NativeAdrenoParamsImportUncachedProbe = 256 /* PR #37 BoMap RequireUncached WC probe */\n'
+        '    NativeAdrenoParamsImportUncachedProbe = 256, /* PR #37 BoMap RequireUncached WC probe */\n'
+        '    /* Bit 9 (512) reserved: SCANOUT_CANCEL_RETURN awaits full PR #140 pre-submit cancel semantics */\n'
+        '    NativeAdrenoParamsDpuUbwcModeShift = 10,    /* PR #140/#145: 2-bit DPU UBWC mode (0=off,1=apps,2=all) */\n'
+        '    NativeAdrenoParamsDpuUbwcModeMask = 3\n'
+        '    /* Bit 12 (4096) reserved: UBWC_COMPANION_STATE awaits UBWP/UBWR/UBWI/UBWQ metadata handlers */\n'
         '};\n',
         'abi params flags')
     text = once(text,
@@ -1343,6 +1347,19 @@ def userclient_cpp(text):
         '    }\n'
         '    return native_adreno_import_rw_coherent!=0;\n'
         '}\n'
+        'static uint32_t dpuUbwcMode()\n'
+        '{\n'
+        '    static int cached=-1;\n'
+        '    int v=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);\n'
+        '    if(v<0) {\n'
+        '        uint32_t m=0u;\n'
+        '        PE_parse_boot_argn("elden-dpu-ubwc",&m,sizeof m);\n'
+        '        if(m>2u)m=2u;\n'
+        '        v=int(m);\n'
+        '        __atomic_store_n(&cached,v,__ATOMIC_RELEASE);\n'
+        '    }\n'
+        '    return uint32_t(v)&uint32_t(NativeAdrenoParamsDpuUbwcModeMask);\n'
+        '}\n'
         'bool NativeAdrenoUserClient::statusPageEnabled() {return __atomic_load_n(&g_status_page_enabled,__ATOMIC_ACQUIRE)!=0;}\n'
         'void NativeAdrenoUserClient::setStatusPageEnabled(bool enabled) {__atomic_store_n(&g_status_page_enabled,enabled?1u:0u,__ATOMIC_RELEASE);}\n'
         'bool NativeAdrenoUserClient::systemWriteCombined() {return native_adreno_wc_enabled && !ownedCoherent();}\n',
@@ -1359,7 +1376,8 @@ def userclient_cpp(text):
         '        uint32_t(NativeAdrenoParamsSubmitManifest)|uint32_t(NativeAdrenoParamsSubmitManifestSeed)|\n'
         '        (statusPageEnabled()?uint32_t(NativeAdrenoParamsStatusPage):0u)|\n'
         '        (importRwCoherentAllowed()?uint32_t(NativeAdrenoParamsImportRwCoherent):0u)|\n'
-        '        uint32_t(NativeAdrenoParamsImportUncachedProbe);params->max_bo_bytes=maxBoBytes();\n',
+        '        uint32_t(NativeAdrenoParamsImportUncachedProbe)|\n'
+        '        (dpuUbwcMode()<<uint32_t(NativeAdrenoParamsDpuUbwcModeShift));params->max_bo_bytes=maxBoBytes();\n',
         'userclient_cpp query flags')
     text = once(text,
         '    else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined,offered_pages_);\n',

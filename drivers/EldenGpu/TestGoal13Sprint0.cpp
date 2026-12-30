@@ -6,11 +6,16 @@
 //   - NativeLatchSchedule.h (2-Stage PLL scheduling + 120Hz/165Hz latch-up escape)
 #define ELDEN_DPU_SMMU_HOST_TEST 1
 #define ELDEN_DPU_DIRECT_HOST_TEST 1
+#define ELDEN_DPU_UBWC_REG_HOST_TEST 1
 
 #include "EldenGpuDcvsPolicy.h"
 #include "EldenSm8750Llcc.h"
 #include "../../profiles/v104-display-cache/sources/EldenDpuDirectScanout.h"
+#include "../../profiles/v104-display-cache/sources/EldenDpuUbwcRegistry.h"
 #include "../../profiles/v104-display-cache/sources/NativeLatchSchedule.h"
+#include "../../profiles/v104-display-cache/sources/NativeScanReturn.h"
+#include "../../profiles/v104-display-cache/sources/NativeSnapshotPin.h"
+#include "../../profiles/v104-display-cache/sources/NativeTimedPresent.h"
 
 #include <cassert>
 #include <cstdio>
@@ -25,7 +30,7 @@ namespace {
 void test_dcvs_policy() {
     static_assert(ELDEN_GPU_DCVS_TUNE_DEFAULT == 1U, "DCVS tune default must be ON");
     static_assert(ELDEN_GPU_RENDER_LEASE_MS_DEFAULT == 1000U, "G13-02 lease must be 1000ms");
-    static_assert(ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT == 5U, "active min OPP must be 5");
+    static_assert(ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT == 6U, "G14-R4 active min OPP must be 6");
     static_assert(ELDEN_GPU_DCVS_IDLE_STEP_QUIET_US == 800000ULL, "step starts at 800ms");
     static_assert(ELDEN_GPU_DCVS_DEEP_IDLE_QUIET_US == 2000000ULL, "OPP 1 only after 2.0s");
 
@@ -48,12 +53,12 @@ void test_dcvs_policy() {
     assert(elden_gpu_dcvs_idle_target(3u, 5u, 2000000ull, 0, 0) == 1u);
     assert(elden_gpu_dcvs_idle_target(10u, 5u, 2500000ull, 0, 0) == 1u);
 
-    // Thermal 2C hysteresis curve
+    // Thermal 2C hysteresis curve (85/92/96 C in EldenGpuDcvsPolicy.h:106-108)
     struct elden_gpu_thermal_state th = {0};
-    assert(elden_gpu_thermal_cap_level(&th, 87999, 0u, 14u, 1) == 14u);
-    assert(elden_gpu_thermal_cap_level(&th, 88000, 0u, 14u, 1) == 12u);
-    assert(elden_gpu_thermal_cap_level(&th, 86500, 0u, 14u, 1) == 12u); // hysteresis holds stage 1
-    assert(elden_gpu_thermal_cap_level(&th, 85999, 0u, 14u, 1) == 14u); // drops back to 0
+    assert(elden_gpu_thermal_cap_level(&th, 84999, 0u, 14u, 1) == 14u);
+    assert(elden_gpu_thermal_cap_level(&th, 85000, 0u, 14u, 1) == 12u);
+    assert(elden_gpu_thermal_cap_level(&th, 83500, 0u, 14u, 1) == 12u); // hysteresis holds stage 1
+    assert(elden_gpu_thermal_cap_level(&th, 82999, 0u, 14u, 1) == 14u); // drops back to 0
     assert(elden_gpu_thermal_cap_level(&th, 92000, 0u, 14u, 1) == 8u);
     assert(elden_gpu_thermal_cap_level(&th, 96000, 0u, 14u, 1) == 4u);
 
@@ -279,6 +284,107 @@ void test_latch_schedule() {
     std::printf("[PASS] test_latch_schedule\n");
 }
 
+// ---------------------------------------------------------------------------
+// 5. G2-DPU-02/03/04: GOP helpers, 64-slot UBWC 5.0 registry, flip guard
+// ---------------------------------------------------------------------------
+void test_g2_dpu_helpers() {
+    // G2-DPU-02: NativeScanReturn
+    native_display::ScanReturn sr;
+    sr.reset();
+    int pA = 1, pB = 2, pC = 3;
+    sr.taken(10u, &pA);
+    assert(sr.retired(10u) == nullptr);
+    assert(sr.lastShown() == &pA);
+    sr.taken(11u, native_display::ScanReturn::kUnchanged);
+    assert(sr.retired(11u) == nullptr);
+    assert(sr.lastShown() == &pA);
+    sr.taken(12u, &pB);
+    assert(sr.peekRetired(12u) == &pA);
+    assert(sr.retired(12u) == &pA);
+    assert(sr.back(&pA) && !sr.back(&pB));
+    sr.taken(13u, &pA);
+    assert(!sr.back(&pA));
+    assert(sr.retired(13u) == &pB);
+    assert(sr.lastShown() == &pA && !sr.back(&pC));
+
+    // G2-DPU-02: NativeSnapshotPin
+    native_display::SnapshotPin sp;
+    int req1 = 7;
+    assert(!sp.active());
+    assert(sp.begin(1, &pA));
+    assert(sp.isPinnedSlot(1) && !sp.isPinnedSlot(0));
+    assert(sp.deferRetireIfNeeded(&req1, 12345ull, 1, 2, &pA));
+    assert(sp.hasDeferredRetire());
+    assert(sp.deferFallbackKickIfActive());
+    auto rel = sp.end();
+    assert(rel.retireRequest == &req1 && rel.retireTime == 12345ull && rel.rekick);
+    assert(!sp.active());
+
+    // G2-DPU-02: NativeTimedPresent latch-up break
+    native_timed_present::Clock clk{};
+    clk.nowAbsolute = 1000000ull;
+    clk.nowContinuous = 1000000ull;
+    clk.lastFrameEnd = 900000ull;
+    clk.period = 160000ull;
+    clk.horizon = 19200000ull;
+    clk.accepted = 950000ull;
+    clk.phasedOrdinary = false;
+    clk.periodCalibrated = true;
+    const uint64_t nextEdge = clk.lastFrameEnd + clk.period;
+    assert(native_timed_present::decide(nextEdge + (clk.period * 7ull) / 8ull, clk) ==
+           native_timed_present::Decision::LatchupBroken);
+    assert(native_timed_present::decide(nextEdge + clk.period, clk) ==
+           native_timed_present::Decision::Early);
+
+    // G2-DPU-03: 64-slot UBWC 5.0 registry (MDSS+0x150 MUST be 4!)
+    static_assert(elden_dpu_ubwc::kMdssUbwcCtrl2Dpu12 == 4u, "UBWC 5.0 DPU 12.0");
+    static_assert(elden_dpu_ubwc::kMaxEntries == 64u, "64-slot fixed registry");
+    elden_dpu_ubwc::Registry reg;
+    reg.reset();
+    int comp1 = 1, comp2 = 2;
+    bool added = false;
+    // Direct entry refcounting
+    assert(reg.store(0x10000000ull, nullptr, 23445504u, 98304u, 7680u, 128u, &added) && !added);
+    assert(reg.store(0x10000000ull, nullptr, 23445504u, 98304u, 7680u, 128u, &added) && !added);
+    assert(reg.count() == 1u);
+    assert(reg.clearSurface(0x10000000ull) && reg.count() == 1u);
+    assert(reg.clearSurface(0x10000000ull) && reg.count() == 0u);
+    // Companion uniqueness & lookup
+    assert(reg.store(0x20000000ull, &comp1, 23445504u, 98304u, 7680u, 128u, &added) && added);
+    assert(!reg.store(0x20001000ull, &comp1, 23445504u, 98304u, 7680u, 128u, &added) && !added);
+    assert(!reg.store(0x20000000ull, &comp2, 23445504u, 98304u, 7680u, 128u, &added) && !added);
+    assert(reg.companionMatches(0x20000000ull, &comp1, true));
+    assert(!reg.companionMatches(0x20000000ull, &comp2, true));
+    void *foundComp = nullptr;
+    uint32_t tb = 0u, po = 0u, pp = 0u, fp = 0u;
+    assert(reg.lookup(0x20000000ull, &foundComp, &tb, &po, &pp, &fp));
+    assert(foundComp == &comp1 && tb == 23445504u && po == 98304u && pp == 7680u && fp == 128u);
+    assert(!reg.clearSurface(0x20000000ull)); // companion entry not cleared by direct release
+    assert(reg.clearByCompanion(&comp1) && reg.count() == 0u);
+    // Fill to 64 slots, reject 65th (never evict active entry)
+    for (uint32_t i = 0u; i < elden_dpu_ubwc::kMaxEntries; ++i) {
+        assert(reg.store(0x30000000ull + uint64_t(i) * 0x1000ull, nullptr, 23445504u, 98304u, 7680u, 128u));
+    }
+    assert(reg.count() == 64u);
+    assert(!reg.store(0x40000000ull, nullptr, 23445504u, 98304u, 7680u, 128u));
+    // Reject bad alignment/bounds
+    assert(!reg.store(0x50000001ull, nullptr, 23445504u, 98304u, 7680u, 128u));
+    assert(!reg.store(0x50000000ull, nullptr, 23445504u, 98304u, 7616u, 128u));
+    reg.setScanoutSlot(0u, 0x20000000ull);
+    assert(reg.isScanoutSurface(0x20000000ull) && !reg.isScanoutSurface(0x20001000ull));
+
+    // G2-DPU-04: BaldurDpScanout VSync latch hazard window
+    assert(elden_dpu_direct::lineInUnsafeWindow(0u, 3120u));
+    assert(elden_dpu_direct::lineInUnsafeWindow(7u, 3120u));
+    assert(!elden_dpu_direct::lineInUnsafeWindow(8u, 3120u));
+    assert(!elden_dpu_direct::lineInUnsafeWindow(3095u, 3120u));
+    assert(elden_dpu_direct::lineInUnsafeWindow(3096u, 3120u));
+    assert(elden_dpu_direct::lineInUnsafeWindow(3119u, 3120u));
+    assert(!elden_dpu_direct::lineInUnsafeWindow(0u, 0u));
+
+    std::printf("[PASS] test_g2_dpu_helpers\n");
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +392,7 @@ int main() {
     test_sm8750_llcc();
     test_dpu_ubwc5();
     test_latch_schedule();
+    test_g2_dpu_helpers();
     std::printf("ALL Goal 13 Sprint 13.0 host ASan/UBSan tests PASSED\n");
     return 0;
 }

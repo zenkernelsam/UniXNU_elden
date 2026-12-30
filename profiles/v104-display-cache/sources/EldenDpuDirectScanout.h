@@ -139,6 +139,21 @@ static constexpr uint32_t kCtlFetchVig01Mask  = (1u << 16) | (1u << 17); // 0x30
 static constexpr uint32_t kIntf1Base          = 0x00035000u;
 static constexpr uint32_t kIntf2Base          = 0x00036000u;
 static constexpr uint32_t kIntfTimingEn       = 0x00000000u;
+static constexpr uint32_t kIntfHsyncCtl       = 0x00000008u; // [31:16]: hsync_period (EldenMdpLineWaiter.h)
+static constexpr uint32_t kIntfVsyncPeriodF0  = 0x0000000Cu; // vtotal * hsync_period
+static constexpr uint32_t kIntfLineCount      = 0x000000B0u; // INTF_1_LINE_COUNT (0x0AE360B0)
+static constexpr uint32_t kDefaultFlipVTotal  = 3120u;       // TB322FC 165Hz/120Hz nominal fallback
+static constexpr uint32_t kFlipGuardLeadLines = 24u;         // BaldurDpScanout.inc:755-756 [vt-24..vt-1]
+static constexpr uint32_t kFlipGuardTrailLines = 8u;         // BaldurDpScanout.inc:755-756 [0..7]
+static constexpr uint32_t kIrqSettlePolls     = 6u;          // BaldurDpScanout.inc:448 6x15us settle spin
+
+// G2-DPU-04: Pure-scalar VSync latch hazard window check (BaldurDpScanout.inc:755-756).
+static inline bool lineInUnsafeWindow(uint32_t line, uint32_t vtotal,
+                                      uint32_t lead = kFlipGuardLeadLines,
+                                      uint32_t trail = kFlipGuardTrailLines) {
+    if (vtotal == 0u || lead >= vtotal || trail >= vtotal) return false;
+    return (line < trail) || (line >= (vtotal - lead));
+}
 
 // GIC SPI 83 => INTID 115 (level-high)
 static constexpr uint32_t kSpiMdss            = 83u;
@@ -360,6 +375,9 @@ struct DirectRuntime {
     bool              skipCoherentClean;   /* G14-R4: skip 23.3 MiB CPU dc cvac on GPU IO-coherent hits */
     bool              multilayerOptIn;     /* G14-F1: opt-in 4-layer DPU 12.0 blend path (default OFF) */
     bool              edgeDiagOptIn;       /* G14-R3: 1-shot top/bottom 16px strip pixel sampler */
+    bool              flipGuardOptIn;      /* G2-DPU-04: opt-in VSync latch hazard guard + 6x15us settle (default OFF) */
+    uint32_t          flipVTotal;
+    uint64_t          flipGuardWaits;
     uint32_t          edgeDiagLogged;
     uint32_t          curFlagsStride;
     UbwcPlainPipeRegs plainRows[2];
@@ -645,6 +663,7 @@ static __attribute__((noinline)) bool flushAndWaitLatchLocked(DirectRuntime &rt,
     bool ok = false;
     const uint64_t t0 = nowUs();
     uint32_t elapsedUs = 0u;
+    uint32_t settlePolls = 0u;
     for (;;) {
         const uint32_t left = rdMdp(rt, kCtlFlush);
         const uint64_t dt = nowUs() - t0;
@@ -654,6 +673,12 @@ static __attribute__((noinline)) bool flushAndWaitLatchLocked(DirectRuntime &rt,
             break;
         }
         if (dt >= kLatchTimeoutUs) break;
+        if (settlePolls != 0u) {
+            /* G2-DPU-04 (BaldurDpScanout.inc:448): 6x15us settle spin after VSync IRQ wakeup. */
+            --settlePolls;
+            IODelay(15);
+            continue;
+        }
         if (irqLive(rt)) {
             const uint64_t rem = kLatchTimeoutUs - dt;
             const uint32_t sliceUs = rem < kIrqSliceUs ? static_cast<uint32_t>(rem) : kIrqSliceUs;
@@ -663,6 +688,7 @@ static __attribute__((noinline)) bool flushAndWaitLatchLocked(DirectRuntime &rt,
             seenGen = __atomic_load_n(&rt.waiterGen, __ATOMIC_ACQUIRE);
             if (woke) {
                 rt.irqMissRun = 0u;
+                if (rt.flipGuardOptIn) settlePolls = kIrqSettlePolls;
             } else if ((nowUs() - w0) >= kIrqSliceUs) {
                 rt.irqMissRun++;
                 if (rt.irqMissRun >= kIrqMissLimit) {
@@ -882,6 +908,13 @@ static __attribute__((noinline)) bool verifyLockedTopology(DirectRuntime &rt) {
     const uint32_t ctlFetch = rdMdp(rt, kCtlFetchActive);
     const uint32_t intf1En  = rdMdp(rt, kIntf1Base + kIntfTimingEn);
     const uint32_t intf2En  = rdMdp(rt, kIntf2Base + kIntfTimingEn);
+    const uint32_t hsyncCtl = rdMdp(rt, kIntf1Base + kIntfHsyncCtl);
+    const uint32_t hsyncPer = hsyncCtl >> 16;
+    const uint32_t vsyncPer = rdMdp(rt, kIntf1Base + kIntfVsyncPeriodF0);
+    if (hsyncPer != 0u) {
+        const uint32_t vt = vsyncPer / hsyncPer;
+        if (vt >= 1000u && vt <= 8192u) rt.flipVTotal = vt;
+    }
     const uint32_t v0Addr   = rdMdp(rt, kVig0Src0AddrOff);
     const uint32_t v1Addr   = rdMdp(rt, kVig1Src0AddrOff);
     const uint32_t v0StrideReg = rdMdp(rt, kVig0YStride0Off);
@@ -996,6 +1029,10 @@ static __attribute__((noinline)) void startIfEnabled() {
     unsigned edgeDiag = 0u;
     PE_parse_boot_argn("elden-dpu-edge-diag", &edgeDiag, sizeof(edgeDiag));
     rt.edgeDiagOptIn = (edgeDiag != 0u);
+    unsigned flipGuard = 0u;
+    PE_parse_boot_argn("elden-dpu-flip-guard", &flipGuard, sizeof(flipGuard));
+    rt.flipGuardOptIn = (flipGuard != 0u);
+    rt.flipVTotal = kDefaultFlipVTotal;
 
     rt.lock = IOLockAlloc();
     if (!rt.lock || !checkClockGate() || !mapMdssAndMdp(rt) || !verifyLockedTopology(rt)) {
@@ -1230,6 +1267,15 @@ static __attribute__((noinline)) bool tryDirectScanout(OSObject *surface,
 
     // 3. Program VIG0/VIG1 SRC0_ADDR (+ YSTRIDE0 when changed) and trigger CTL0_FLUSH
     restoreLinearPipeRowsLocked(rt);
+    if (rt.flipGuardOptIn && rt.flipVTotal != 0u) {
+        /* G2-DPU-04 (BaldurDpScanout.inc:755-756): bounded <=200us avoid of [vt-24..vt-1, 0..7] latch hazard. */
+        for (unsigned spin = 0u; spin < 10u; ++spin) {
+            const uint32_t line = rdMdp(rt, kIntf1Base + kIntfLineCount);
+            if (!lineInUnsafeWindow(line, rt.flipVTotal)) break;
+            if (spin == 0u) rt.flipGuardWaits++;
+            IODelay(20);
+        }
+    }
     const uint32_t iova0 = elden_dpu_smmu::slotIova(static_cast<uint32_t>(slot));
     const uint32_t iova1 = iova0 + rt.vig1Delta;
     wrMdpGuarded(rt, kVig0Src0AddrOff, iova0);
