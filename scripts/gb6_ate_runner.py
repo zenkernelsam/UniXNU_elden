@@ -467,7 +467,8 @@ def pull_new_crashes(
 ) -> list[dict[str, Any]]:
     try:
         files = json.loads(crashes_raw).get("files", [])
-    except Exception:
+    except Exception as exc:
+        log(f"WARN: CRASH_PULL[{tag}] failed to parse crashes json: {exc}")
         return []
     new_files = [
         f for f in files
@@ -485,6 +486,8 @@ def pull_new_crashes(
     out_dir = run_dir / "crashes_pulled" / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     pulled: list[dict[str, Any]] = []
+    if len(new_files) > max_files:
+        log(f"WARN: CRASH_PULL[{tag}] truncated {len(new_files)} -> {max_files} files")
     for f in new_files[:max_files]:
         name = str(f["name"])
         dname = str(f.get("dir", "root"))
@@ -492,7 +495,8 @@ def pull_new_crashes(
         st, body = http_get(f"http://{ip}:17777/crash?{qs}", 15.0)
         entry = {"dir": dname, "name": name, "size": int(f.get("size", 0)), "http": st, "saved": None}
         if st == 200 and body:
-            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+            safe_dname = re.sub(r"[^A-Za-z0-9._-]", "_", dname)
+            safe_name = f"{safe_dname}__{re.sub(r'[^A-Za-z0-9._-]', '_', name)}"
             dst = out_dir / safe_name
             dst.write_bytes(body)
             entry["saved"] = str(dst)
@@ -620,10 +624,17 @@ def pull_diagnostics_and_safari_smoke(ip: str, run_dir: pathlib.Path, pull_gpu_d
         if st == 200 and body:
             (run_dir / fname).write_bytes(body)
 
-    before: set[tuple[str, int]] | None = None
+    before: set[tuple[str, str, int]] | None = None
     cp = run_dir / "crashes.json"
     if cp.is_file():
-        before = {(f["name"], int(f.get("mtime", 0))) for f in json.loads(cp.read_bytes()).get("files", [])}
+        try:
+            before = {
+                (str(f.get("dir", "root")), str(f["name"]), int(f.get("mtime", 0)))
+                for f in json.loads(cp.read_bytes()).get("files", [])
+                if f.get("name")
+            }
+        except Exception as exc:
+            log(f"WARN: failed to parse pre-safari crashes.json: {exc}")
     st, body = http_get(f"http://{ip}:17777/launch?bundle_id={SAFARI_BUNDLE_ID}&method=sbs", 15.0)
     log(f"SMOKE_SAFARI st={st} {body.decode('utf-8', 'replace').strip()}")
     time.sleep(10.0)
@@ -632,10 +643,16 @@ def pull_diagnostics_and_safari_smoke(ip: str, run_dir: pathlib.Path, pull_gpu_d
     if st2 == 200 and c2:
         (run_dir / "crashes_post_safari.json").write_bytes(c2)
         if before is not None:
-            new_crashes = [f for f in json.loads(c2).get("files", []) if (f["name"], int(f.get("mtime", 0))) not in before]
-            if new_crashes:
-                pre_safari_set = {(str(f.get("dir", "root")), str(f["name"]), int(f.get("mtime", 0))) for f in json.loads(cp.read_bytes()).get("files", [])}
-                pull_new_crashes(ip, run_dir, pre_safari_set, c2, "post_safari")
+            try:
+                post_files = json.loads(c2).get("files", [])
+                new_crashes = [
+                    f for f in post_files
+                    if f.get("name") and (str(f.get("dir", "root")), str(f["name"]), int(f.get("mtime", 0))) not in before
+                ]
+                if new_crashes:
+                    pull_new_crashes(ip, run_dir, before, c2, "post_safari")
+            except Exception as exc:
+                log(f"WARN: failed to parse post-safari crashes json: {exc}")
     log(f"SMOKE_NEW_CRASHES {new_crashes}")
     return new_crashes
 
@@ -852,14 +869,30 @@ def main() -> int:
             if cons.poll() is None:
                 time.sleep(2.0)
                 cons.terminate()
+                try:
+                    cons.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cons.kill()
+                    cons.wait(timeout=5)
             results["fastboot_return"] = fb_ok
             if fb_ok:
-                results["stock_restore_rc"] = restore_stock_and_verify(wb, stock_img, img, run_dir, args.serial)
+                stock_rc = restore_stock_and_verify(wb, stock_img, img, run_dir, args.serial)
+                results["stock_restore_rc"] = stock_rc
+                if stock_rc != 0 and exit_code == 0:
+                    exit_code = 5
             else:
                 log("WARN: device did not return to fastboot within 65s; Stock restore skipped")
+                results["stock_restore_rc"] = -1
+                if exit_code == 0:
+                    exit_code = 5
         elif cons.poll() is None:
             time.sleep(2.5)
             cons.terminate()
+            try:
+                cons.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cons.kill()
+                cons.wait(timeout=5)
         cons_out.close()
         cons_err.close()
         (run_dir / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

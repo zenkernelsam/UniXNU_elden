@@ -6,7 +6,6 @@ import hashlib
 import json
 import pathlib
 import re
-import secrets
 import struct
 import subprocess
 import sys

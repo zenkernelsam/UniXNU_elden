@@ -311,6 +311,7 @@ def main():
         assert 'elden-audio=0' in toks and 'egdw=0' in toks and 'egds=2' in toks
         assert 'elden-cs-skip=1' not in toks and 'elden-smmu-huge=1' not in toks
         assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
+        assert 'efcc=0' in toks and 'elden-dpu-panel-off=0' in toks
         if not is_bench:
             assert 'sh' not in tok_keys, f'unexpected sh= token in prod args: {new_args_tmpl}'
         toml_tmpl, rn = re.subn(r'args\s*=\s*"[^"]+"', f'args = "{new_args_tmpl}"', toml_tmpl, count=1)
