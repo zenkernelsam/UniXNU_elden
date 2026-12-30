@@ -688,9 +688,9 @@ static void governorFull8Worker(void) {
         unsigned mcCap1Arg = 3801600u;
         PE_parse_boot_argn("elden-mc-cap1", &mcCap1Arg, sizeof(mcCap1Arg));
         govMcCap1Khz = (mcCap1Arg >= 1401600u && mcCap1Arg <= 4320000u) ? mcCap1Arg : 3801600u;
-        unsigned tprofArg = 1u;
+        unsigned tprofArg = 0u;
         PE_parse_boot_argn("elden-thermal-profile", &tprofArg, sizeof(tprofArg));
-        govThermalProfileId = (tprofArg <= 2u) ? (uint8_t)tprofArg : 1u;
+        govThermalProfileId = (tprofArg <= 2u) ? (uint8_t)tprofArg : 0u;
         const uint32_t maxScGateMc = (uint32_t)elden_cpufreq::thermalProfileFor(govThermalProfileId).tripMc[0];
         unsigned scGateArg = maxScGateMc;
         PE_parse_boot_argn("elden-sc-turbo-c", &scGateArg, sizeof(scGateArg));
