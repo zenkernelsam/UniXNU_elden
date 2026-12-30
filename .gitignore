@@ -6,7 +6,7 @@ __pycache__/
 *.log
 /out/
 /local.toml
-
+/.coding-tools
 # Keep the pinned upstream checkouts local. Reproducible modifications live in
 # platform/overlays and are applied by scripts/bootstrap_third_party.py.
 third_party/
