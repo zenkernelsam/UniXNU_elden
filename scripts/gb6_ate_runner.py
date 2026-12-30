@@ -74,6 +74,7 @@ BASELINE_ANDROID = {
 COORDS: dict[str, dict[str, Any]] = {
     "portrait": {
         "swipe": ("swipe", {"x1": 16384, "y1": 32500, "x2": 16384, "y2": 12000}),
+        "back": (1638, 1638),
         "cpu": (16384, 12007),
         "gpu": (16384, 13085),
         "run": (4406, 9226),
@@ -82,6 +83,7 @@ COORDS: dict[str, dict[str, Any]] = {
     },
     "landscape": {
         "swipe": ("swipe-landscape", {}),
+        "back": (1638, 31457),
         "cpu": (16520, 16384),
         "gpu": (18173, 20000),
         # SplashBoard-measured dead-center of blue "Run CPU/GPU Benchmark" label (x_img=0.094, y_img=0.365)
@@ -516,6 +518,7 @@ def run_gb6_mode(
     pre_g: int,
     timeout_s: float,
     pre_crashes: set[tuple[str, str, int]] | None = None,
+    reset_to_home: bool = False,
 ) -> tuple[bool, int, int, dict[str, Any] | None]:
     pre_meta = get_hist_meta(ip) or {}
     for ori in orient_order:
@@ -538,6 +541,10 @@ def run_gb6_mode(
             st, body = http_get(f"http://{ip}:17777/launch?bundle_id={GB6_BUNDLE_ID}&method=auto", 20.0)
             log(f"LAUNCH_AUTO {ori} st={st} {body.decode('utf-8', 'replace').strip()}")
         time.sleep(7.0)
+        if reset_to_home and "back" in cfg:
+            log(f"RESET_TO_HOME {mode}/{ori} tapping back {cfg['back']}")
+            send_ctrl(ctrl, session, "tap", x=cfg["back"][0], y=cfg["back"][1])
+            time.sleep(1.5)
         send_ctrl(ctrl, session, "tap", x=cfg[mode][0], y=cfg[mode][1])
         time.sleep(3.0)
         run_offsets = snapshot_log_offsets(run_dir)
@@ -853,7 +860,11 @@ def main() -> int:
                 bench_docs: dict[str, Any] = {}
                 for m in modes_to_run:
                     tmo = args.gpu_timeout if m == "gpu" else args.cpu_timeout
-                    ok_m, pre_c, pre_g, doc_m = run_gb6_mode(ip, session, run_dir, ctrl, m, order, pre_c, pre_g, tmo, pre_crashes=pre_crashes)
+                    ok_m, pre_c, pre_g, doc_m = run_gb6_mode(
+                        ip, session, run_dir, ctrl, m, order, pre_c, pre_g, tmo,
+                        pre_crashes=pre_crashes,
+                        reset_to_home=(len(bench_docs) > 0),
+                    )
                     bench_docs[m] = doc_m
                     all_ok = all_ok and ok_m
                 results["benchmarks"] = bench_docs

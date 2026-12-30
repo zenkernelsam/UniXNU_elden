@@ -1362,8 +1362,12 @@ done:
                 "<key>AutoHide</key><false/>"
                 "<key>AppWindowGroupingBehavior</key><integer>0</integer>"
                 "</dict></plist>\n";
+            static const char sm_user_sb[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
+            static const char sm_user_sb_bak[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist.pre-sm.bak";
+            static const char sm_sentinel[] = "/private/var/db/elden_sm_user_sb_v1";
             int sm_err = 0;
             int wm_err = 0;
+            int usb_reset = 0;
             int32_t smr = 0;
             if (sm_arg == 1u) {
                 if (copyout(sm_dir1, scratch, sizeof(sm_dir1)) == 0) {
@@ -1416,6 +1420,38 @@ done:
                     }
                     printf("ELDEN_UX cc_reset=%d\n", cc_err);
                 }
+                /* One-shot clear of stale user_sb.SBChamoisWindowingEnabled=false override before cfprefsd/SpringBoard start. */
+                int sent_present = 0;
+                if (copyout(sm_sentinel, scratch, sizeof(sm_sentinel)) == 0) {
+                    int32_t sfd = -1;
+                    struct open_args sop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+                    if (open(p, &sop, &sfd) == 0) {
+                        sent_present = 1;
+                        struct close_args scl = {.fd = sfd};
+                        (void)sys_close(p, &scl, &smr);
+                    }
+                }
+                if (!sent_present) {
+                    if (copyout(sm_user_sb, scratch, sizeof(sm_user_sb)) == 0 &&
+                        copyout(sm_user_sb_bak, scratch + 0x200, sizeof(sm_user_sb_bak)) == 0) {
+                        struct rename_args srn = {.from = scratch, .to = scratch + 0x200};
+                        int rne = rename(p, &srn, &smr);
+                        if (rne == 0) usb_reset = 1;
+                    }
+                    static const char cc_plist2[] = "/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist";
+                    if (copyout(cc_plist2, scratch, sizeof(cc_plist2)) == 0) {
+                        struct unlink_args ccul2 = {.path = scratch};
+                        (void)unlink(p, &ccul2, &smr);
+                    }
+                    if (copyout(sm_sentinel, scratch, sizeof(sm_sentinel)) == 0) {
+                        int32_t wfd = -1;
+                        struct open_args wop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+                        if (open(p, &wop, &wfd) == 0) {
+                            struct close_args wcl = {.fd = wfd};
+                            (void)sys_close(p, &wcl, &smr);
+                        }
+                    }
+                }
             } else {
                 sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
                 if (!sm_err) {
@@ -1429,8 +1465,13 @@ done:
                     wm_err = unlink(p, &wmul, &smr);
                     if (wm_err == ENOENT) wm_err = 0;
                 }
+                if (copyout(sm_sentinel, scratch, sizeof(sm_sentinel)) == 0) {
+                    struct unlink_args sul = {.path = scratch};
+                    (void)unlink(p, &sul, &smr);
+                }
             }
-            printf("ELDEN_UX stage_manager=%u err=%d wm_err=%d\n", sm_arg == 1u ? 1u : 0u, sm_err, wm_err);
+            printf("ELDEN_UX stage_manager=%u err=%d wm_err=%d user_sb_reset=%d\n",
+                   sm_arg == 1u ? 1u : 0u, sm_err, wm_err, usb_reset);
         }
     }
     static const char tz_dir[] = "/private/var/db/timezone";

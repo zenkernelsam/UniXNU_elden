@@ -51,7 +51,7 @@
  			if (kr == KERN_SUCCESS) {
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -4285,4 +4285,112 @@
+@@ -4285,4 +4285,115 @@
  extern int fbdp_no_panic;
  SYSCTL_INT(_vm, OID_AUTO, fbdp_no_panic, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &fbdp_no_panic, 0, "");
  #endif /* MACH_ASSERT */
@@ -87,9 +87,7 @@
 +	0x60, 0x02, 0x22, 0x1e, /* scvtf s0, w19 (stock scale untouched) */
 +	0xe0, 0xa3, 0x0d, 0x2d  /* stp s0, s8, [sp, #0x6c] */
 +};
-+static const uint8_t elden_sc_patch[4] = {
-+	0x68, 0x01, 0x80, 0x52  /* mov w8, #11 */
-+};
++static uint32_t elden_sc_class = 11u;
 +static uint32_t elden_sc_logged = 0;
 +
 +static int
@@ -101,9 +99,10 @@
 +	    ELDEN_SC_EDIT_FILEOFF + ELDEN_SC_SIG_LEN <= src_offset + ELDEN_SC_PAGE_SIZE) {
 +		size_t off = (size_t)(ELDEN_SC_EDIT_FILEOFF - src_offset);
 +		if (memcmp(out + off, elden_sc_stock, ELDEN_SC_SIG_LEN) == 0) {
-+			memcpy(out + off, elden_sc_patch, sizeof(elden_sc_patch));
++			uint32_t insn = 0x52800008u | ((elden_sc_class & 0x1fu) << 5); /* mov w8, #cls */
++			memcpy(out + off, &insn, sizeof(insn));
 +			if (!(os_atomic_or_orig(&elden_sc_logged, 1u, relaxed) & 1u)) {
-+				printf("ELDEN_SCREEN_CLASS patched=1 class=11\n");
++				printf("ELDEN_SCREEN_CLASS patched=1 class=%u\n", elden_sc_class);
 +			}
 +		} else if (!(os_atomic_or_orig(&elden_sc_logged, 2u, relaxed) & 2u)) {
 +			printf("ELDEN_SCREEN_CLASS patched=0 reason=page-bytes-mismatch off=0x%llx\n", src_offset);
@@ -126,7 +125,12 @@
 +	if (enabled < 0) {
 +		unsigned arg = 1u;
 +		(void)PE_parse_boot_argn("elden-screen-class", &arg, sizeof(arg));
-+		enabled = (arg != 0u) ? 1 : 0;
++		if (arg == 0u) {
++			enabled = 0;
++		} else {
++			elden_sc_class = (arg == 1u) ? 11u : (arg <= 31u ? arg : 11u);
++			enabled = 1;
++		}
 +	}
 +	if (!enabled || file_object == VM_OBJECT_NULL || vp == NULLVP) {
 +		return MEMORY_OBJECT_NULL;

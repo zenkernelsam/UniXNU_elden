@@ -400,7 +400,10 @@ bool ArmDTPlatform::configure (IOService *provider)
           if (PE_parse_boot_argn ("elden-subtype", &subTypeArg, sizeof (subTypeArg)) && subTypeArg > 0) {
             stVal = (uint32_t)subTypeArg;
           } else if (strcmp (modelArg, "ipad13,4") == 0) {
-            stVal = 2388u; /* Authentic J517AP 11-inch iPad Pro subtype */
+            unsigned scArg = 1u;
+            (void)PE_parse_boot_argn ("elden-screen-class", &scArg, sizeof (scArg));
+            /* Align subtype to 12.9-inch (2732) when elden-screen-class=14 is requested; else J517AP 2388. */
+            stVal = (scArg == 14u) ? 2732u : 2388u;
           }
           if (stVal > 0) {
             if (OSData *stData = OSData::withBytes (&stVal, sizeof (stVal))) {
