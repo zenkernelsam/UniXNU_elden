@@ -377,10 +377,18 @@ def main():
         assert m
         new_args_tmpl = m.group(1)
         toks = new_args_tmpl.split()
-        assert 'elden-audio=0' in toks and 'egds=2' in toks
-        assert 'efcc=0' in toks and 'elden-dpu-panel-off=0' in toks
+        tok_keys = {t.split('=', 1)[0] for t in toks}
+        # Reject any non-zero efcc/panel-off/mmcx-off, and materialize explicit =0 if slimmed base omitted them.
         assert 'efcc=1' not in toks and 'elden-dpu-panel-off=1' not in toks and 'elden-dpu-panel-off=2' not in toks
         assert 'elden-mmcx-off=1' not in toks
+        if 'efcc' not in tok_keys:
+            toks.append('efcc=0')
+        if 'elden-dpu-panel-off' not in tok_keys:
+            toks.append('elden-dpu-panel-off=0')
+        new_args_tmpl = ' '.join(toks)
+        toml_tmpl = re.sub(r'args\s*=\s*"[^"]+"', f'args = "{new_args_tmpl}"', toml_tmpl, count=1)
+        assert 'elden-audio=0' in toks and 'egds=2' in toks
+        assert 'efcc=0' in toks and 'elden-dpu-panel-off=0' in toks
         ident = (
             ek_b + toml_tmpl.encode('utf-8')
             + files['EFI/UniXNU/Payloads/kernel.macho.adt']
