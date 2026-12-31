@@ -1437,7 +1437,7 @@ static void handle_open_url(int cfd, const char *query) {
     if (!g_objc_h) g_objc_h = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
     void *oh = g_objc_h;
     pthread_mutex_unlock(&g_hid_mu);
-    int opened = 0, used_sens = 0;
+    int opened = 0, used_sens = 0, st_ns = 0, st_url = 0, st_ws = 0, r_sens = -1, r_open = -1;
     if (oh) {
         fn_objc_getClass get_cls = (fn_objc_getClass)dlsym(oh, "objc_getClass");
         fn_sel_registerName reg_sel = (fn_sel_registerName)dlsym(oh, "sel_registerName");
@@ -1452,23 +1452,49 @@ static void handle_open_url(int cfd, const char *query) {
             void *nsurl_cls = get_cls("NSURL");
             void *lsw_cls = get_cls("LSApplicationWorkspace");
             void *cfstr = nsstr_cls ? msg_id_obj(nsstr_cls, reg_sel("stringWithUTF8String:"), url) : NULL;
+            st_ns = cfstr ? 1 : 0;
             void *nsurl = (nsurl_cls && cfstr) ? msg_id_obj(nsurl_cls, reg_sel("URLWithString:"), cfstr) : NULL;
+            st_url = nsurl ? 1 : 0;
             void *ws = lsw_cls ? msg_id(lsw_cls, reg_sel("defaultWorkspace")) : NULL;
+            st_ws = ws ? 1 : 0;
             if (ws && nsurl) {
-                if (msg_bool_oo(ws, reg_sel("openSensitiveURL:withOptions:"), nsurl, NULL)) {
-                    opened = 1;
-                    used_sens = 1;
-                } else if (msg_bool_obj(ws, reg_sel("openURL:"), nsurl)) {
-                    opened = 1;
+                r_sens = msg_bool_oo(ws, reg_sel("openSensitiveURL:withOptions:"), nsurl, NULL) ? 1 : 0;
+                if (r_sens == 1) { opened = 1; used_sens = 1; }
+                else {
+                    r_open = msg_bool_obj(ws, reg_sel("openURL:"), nsurl) ? 1 : 0;
+                    if (r_open == 1) opened = 1;
                 }
             }
         }
     }
-    char esc[640], resp[800];
+    char esc[640], resp[960];
     json_escape(url, esc, sizeof(esc));
-    snprintf(resp, sizeof(resp), "{\"ok\":%s,\"sensitive\":%d,\"url\":\"%s\"}\n",
-             opened ? "true" : "false", used_sens, esc);
+    snprintf(resp, sizeof(resp),
+        "{\"ok\":%s,\"sensitive\":%d,\"st_ns\":%d,\"st_url\":%d,\"st_ws\":%d,\"r_sens\":%d,\"r_open\":%d,\"url\":\"%s\"}\n",
+        opened ? "true" : "false", used_sens, st_ns, st_url, st_ws, r_sens, r_open, esc);
     send_http_json(cfd, opened ? 200 : 500, opened ? "OK" : "Internal Server Error", resp);
+}
+
+static int do_net_renew(char *out, size_t cap) {
+    struct stat st;
+    if (stat("/usr/sbin/ipconfig", &st) != 0) {
+        if (out && cap) snprintf(out, cap, "missing_ipconfig errno=%d", errno);
+        return -2;
+    }
+    char *argv[] = { "/usr/sbin/ipconfig", "set", "en0", "DHCP", NULL };
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, NULL);
+    int wstatus = -1;
+    if (rc == 0 && pid > 0) {
+        (void)waitpid(pid, &wstatus, 0);
+        int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+        if (out && cap) snprintf(out, cap, "ipconfig_dhcp spawn=0 exit=%d", exit_code);
+        console_log("ELDEN_LANINSTALLD net_renew ipconfig_dhcp exit=%d\n", exit_code);
+        return exit_code;
+    }
+    if (out && cap) snprintf(out, cap, "ipconfig_dhcp spawn_rc=%d errno=%d", rc, errno);
+    console_log("ELDEN_LANINSTALLD net_renew spawn_rc=%d\n", rc);
+    return rc ? rc : -1;
 }
 
 static void handle_unlock(int cfd, const char *query) {
@@ -2955,6 +2981,17 @@ static void handle_client(int cfd) {
         return;
     }
 
+    if (strcmp(target, "/net-renew") == 0 && strcmp(method, "GET") == 0) {
+        char detail[256] = {0};
+        int rc = do_net_renew(detail, sizeof(detail));
+        char resp[384];
+        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"rc\":%d,\"detail\":\"%s\"}\n",
+                 rc == 0 ? "true" : "false", rc, detail);
+        send_http_json(cfd, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", resp);
+        close(cfd);
+        return;
+    }
+
     if (strcmp(target, "/unlock") == 0 && strcmp(method, "GET") == 0) {
         handle_unlock(cfd, query);
         close(cfd);
@@ -3955,6 +3992,42 @@ static void *boot_sync_thread(void *arg) {
     int rc = run_sync_apps(sout, sizeof(sout));
     pthread_mutex_unlock(&g_install_mu);
     console_log("ELDEN_LANINSTALLD boot_sync rc=%d detail=%s\n", rc, sout);
+    /* G16.1-NET-01: Nudge DHCP once if en0 stays without a default IPv4 route / Global/IPv4. */
+    for (int try_n = 0; try_n < 12; try_n++) {
+        sleep(2);
+        struct ifaddrs *ifa = NULL;
+        int has_en0 = 0;
+        if (getifaddrs(&ifa) == 0 && ifa) {
+            for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+                if (p->ifa_name && strcmp(p->ifa_name, "en0") == 0 &&
+                    p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
+                    has_en0 = 1;
+                    break;
+                }
+            }
+            freeifaddrs(ifa);
+        }
+        if (!has_en0) continue;
+        struct sockaddr_in probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.sin_family = AF_INET;
+        probe.sin_port = htons(443);
+        (void)inet_pton(AF_INET, "1.1.1.1", &probe.sin_addr);
+        int ps = socket(AF_INET, SOCK_STREAM, 0);
+        int ok = 0;
+        if (ps >= 0) {
+            struct timeval tv = { 1, 0 };
+            setsockopt(ps, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (connect(ps, (struct sockaddr *)&probe, sizeof(probe)) == 0) ok = 1;
+            else if (errno != ENETUNREACH && errno != EHOSTUNREACH) ok = 1;
+            close(ps);
+        }
+        if (ok) break;
+        if (try_n == 4 || try_n == 8) {
+            char nd[128] = {0};
+            (void)do_net_renew(nd, sizeof(nd));
+        }
+    }
     return NULL;
 }
 

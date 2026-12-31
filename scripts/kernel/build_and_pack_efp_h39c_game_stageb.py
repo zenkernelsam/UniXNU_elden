@@ -1186,6 +1186,117 @@ def main() -> int:
     run([LLVM_AR, "--format=darwin", "rcs", str(new_ufs_ar), *ufs_members], cwd=ufs_ar_dir, env=env)
     print(f"[PASS] libShengUfs.a rebuilt (G16.1-AUTO-01 reboot fence ordering + halt flush + idempotency, 0 FP/SIMD)", flush=True)
 
+    # 4e. Rebuild NativeHidInput.late.o into WORK/disp_ar/libNativeLegacyDisplay.late.a
+    #     (G16.1-UX-01: In Range 0x32 + 118x190mm physical size + ScanTime 0x56 100us, keeping 100% Pencil 80B).
+    pen_mod_dir = "/mnt/d/Desktop/Git/Patch/Y700-Elden/archive/antigravity_work/wave38-patches/01-apple-pencil-mode"
+    if pen_mod_dir not in sys.path:
+        sys.path.insert(0, pen_mod_dir)
+    import NativeHidInputPen80B  # type: ignore
+    active_hid_src = WT / "profiles/gui-build/sources/a09dd7056f4855b4/NativeHidInput.cpp"
+    hid_text = NativeHidInputPen80B.derive_single_digitizer_hid_80b(active_hid_src.read_text(encoding="utf-8"))
+    hid_text = rep_once(
+        hid_text,
+        "#define FINGER_DESC \\\n"
+        "    0x09,0x22,0xa1,0x02, 0x09,0x42,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x01,0x81,0x02, 0x09,0x47,0x81,0x02, 0x75,0x06,0x95,0x01,0x81,0x03, \\\n"
+        "    0x09,0x51,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02, \\\n"
+        "    0x05,0x01,0x09,0x30,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x01,0x81,0x02, 0x09,0x31,0x81,0x02, 0x05,0x0d, 0xc0,",
+        "#define FINGER_DESC \\\n"
+        "    0x09,0x22,0xa1,0x02, 0x09,0x42,0x09,0x47,0x09,0x32,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02, 0x75,0x05,0x95,0x01,0x81,0x03, \\\n"
+        "    0x09,0x51,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02, \\\n"
+        "    0xa4,0x05,0x01,0x75,0x10,0x35,0x00,0x65,0x11,0x55,0x0f, \\\n"
+        "    0x09,0x30,0x15,0x00,0x26,0xff,0x7f,0x46,0x76,0x00,0x95,0x01,0x81,0x02, \\\n"
+        "    0x09,0x31,0x46,0xbe,0x00,0x81,0x02, 0xb4, 0xc0,",
+        "NativeHidInput.cpp G16.1-UX-01 FINGER_DESC",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "    0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,0xc0",
+        "    0x09,0x54,0x75,0x08,0x95,0x01,0x15,0x00,0x26,0xff,0x00,0x81,0x02,\n"
+        "    0x09,0x56,0x27,0xff,0xff,0x00,0x00,0x55,0x0c,0x66,0x01,0x10,0x75,0x10,0x95,0x01,0x81,0x02,0xc0",
+        "NativeHidInput.cpp G16.1-UX-01 ScanTime",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "enum {kPenContact=11,kTouchReport=1+TOUCH_FINGERS*6+1,kStylusBytes=10,kPoseBytes=8,kTouchReportStylus=kTouchReport+kStylusBytes+kPoseBytes};",
+        "enum {kPenContact=11,kTouchScanOff=1+TOUCH_FINGERS*6+1,kTouchReport=kTouchScanOff+2,kStylusBytes=10,kPoseBytes=8,kTouchReportStylus=kTouchReport+kStylusBytes+kPoseBytes};\n"
+        "static inline void putTouchScanTime(unsigned char *r){uint64_t t=0;__asm__ volatile(\"mrs %0,cntpct_el0\":\"=r\"(t));const uint16_t s=(uint16_t)((t/1920ULL)&0xffffu);r[kTouchScanOff]=(unsigned char)s;r[kTouchScanOff+1]=(unsigned char)(s>>8);}",
+        "NativeHidInput.cpp G16.1-UX-01 kTouchReport=64",
+    )
+    if hid_text.count("f[0]=3;") != 2:
+        raise RuntimeError(f"expected 2 f[0]=3; occurrences (touchSend + penMergedSend), got {hid_text.count('f[0]=3;')}")
+    hid_text = hid_text.replace("f[0]=3;", "f[0]=7;")
+    hid_text = rep_once(
+        hid_text,
+        "        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;\n        const size_t reportLen=self->penStylus?kTouchReportStylus:kTouchReport;",
+        "        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;\n        putTouchScanTime(report);\n        const size_t reportLen=self->penStylus?kTouchReportStylus:kTouchReport;",
+        "NativeHidInput.cpp G16.1-UX-01 touchSend scanTime",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;\n        IOBufferMemoryDescriptor *buffer=touchReportBuffer;\n        bool owned=false;\n        if(buffer && buffer->getCapacity()>=kTouchReportStylus) {",
+        "        report[1+TOUCH_FINGERS*6]=(unsigned char)slot;\n        putTouchScanTime(report);\n        IOBufferMemoryDescriptor *buffer=touchReportBuffer;\n        bool owned=false;\n        if(buffer && buffer->getCapacity()>=kTouchReportStylus) {",
+        "NativeHidInput.cpp G16.1-UX-01 penMergedSend scanTime",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "unsigned char overflowUpReport[1+TOUCH_FINGERS*6+1]={3};",
+        "unsigned char overflowUpReport[kTouchReportStylus]={3};",
+        "NativeHidInput.cpp G16.1-UX-01 overflowUpReport size",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "overflowUpReport[1+TOUCH_FINGERS*6]=(unsigned char)overflowUpSlot;",
+        "overflowUpReport[1+TOUCH_FINGERS*6]=(unsigned char)overflowUpSlot;\n            putTouchScanTime(overflowUpReport);",
+        "NativeHidInput.cpp G16.1-UX-01 overflowUpReport scanTime",
+    )
+    hid_text = rep_once(
+        hid_text,
+        "IOBufferMemoryDescriptor *upBuf=IOBufferMemoryDescriptor::withBytes(overflowUpReport,sizeof(overflowUpReport),kIODirectionNone);",
+        "IOBufferMemoryDescriptor *upBuf=IOBufferMemoryDescriptor::withBytes(overflowUpReport,self->penStylus?kTouchReportStylus:kTouchReport,kIODirectionNone);",
+        "NativeHidInput.cpp G16.1-UX-01 overflowUpReport len",
+    )
+    new_hid_src = WORK / "NativeHidInput.cpp"
+    new_hid_src.write_text(hid_text, encoding="utf-8")
+    disp_ar_dir = WORK / "disp_ar"
+    disp_ar_dir.mkdir()
+    run([LLVM_AR, "x", str(H39B_DIR / "disp_ar/libNativeLegacyDisplay.late.a")], cwd=disp_ar_dir, env=env)
+    old_hid_o = WORK / "NativeHidInput.late.old.o"
+    shutil.copy2(disp_ar_dir / "NativeHidInput.late.o", old_hid_o)
+    hid_idx = next(i for i, j in enumerate(ncap["jobs"]) if j["file"].endswith("/NativeHidInput.cpp"))
+    hcmd = strip_sanitizers(list(nres[str(hid_idx)]["command"]))
+    if "-ivfsoverlay" in hcmd:
+        hvi = hcmd.index("-ivfsoverlay") + 1
+        hov = json.loads(Path(hcmd[hvi]).read_text(encoding="utf-8"))
+        hov["fallthrough"] = True
+        hov_p = WORK / "NativeHidInput.v7.overlay.json"
+        hov_p.write_text(json.dumps(hov), encoding="utf-8")
+        hcmd[hvi] = str(hov_p)
+    old_hsrc = next(x for x in hcmd if x.endswith("/NativeHidInput.cpp"))
+    hcmd[hcmd.index(old_hsrc)] = str(new_hid_src)
+    raw_hid_o = WORK / "NativeHidInput.o"
+    new_hid_o = WORK / "NativeHidInput.late.o"
+    hcmd[hcmd.index("-o") + 1] = str(raw_hid_o)
+    hcmd = [a for a in hcmd if a not in ("-vectorize-loops", "-vectorize-slp")]
+    ins_h = hcmd.index("-cc1") + 1
+    hcmd = hcmd[:ins_h] + [*macro_prefix, "-target-feature", "-neon", "-target-feature", "-fp-armv8"] + hcmd[ins_h:]
+    run(hcmd, cwd=gpu_cwd, env=env)
+    run([
+        LLVM_OBJCOPY, "--remove-section=__DATA,__mod_init_func",
+        "--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp",
+        str(raw_hid_o), str(new_hid_o),
+    ], cwd=WORK, env=env)
+    assert_zero_fp_simd_obj(new_hid_o, "NativeHidInput.late.o(v7)")
+    hid_nm = subprocess.check_output([LLVM_NM, str(new_hid_o)], text=True)
+    if "_elden_pen_set_sink" not in hid_nm or "__GLOBAL__sub_I_NativeHidInput.cpp" not in hid_nm:
+        raise RuntimeError("NativeHidInput.late.o missing pen sink or static init symbol")
+    if mod_init_size(new_hid_o) != 0:
+        raise RuntimeError(f"NativeHidInput.late.o unexpected mod_init={mod_init_size(new_hid_o)}")
+    shutil.copy2(new_hid_o, disp_ar_dir / "NativeHidInput.late.o")
+    disp_members = sorted(p.name for p in disp_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
+    new_disp_ar = disp_ar_dir / "libNativeLegacyDisplay.late.a"
+    run([LLVM_AR, "--format=darwin", "rcs", str(new_disp_ar), *disp_members], cwd=disp_ar_dir, env=env)
+    print(f"[PASS] libNativeLegacyDisplay.late.a rebuilt (NativeHidInput InRange+118x190mm+ScanTime+Pencil80B, 0 FP/SIMD)", flush=True)
+
     # 5. Relink native.macho atop H39c link_cmd.json + H39b link.filelist
     lc = json.loads((H39C_DIR / "link_cmd.json").read_text(encoding="utf-8"))
     new_lc = []
@@ -1194,6 +1305,7 @@ def main() -> int:
     gpu_swapped = 0
     pmic_swapped = 0
     ufs_swapped = 0
+    disp_swapped = 0
     skip = False
     for a in lc:
         if skip:
@@ -1220,6 +1332,9 @@ def main() -> int:
         elif a.endswith("/libShengUfs.a"):
             new_lc.append(a[:-len(a.split(",")[-1])] + str(new_ufs_ar) if "," in a else str(new_ufs_ar))
             ufs_swapped += 1
+        elif a.endswith("/libNativeLegacyDisplay.late.a"):
+            new_lc.append(a[:-len(a.split(",")[-1])] + str(new_disp_ar) if "," in a else str(new_disp_ar))
+            disp_swapped += 1
         else:
             new_lc.append(a)
     if pcie_swapped != 1:
@@ -1232,6 +1347,8 @@ def main() -> int:
         raise RuntimeError(f"expected exactly 1 libEldenPmicClient.a swap, got {pmic_swapped}")
     if ufs_swapped != 1:
         raise RuntimeError(f"expected exactly 1 libShengUfs.a swap, got {ufs_swapped}")
+    if disp_swapped != 1:
+        raise RuntimeError(f"expected exactly 1 libNativeLegacyDisplay.late.a swap, got {disp_swapped}")
     src_fl = (H39B_DIR / "link.filelist").read_text(encoding="utf-8").splitlines()
     out_fl = []
     replaced = {"264": 0, "564": 0, "594": 0, "584": 0}
