@@ -294,6 +294,11 @@ def check_boot_img_forbidden_boot_args(
     args_bytes = len(args_str.encode("utf-8"))
     if args_bytes > max_args_bytes:
         return False, f"boot-args length {args_bytes} B > max {max_args_bytes} B"
+    toks_xnu = set(args_str.split())
+    gop_vals = [t.split("=", 1)[1].lower() for t in toks_xnu if t.startswith("elden-gop-console=")]
+    has_gop_on = ("elden-gop-console" in toks_xnu) or any(v not in ("0", "false", "") for v in gop_vals)
+    if not has_gop_on:
+        return False, "default xnu entry missing mandatory enabled elden-gop-console (pe_init.c:533 early crash guard)"
     bad: list[str] = []
     for entry in entries:
         eid = entry.get("id", "?")

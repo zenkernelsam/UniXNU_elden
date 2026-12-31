@@ -241,10 +241,14 @@ void on_link_update(const nw_wifi_status *st) {
         '  if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;',
         '  mbuf_setnextpkt(m, nullptr);\n'
         '  if (gRxBatchEnabled) {\n'
+        '    bool flush_now = false;\n'
+        '    if (gLock) lck_mtx_lock(gLock);\n'
         '    if (!gRxBatchHead) gRxBatchHead = gRxBatchTail = m;\n'
         '    else { mbuf_setnextpkt(gRxBatchTail, m); gRxBatchTail = m; }\n'
         '    gRxBatchPkts++; gRxBatchBytes += static_cast<uint32_t>(length);\n'
-        '    if (gRxBatchPkts >= 64u) elden_wifi_net_rx_flush();\n'
+        '    flush_now = (gRxBatchPkts >= 64u);\n'
+        '    if (gLock) lck_mtx_unlock(gLock);\n'
+        '    if (flush_now) elden_wifi_net_rx_flush();\n'
         '  } else {\n'
         '    struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);\n'
         '    const errno_t e = ifnet_input(gIf, m, &inc);\n'
@@ -513,10 +517,16 @@ static mbuf_t gRxBatchHead = nullptr, gRxBatchTail = nullptr;
 static uint32_t gRxBatchPkts = 0, gRxBatchBytes = 0;
 static bool gRxBatchEnabled = true;
 extern "C" void elden_wifi_net_rx_flush(void) {
-  mbuf_t head = gRxBatchHead;
+  mbuf_t head = nullptr;
+  uint32_t pkts = 0, bytes = 0;
+  if (gLock) lck_mtx_lock(gLock);
+  head = gRxBatchHead;
+  if (head) {
+    pkts = gRxBatchPkts; bytes = gRxBatchBytes;
+    gRxBatchHead = gRxBatchTail = nullptr; gRxBatchPkts = 0; gRxBatchBytes = 0;
+  }
+  if (gLock) lck_mtx_unlock(gLock);
   if (!head) return;
-  const uint32_t pkts = gRxBatchPkts, bytes = gRxBatchBytes;
-  gRxBatchHead = gRxBatchTail = nullptr; gRxBatchPkts = 0; gRxBatchBytes = 0;
   if (!gIf) { mbuf_freem_list(head); return; }
   struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = pkts; inc.bytes_in = bytes;
   const errno_t e = ifnet_input(gIf, head, &inc);
@@ -560,11 +570,17 @@ extern "C" void elden_wifi_net_stop_begin(void){
   native_wifi_logf(6,"ELDEN_WIFI_BTCOEX_SPSC stop purged=%u wbm_rec=%u eapol=%u",
       purged,gBtcoexArb.wbm_stall_recoveries,gBtcoexArb.eapol_completed);
   __atomic_store_n(&gStopping,1u,__ATOMIC_RELEASE);
+  elden_wifi_net_rx_flush();
   // Retain callbacks/services/interface storage until reset. Do not claim an
   // asynchronous ifnet detach is complete while callbacks can still execute.
 }
 extern "C" int elden_wifi_net_drain(void){
   if(!__atomic_load_n(&gStopping,__ATOMIC_ACQUIRE)||__atomic_load_n(&gInFlight,__ATOMIC_ACQUIRE))return EBUSY;
+  mbuf_t leftover=nullptr;
+  if(gLock)lck_mtx_lock(gLock);
+  leftover=gRxBatchHead; gRxBatchHead=gRxBatchTail=nullptr; gRxBatchPkts=0; gRxBatchBytes=0;
+  if(gLock)lck_mtx_unlock(gLock);
+  if(leftover)mbuf_freem_list(leftover);
   if(gIf)ifnet_set_flags(gIf,0,IFF_UP|IFF_RUNNING);
   return 0;
 }

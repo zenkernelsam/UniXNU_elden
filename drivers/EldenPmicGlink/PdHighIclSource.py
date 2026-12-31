@@ -427,6 +427,18 @@ def client():
     text = replace(text, old_poll_tx, new_poll_tx)
     text = replace(
         text,
+        "                if(result==EldenUcsiCycle){publishUcsi(ucsi);clock_interval_to_deadline(3000,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}",
+        "                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u))?7500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}",
+    )
+    text = replace(
+        text,
+        "                clock_interval_to_deadline(3000,kMillisecondScale,&nextRefresh);",
+        "                /* Keep >=3000 ms headroom before committedExpiry (10000 - ageMs) including 500 ms idle sleep. */\n"
+        "                const uint32_t pollGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u)&&ageMs<1000u)?6000u:3000u;\n"
+        "                clock_interval_to_deadline(pollGapMs,kMillisecondScale,&nextRefresh);",
+    )
+    text = replace(
+        text,
         "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready))?5:50,kMillisecondScale);",
         "        const bool pmicBusy=(poll.pending||healthProbe.pending||healthProbe.active||ucsi.pending||ucsi.polling||notify.pending||icl.pending||fccLimPending||prop28RestorePending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready));\n"
         "        const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);\n"

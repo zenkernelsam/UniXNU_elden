@@ -75,16 +75,22 @@ struct Overlay {
 
   // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise it is initialised: bitmap
   // first, header last, so a tear leaves no valid header.
-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false)
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool discard = false, uint8_t *zeroScratch = nullptr, uint32_t maxChunk = 1)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     uint64_t bb = bitmapBlocks (pages);
+    uint32_t chunkCap = maxChunk ? maxChunk : 1u;
     uint8_t block[kBlock];
     if (!pages || !ops.read (0, 1, block)) return Open::Failed;
     header = checkHeader (block, pages, seed, &generation);
     if (header == 0 && discard && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
     if (header == 0) {
-      for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
+      for (uint64_t b = 0; b < bb;) {
+        uint64_t rem = bb - b;
+        uint32_t n = rem < chunkCap ? uint32_t (rem) : chunkCap;
+        if (!ops.read (1 + b, n, bitmap + b * kBlock)) return Open::Failed;
+        b += n;
+      }
       // Bits past the last page must be clear, or the loader would read blocks outside the window.
       for (uint64_t i = pages; i < bb * 8ULL * kBlock; ++i) if (has (i)) return Open::Failed;
       for (uint64_t i = 0; i < pages; ++i) present += has (i);
@@ -94,7 +100,15 @@ struct Overlay {
     memset (bitmap, 0, bb * kBlock);
     if (ro) return Open::Blank;
     uint8_t zero[kBlock] = {};
-    for (uint64_t b = 0; b < bb; ++b) if (!ops.write (1 + b, 1, zero)) return Open::Failed;
+    const uint8_t *zbuf = zeroScratch ? zeroScratch : zero;
+    uint32_t zcap = zeroScratch ? chunkCap : 1u;
+    if (zeroScratch) memset (zeroScratch, 0, uint64_t (zcap) * kBlock);
+    for (uint64_t b = 0; b < bb;) {
+      uint64_t rem = bb - b;
+      uint32_t n = rem < zcap ? uint32_t (rem) : zcap;
+      if (!ops.write (1 + b, n, zbuf)) return Open::Failed;
+      b += n;
+    }
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
     encodeHeader (block, pages, seed, generation);

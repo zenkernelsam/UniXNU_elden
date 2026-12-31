@@ -38,7 +38,7 @@ def _make_fake_boot_img(toml_text: str, corrupt_fat2: bool = False) -> bytes:
 def test_ci_fat16_gate() -> None:
     good_toml = (
         '[boot]\ntimeout = 8\ndefault = "xnu"\n\n'
-        '[[entry]]\nid = "xnu"\nargs = "-v elden-audio=0 efcc=0 elden-dpu-panel-off=0 elden-dt2w-fix=1 elden-bt-le-fix=1"\n'
+        '[[entry]]\nid = "xnu"\nargs = "-v elden-gop-console elden-audio=0 efcc=0 elden-dpu-panel-off=0 elden-dt2w-fix=1 elden-bt-le-fix=1"\n'
     )
     with tempfile.TemporaryDirectory() as td:
         p_good = pathlib.Path(td) / "good.img"
@@ -57,6 +57,8 @@ def test_ci_fat16_gate() -> None:
             ("bad_timeout", good_toml.replace("timeout = 8", "timeout = 0")),
             ("efcc1", good_toml.replace("efcc=0", "efcc=1")),
             ("over_729", good_toml.replace("elden-audio=0", "elden-audio=0 " + "x=1 " * 200)),
+            ("missing_gop_console", good_toml.replace("elden-gop-console ", "")),
+            ("gop_console_zero", good_toml.replace("elden-gop-console", "elden-gop-console=0")),
         ]:
             pb = pathlib.Path(td) / f"{bad_label}.img"
             pb.write_bytes(_make_fake_boot_img(bad_toml))

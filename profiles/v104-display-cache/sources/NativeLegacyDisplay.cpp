@@ -329,13 +329,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             eldenPowerLog(buf);
         }
         if(gopVsyncPauseOnOff) {
-            if(wantOff) {
-                vsyncPausedOff=true;
-                vsyncPllAnchor=0;
-            } else if(vsyncPausedOff) {
-                vsyncPausedOff=false;
-                vsyncPllAnchor=0;
-                vsyncLastTickAbs=0;
+            auto apply = [](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+                NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(owner);
+                const bool off=(arg!=nullptr);
+                if(off) {
+                    self->vsyncPausedOff=true;
+                    self->vsyncPllAnchor=0;
+                    if(self->vsyncTimer) { self->vsyncTimer->cancelTimeout(); self->vsyncArmed=false; }
+                } else if(self->vsyncPausedOff) {
+                    self->vsyncPausedOff=false;
+                    self->vsyncPllAnchor=0;
+                    self->vsyncLastTickAbs=0;
+                    if(self->vsyncTimer && self->vsyncArmed) { self->vsyncTimer->cancelTimeout(); self->vsyncArmed=false; }
+                    self->armVsync();
+                }
+                return kIOReturnSuccess;
+            };
+            if(IOWorkLoop *loop=getWorkLoop()) {
+                loop->runAction(apply,this,wantOff?reinterpret_cast<void *>(1):nullptr);
+            } else {
+                apply(this,wantOff?reinterpret_cast<void *>(1):nullptr,nullptr,nullptr,nullptr);
             }
         }
         if(&elden_touch_screen_state_changed)elden_touch_screen_state_changed();
@@ -700,7 +713,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000ull;
     }
     uint32_t irqSafetyTimeoutUs() const {
-        return gopT104LocklessFence ? 8000u : 2000u;
+        return gopT104LocklessFence ? 5000u : 2000u;
     }
     void logPllStats(const char *tag) {
         const uint32_t minUs=vsyncPeriodMinUs==0xffffffffu?0u:vsyncPeriodMinUs;
@@ -740,7 +753,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
     void armVsync() {
-        if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
+        if(!vsyncTimer || vsyncArmed || vsyncPausedOff || !vsyncWanted())return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
         vsyncTimer->wakeAtTime(kIOTimeOptionsWithLeeway,vsyncNext,0);native_legacy_vsync_observed(0,vsyncHz);
     }
@@ -775,15 +788,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
         if(vsyncPausedOff) {
-            uint64_t backoffAbs=0;
-            nanoseconds_to_absolutetime(200000000ull,&backoffAbs);
-            vsyncNext=now+(backoffAbs?backoffAbs:vsyncInterval);
-            vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
+            /* Gate-serialized cancelTimeout() in updateScreenPowerState() owns stop/resume;
+             * do not re-arm a 200 ms backoff timer if a tick drained concurrently. */
             return;
         }
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;++vsyncLateCount;native_legacy_vsync_observed(3,vsyncHz);}
-        // M4.7 P0-6 (c01b760): smooth PLL phase-lock of vsyncNext to vsyncPllAnchor.
+        // M4.7 P0-6 (c01b760) + Sprint 16C: refresh vsyncPllAnchor from real HW VSync IRQ timestamp when active.
+        if(gopVsyncPll && elden_dpu_direct::isActive()) {
+            const uint64_t irqTs=elden_dpu_direct::lastVsyncTimestampAbs();
+            if(irqTs && now>=irqTs && (now-irqTs)<=vsyncInterval*16ull) vsyncPllAnchor=irqTs;
+        }
         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;

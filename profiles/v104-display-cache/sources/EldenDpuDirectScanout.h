@@ -415,6 +415,7 @@ struct DirectRuntime {
     volatile uint32_t   waiterGen;
     volatile uint64_t   isrHits;
     volatile uint64_t   isrStrays;
+    volatile uint64_t   lastVsyncIrqAbs;
     uint64_t            stormWindowStartTicks;
     uint64_t            stormWindowTicks;
     uint32_t            stormWindowStrays;
@@ -593,6 +594,9 @@ static void directVsyncIsr(void *ctx) {
             elden_dpu_smmu::dsbSy();
             __atomic_fetch_or(&rt->irqStickyBits, mine, __ATOMIC_RELEASE);
             __atomic_fetch_add(&rt->isrHits, 1ull, __ATOMIC_RELAXED);
+            if ((mine & kVsyncIntf1Bit) != 0u) {
+                __atomic_store_n(&rt->lastVsyncIrqAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+            }
             __atomic_add_fetch(&rt->waiterGen, 1u, __ATOMIC_RELEASE);
             thread_wakeup_prim(reinterpret_cast<event_t>(const_cast<uint32_t *>(&rt->waiterGen)),
                                FALSE, THREAD_AWAKENED);
@@ -1491,6 +1495,11 @@ static __attribute__((noinline)) bool tryDirectUbwcScanout(OSObject *surface,
 } // namespace elden_dpu_direct
 
 #ifndef ELDEN_DPU_DIRECT_HOST_TEST
+namespace elden_dpu_direct {
+inline uint64_t lastVsyncTimestampAbs() {
+    return __atomic_load_n(&gDirect.lastVsyncIrqAbs, __ATOMIC_ACQUIRE);
+}
+}
 extern "C" bool elden_dpu_try_direct_ubwc_scanout(OSObject *surface,
                                                   IOMemoryDescriptor *memory,
                                                   uint32_t width,

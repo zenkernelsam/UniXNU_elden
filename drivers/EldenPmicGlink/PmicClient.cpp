@@ -363,7 +363,7 @@ static void worker(void *,wait_result_t) {
             if(ucsiEnable==1 && message.size>=4 && messageOwner(message.bytes)==ELDEN_UCSI_OWNER) {
                 int result=elden_ucsi_receive(&ucsi,message.bytes,message.size);
                 if(!ucsi.pending)ucsiDeadline=0;
-                if(result==EldenUcsiCycle){publishUcsi(ucsi);clock_interval_to_deadline(3000,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}
+                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u))?7500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}
                 continue;
             }
             if(notifyEnable==1 && message.size>=12 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER &&
@@ -406,7 +406,9 @@ static void worker(void *,wait_result_t) {
                 if(policyEnable==1&&poll.committed.valid==((UINT64_C(1)<<EldenChargeFieldCount)-1))
                     elden_charge_policy_observe(&chargePolicy,poll.committed.cycle,
                         poll.committed.value[EldenChargeCapacity].raw,poll.committed.value[EldenChargeEnabled].raw);
-                clock_interval_to_deadline(3000,kMillisecondScale,&nextRefresh);
+                /* Keep >=3000 ms headroom before committedExpiry (10000 - ageMs). */
+                const uint32_t pollGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u) && ageMs<1000u)?6000u:3000u;
+                clock_interval_to_deadline(pollGapMs,kMillisecondScale,&nextRefresh);
                 const uint32_t remaining=ageMs>=10000?0u:10000u-(uint32_t)ageMs;
                 clock_interval_to_deadline(remaining,kMillisecondScale,&committedExpiry);
                 cycleStart=poll.active?completed:0;staleReported=false;
