@@ -1,25 +1,149 @@
 #!/usr/bin/env python3
 """
-Wave 14.2-HW-2: Read-only CI kernel/object/boot-image verifier for UniXNU_elden.
+Wave 14.2-HW-2 / Goal 16 Sprint 16A: Read-only CI kernel/object/boot-image verifier for UniXNU_elden.
 
 Ports Baldur's `_check_no_fixup_imports()` (LC_DYLD_CHAINED_FIXUPS 0x80000034
 imports_count == 0 check) plus Elden invariants:
   - native.macho: 0 chained-fixup imports & __DATA,__mod_init_func == 824 B (configurable)
   - ARM64 .o objects: 0 FP/SIMD instructions (via llvm-objdump) & 0 mod_init
-  - boot image: DarwinBoot auto-countdown (`timeout = 8`, `default = "xnu"`) intact
+  - boot image: REAL gzip + FAT16 decompression of ANDROID! boot image to inspect
+    EFI/UniXNU/unixnu.toml (`timeout = 8`, `default = "xnu"`, `len(args) <= 1023`,
+    FAT1 == FAT2, and zero forbidden boot-args such as `amfi_get_out_of_my_way` or
+    retired `elden-ufs-adapt-spin=1`).
 """
 import argparse
+import gzip
 import pathlib
 import re
 import struct
 import subprocess
 import sys
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback (WSL Ubuntu 22.04)
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        class _MiniToml:
+            @staticmethod
+            def _strip_comment(line: str) -> str:
+                in_s = False
+                in_d = False
+                esc = False
+                for idx, ch in enumerate(line):
+                    if esc:
+                        esc = False
+                        continue
+                    if ch == "\\" and in_d:
+                        esc = True
+                        continue
+                    if ch == "'" and not in_d:
+                        in_s = not in_s
+                    elif ch == '"' and not in_s:
+                        in_d = not in_d
+                    elif ch == "#" and not in_s and not in_d:
+                        return line[:idx]
+                return line
+
+            @staticmethod
+            def _set_nested(root: dict, dotted: str, is_array: bool) -> dict:
+                parts = [p.strip() for p in dotted.split(".") if p.strip()]
+                cur = root
+                for part in parts[:-1]:
+                    nxt = cur.get(part)
+                    if isinstance(nxt, list):
+                        cur = nxt[-1]
+                    elif isinstance(nxt, dict):
+                        cur = nxt
+                    else:
+                        cur[part] = {}
+                        cur = cur[part]
+                leaf = parts[-1]
+                if is_array:
+                    lst = cur.setdefault(leaf, [])
+                    tbl: dict = {}
+                    lst.append(tbl)
+                    return tbl
+                tbl = cur.get(leaf)
+                if not isinstance(tbl, dict):
+                    tbl = {}
+                    cur[leaf] = tbl
+                return tbl
+
+            @classmethod
+            def loads(cls, text: str) -> dict:
+                data: dict = {}
+                cur: dict = data
+                lines = text.splitlines()
+                i = 0
+                while i < len(lines):
+                    raw_line = lines[i]
+                    i += 1
+                    line = cls._strip_comment(raw_line).strip()
+                    if not line:
+                        continue
+                    if line.startswith("[[") and line.endswith("]]"):
+                        cur = cls._set_nested(data, line[2:-2].strip(), is_array=True)
+                        continue
+                    if line.startswith("[") and line.endswith("]"):
+                        cur = cls._set_nested(data, line[1:-1].strip(), is_array=False)
+                        continue
+                    if "=" not in line:
+                        continue
+                    k, v = [p.strip() for p in line.split("=", 1)]
+                    if v.startswith('"""'):
+                        rest = v[3:]
+                        if '"""' in rest:
+                            val = rest.split('"""', 1)[0]
+                        else:
+                            buf = [rest] if rest else []
+                            while i < len(lines):
+                                ln = lines[i]
+                                i += 1
+                                if '"""' in ln:
+                                    head = ln.split('"""', 1)[0]
+                                    buf.append(head)
+                                    break
+                                buf.append(ln)
+                            val = "\n".join(buf)
+                        cur[k] = val
+                    elif (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+                        cur[k] = v[1:-1]
+                    elif v.lower() == "true":
+                        cur[k] = True
+                    elif v.lower() == "false":
+                        cur[k] = False
+                    else:
+                        try:
+                            cur[k] = int(v, 0)
+                        except ValueError:
+                            cur[k] = v
+                return data
+        tomllib = _MiniToml()  # type: ignore[assignment]
+
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+from boot_formats import Fat  # noqa: E402
+
 MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
 FP_SIMD_RE = re.compile(
     r"\b(?:[bhsdqv]\d+|fmadd|fmsub|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|ld1|st1|dup|eor\s+v|and\s+v|orr\s+v)\b"
+)
+FAT_OFFSET_AFTER_SHIM_UEFI = 0x400080
+
+FORBIDDEN_BOOT_ARGS = (
+    "amfi_get_out_of_my_way",
+    "cs_enforcement_disable",
+    "amfi_allow_any_signature",
+    "elden-ufs-adapt-spin=1",
+    "elden-smmu-huge=1",
+    "elden-cs-skip=1",
+    "elden-dpu-panel-off=1",
+    "elden-dpu-panel-off=2",
 )
 
 
@@ -96,15 +220,92 @@ def check_obj_zero_fp_simd(obj_path: pathlib.Path, llvm_objdump: str) -> tuple[b
     return True, "0 FP/SIMD"
 
 
-def check_boot_img_darwinboot_timeout(img_path: pathlib.Path) -> tuple[bool, str]:
+def read_unixnu_toml_from_boot_img(img_path: pathlib.Path) -> tuple[bool, dict | str]:
     raw = img_path.read_bytes()
-    has_timeout = b"timeout = 8" in raw or b"timeout=8" in raw
-    has_default_xnu = b'default = "xnu"' in raw or b'default="xnu"' in raw
-    if not has_timeout:
-        return True, "note: timeout=8 not found uncompressed in outer image (likely gzip/FAT-wrapped)"
-    if has_default_xnu:
-        return True, 'DarwinBoot auto-countdown intact (timeout = 8, default = "xnu")'
-    return False, "timeout = 8 found without default = \"xnu\""
+    if len(raw) < 4096 or raw[:8] != b"ANDROID!":
+        return False, "not an ANDROID! boot image"
+    ksize = struct.unpack_from("<I", raw, 8)[0]
+    if ksize == 0 or 4096 + ksize > len(raw):
+        return False, f"invalid kernel_size={ksize} (img={len(raw)})"
+    try:
+        payload = gzip.decompress(raw[4096:4096 + ksize])
+    except Exception as exc:
+        return False, f"gzip decompress failed: {exc}"
+    if len(payload) <= FAT_OFFSET_AFTER_SHIM_UEFI:
+        return False, f"decompressed payload too small: {len(payload)}"
+    fat_bytes = payload[FAT_OFFSET_AFTER_SHIM_UEFI:]
+    if fat_bytes[:3] != b"\xeb\x3c\x90":
+        alt_off = payload.find(b"\xeb\x3c\x90", 0x1000)
+        if alt_off < 0:
+            return False, "FAT16 boot sector not found in decompressed payload"
+        fat_bytes = payload[alt_off:]
+    try:
+        fat = Fat(fat_bytes)
+        if fat.bits != 16:
+            return False, f"expected FAT16, got FAT{fat.bits}"
+        if fat.data[510:512] != b"\x55\xaa":
+            return False, f"invalid FAT16 boot signature: {fat.data[510:512].hex()}"
+        if fat.fats != 2:
+            return False, f"expected 2 FAT copies, got {fat.fats}"
+        fat_len = fat.fat_sectors * fat.bps
+        f1_off = fat.reserved * fat.bps
+        f2_off = f1_off + fat_len
+        if fat.data[f1_off:f1_off + fat_len] != fat.data[f2_off:f2_off + fat_len]:
+            return False, "FAT1 != FAT2 mirror mismatch"
+        toml_raw = fat.read("EFI/UniXNU/unixnu.toml")
+        cfg = tomllib.loads(toml_raw.decode("utf-8"))
+        return True, cfg
+    except Exception as exc:
+        return False, f"FAT16/TOML parse failed: {exc}"
+
+
+def check_boot_img_darwinboot_timeout(img_path: pathlib.Path, cfg: dict | None = None) -> tuple[bool, str]:
+    if cfg is None:
+        ok, res = read_unixnu_toml_from_boot_img(img_path)
+        if not ok:
+            return False, str(res)
+        cfg = res  # type: ignore[assignment]
+    boot_sec = cfg.get("boot", {})
+    timeout = boot_sec.get("timeout")
+    default = boot_sec.get("default")
+    if timeout != 8:
+        return False, f"DarwinBoot timeout={timeout!r} (expected 8)"
+    if default != "xnu":
+        return False, f'DarwinBoot default={default!r} (expected "xnu")'
+    return True, 'DarwinBoot FAT16 verified (timeout=8, default="xnu", FAT1==FAT2)'
+
+
+def check_boot_img_forbidden_boot_args(
+    img_path: pathlib.Path,
+    cfg: dict | None = None,
+    allow_efcc1: bool = False,
+    max_args_bytes: int = 1023,
+) -> tuple[bool, str]:
+    if cfg is None:
+        ok, res = read_unixnu_toml_from_boot_img(img_path)
+        if not ok:
+            return False, str(res)
+        cfg = res  # type: ignore[assignment]
+    entries = cfg.get("entry", [])
+    xnu_entries = [e for e in entries if e.get("id") == "xnu"]
+    if len(xnu_entries) != 1:
+        return False, f"expected 1 xnu entry, got {len(xnu_entries)}"
+    args_str = xnu_entries[0].get("args", "")
+    args_bytes = len(args_str.encode("utf-8"))
+    if args_bytes > max_args_bytes:
+        return False, f"boot-args length {args_bytes} B > max {max_args_bytes} B"
+    bad: list[str] = []
+    for entry in entries:
+        eid = entry.get("id", "?")
+        etoks = set(entry.get("args", "").split())
+        for t in FORBIDDEN_BOOT_ARGS:
+            if t in etoks or any(tok.startswith(t + "=") for tok in etoks):
+                bad.append(f"{eid}:{t}")
+        if not allow_efcc1 and "efcc=1" in etoks:
+            bad.append(f"{eid}:efcc=1")
+    if bad:
+        return False, f"forbidden boot-args present: {bad}"
+    return True, f"boot-args clean ({args_bytes} B <= {max_args_bytes} B, all {len(entries)} entries checked, 0 forbidden tokens)"
 
 
 def main() -> int:
@@ -112,7 +313,9 @@ def main() -> int:
     ap.add_argument("--macho", type=pathlib.Path, help="Check Mach-O 64 binary (fixup imports + mod_init)")
     ap.add_argument("--expect-mod-init", type=int, default=824, help="Expected __DATA,__mod_init_func bytes for --macho")
     ap.add_argument("--obj", type=pathlib.Path, action="append", default=[], help="Check ARM64 .o (0 FP/SIMD, mod_init=0)")
-    ap.add_argument("--boot-img", type=pathlib.Path, help="Optional read-only check on signed boot image")
+    ap.add_argument("--boot-img", type=pathlib.Path, help="Read-only REAL FAT16 check on signed boot image")
+    ap.add_argument("--max-boot-args", type=int, default=1023, help="Max boot-args bytes for --boot-img")
+    ap.add_argument("--allow-efcc1", action="store_true", help="Allow efcc=1 for explicit bypass-trial image")
     ap.add_argument("--llvm-objdump", default="/root/llvm-20/bin/llvm-objdump")
     args = ap.parse_args()
 
@@ -139,9 +342,20 @@ def main() -> int:
         failed |= not ok
 
     if args.boot_img:
-        ok, msg = check_boot_img_darwinboot_timeout(args.boot_img)
-        print(f"[{'PASS' if ok else 'FAIL'}] boot_img {args.boot_img.name}: {msg}")
-        failed |= not ok
+        ok_cfg, res = read_unixnu_toml_from_boot_img(args.boot_img)
+        if not ok_cfg:
+            print(f"[FAIL] boot_img {args.boot_img.name}: {res}")
+            failed = True
+        else:
+            cfg = res  # type: ignore[assignment]
+            ok_t, msg_t = check_boot_img_darwinboot_timeout(args.boot_img, cfg=cfg)
+            print(f"[{'PASS' if ok_t else 'FAIL'}] boot_img timeout {args.boot_img.name}: {msg_t}")
+            failed |= not ok_t
+            ok_a, msg_a = check_boot_img_forbidden_boot_args(
+                args.boot_img, cfg=cfg, allow_efcc1=args.allow_efcc1, max_args_bytes=args.max_boot_args
+            )
+            print(f"[{'PASS' if ok_a else 'FAIL'}] boot_img args {args.boot_img.name}: {msg_a}")
+            failed |= not ok_a
 
     return 1 if failed else 0
 

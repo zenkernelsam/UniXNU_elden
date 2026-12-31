@@ -16,7 +16,9 @@ static bool eldenDataCommandAllowed(uint8_t lun,const uint8_t *cdb,unsigned leng
 }
 static bool eldenDataWriteRange(uint64_t lba,uint32_t blocks){
     if(!blocks||blocks>32||lba>UINT32_MAX||!elden_data_contains(gEldenDataCommand.fence.window,lba,blocks))return false;
-    uint8_t cdb[10]={0x2a,8,uint8_t(lba>>24),uint8_t(lba>>16),uint8_t(lba>>8),uint8_t(lba),
+    uint8_t fua=gEldenDataCommand.cdb[1];
+    if(fua!=0u&&fua!=8u)return false;
+    uint8_t cdb[10]={0x2a,fua,uint8_t(lba>>24),uint8_t(lba>>16),uint8_t(lba>>8),uint8_t(lba),
         0,uint8_t(blocks>>8),uint8_t(blocks),0};
     return eldenDataCommandAllowed(0,cdb,10,1,blocks*4096);
 }

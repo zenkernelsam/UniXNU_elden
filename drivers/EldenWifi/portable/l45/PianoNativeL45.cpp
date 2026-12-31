@@ -1213,9 +1213,13 @@ int nw_wifi_start(const struct lx_platform *plat, const struct nw_board *board)
         uint32_t msi_lo = 0u, msi_hi = 0u, msi_data = 0u;
         if (g_board.msi_target(&msi_lo, &msi_hi, &msi_data) == 0 && (msi_lo || msi_hi)) {
             const uint64_t msi_addr = ((uint64_t)msi_hi << 32) | (uint64_t)msi_lo;
-            const int mrc = elden_wifi_station_program_ring_msi(msi_addr, 3u, 8u);
-            l45_log(4, "ELDEN_WIFI_MSI ring_program rc=%d addr=%#llx ce_vec=3 dp_vec=8 adapt=%u",
-                    mrc, (unsigned long long)msi_addr, g_wifi_poll_adapt_en);
+            /* G16A-WIFI: enable_msi() programs 1 vector (MME = 0) with msi_data;
+             * pass msi_data for both CE & DP rings (saved in Station.cpp and re-applied
+             * after dpProgram() sets dp.programmed). */
+            const uint32_t vec = msi_data & 0xffffu;
+            const int mrc = elden_wifi_station_program_ring_msi(msi_addr, vec, vec);
+            l45_log(4, "ELDEN_WIFI_MSI ring_program rc=%d addr=%#llx ce_vec=%u dp_vec=%u adapt=%u",
+                    mrc, (unsigned long long)msi_addr, vec, vec, g_wifi_poll_adapt_en);
         }
     }
     uint32_t ps_mode = 1u;

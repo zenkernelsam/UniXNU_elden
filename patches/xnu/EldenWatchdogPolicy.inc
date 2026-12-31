@@ -2,6 +2,66 @@
 #include <sys/dirent.h>
 #include <sys/sysctl.h>
 
+/* G16A-PERSIST: Crash-safe atomic file writer (temp -> exact full write -> fchown/fchmod -> fsync -> rename). */
+static __attribute__((noinline)) int
+elden_atomic_write_file(proc_t p, user_addr_t scratch, const char *path, const char *tmp_path,
+                        const char *data, size_t data_len, int verify_owner_stat)
+{
+    int error = 0, fd = -1;
+    int32_t result = 0;
+    size_t plen = strlen(path) + 1;
+    size_t tlen = strlen(tmp_path) + 1;
+    if (plen > 0x1f0 || tlen > 0x1f0 || data_len > 0x1000) return EINVAL;
+    if ((error = copyout(tmp_path, scratch, tlen))) return error;
+    struct open_args op = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
+    if ((error = open(p, &op, &result))) return error;
+    fd = result;
+    for (size_t sent = 0; sent < data_len;) {
+        size_t piece = (data_len - sent) < 0x1f0 ? (data_len - sent) : 0x1f0;
+        if ((error = copyout(data + sent, scratch + 0x200, piece))) goto fail;
+        struct write_args wr = {.fd = fd, .cbuf = scratch + 0x200, .nbyte = piece};
+        user_ssize_t written = 0;
+        if ((error = write(p, &wr, &written))) goto fail;
+        if (written != (user_ssize_t)piece) { error = EIO; goto fail; }
+        sent += piece;
+    }
+    if (verify_owner_stat) {
+        struct fchown_args owner = {.fd = fd, .uid = 0, .gid = 0};
+        if ((error = fchown(p, &owner, &result))) goto fail;
+    }
+    struct fchmod_args mode = {.fd = fd, .mode = 0644};
+    if ((error = fchmod(p, &mode, &result))) goto fail;
+    struct fsync_args sync = {.fd = fd};
+    if ((error = fsync(p, &sync, &result))) goto fail;
+    if (verify_owner_stat) {
+        static struct stat64 st;
+        memset(&st, 0, sizeof(st));
+        struct fstat64_args sa = {.fd = fd, .ub = scratch + 0x800};
+        if ((error = sys_fstat64(p, &sa, &result)) || (error = copyin(sa.ub, &st, sizeof(st)))) goto fail;
+        if (st.st_uid || st.st_gid || !S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0644 ||
+            st.st_size != (off_t)data_len) { error = EINVAL; goto fail; }
+    }
+    {
+        struct close_args cl = {.fd = fd};
+        fd = -1;
+        if ((error = sys_close(p, &cl, &result))) goto unlink_tmp;
+    }
+    if ((error = copyout(tmp_path, scratch, tlen)) || (error = copyout(path, scratch + 0x200, plen))) goto unlink_tmp;
+    {
+        struct rename_args rn = {.from = scratch, .to = scratch + 0x200};
+        if ((error = rename(p, &rn, &result))) goto unlink_tmp;
+    }
+    return 0;
+fail:
+    if (fd >= 0) { struct close_args cl = {.fd = fd}; (void)sys_close(p, &cl, &result); fd = -1; }
+unlink_tmp:
+    if (copyout(tmp_path, scratch, tlen) == 0) {
+        struct unlink_args ul = {.path = scratch};
+        (void)unlink(p, &ul, &result);
+    }
+    return error;
+}
+
 /* Wave 29x32: Apple PMU monotonic clock sysctls (aligned with ios-on-switch-lmao SwitchMonotonicClock.cpp).
  * Fixes 21H461 locationd SIGABRT crash-loop inside CoreTime TMSetSourceUnavailable! */
 struct w29x32_latched_time {
@@ -1158,60 +1218,35 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         (prefs_unban ? (audiomxd_en ? policy_unported_prefs_safe_audiomxd : policy_unported_prefs_safe) : policy_unported);
     printf("ELDEN_PREFS_POLICY unban=%u audiomxd=%u svcs=%u\n",
         prefs_unban ? 1u : 0u, (unsigned)audiomxd_en,
-        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 7u : 8u) : 15u));
+        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 10u : 11u) : 15u));
     size_t policy_bytes = strlen(policy);
     if (policy_bytes > 0x1000) return EINVAL;
 
-    int error = 0, fd = -1;
+    static const char path_tmp[] = "/private/var/db/com.apple.xpc.launchd/disabled.plist.tmp";
+    int error = 0;
     int32_t result = 0;
     if ((error = copyout(directory, scratch, sizeof(directory)))) goto done;
     struct mkdir_args md = {.path=scratch, .mode=0755};
     error = mkdir(p, &md, &result);
     if (error && error != EEXIST) goto done;
-    if ((error = copyout(path, scratch, sizeof(path)))) goto done;
-    // A fresh RAM seed is required. Never replace a pre-existing policy or follow a link.
+    /* G16A-PERSIST: Atomic write (tmp -> full write -> fchown/fchmod -> fsync -> fstat -> rename)
+     * prevents truncated disabled.plist bootloops on power loss or ENOSPC. */
     int reused = 0;
-    struct open_args op = {.path=scratch, .flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, .mode=0644};
-    if ((error = open(p, &op, &result))) {
+    {
         extern volatile uint32_t native_data_persist_state;
-        if (error == EEXIST && native_data_persist_state == 2) {
-            struct open_args op_upd = {.path=scratch, .flags=O_WRONLY|O_TRUNC|O_NOFOLLOW, .mode=0644};
-            if ((error = open(p, &op_upd, &result))) goto done;
-            reused = 1;
-        } else {
-            goto done;
-        }
+        if (native_data_persist_state == 2) reused = 1;
     }
-    fd = result;
-    for (size_t sent = 0; sent < policy_bytes;) {
-        size_t piece = (policy_bytes - sent) < 0x1f0 ? (policy_bytes - sent) : 0x1f0;
-        if ((error = copyout(policy + sent, scratch + 0x200, piece))) goto done;
-        struct write_args wr = {.fd=fd, .cbuf=scratch+0x200, .nbyte=piece};
-        user_ssize_t written = 0;
-        if ((error = write(p, &wr, &written))) goto done;
-        if (written != (user_ssize_t)(piece)) { error=EIO; goto done; }
-        sent += piece;
-    }
-    struct fchown_args owner = {.fd=fd, .uid=0, .gid=0};
-    if ((error = fchown(p, &owner, &result))) goto done;
-    struct fchmod_args mode = {.fd=fd, .mode=0644};
-    if ((error = fchmod(p, &mode, &result))) goto done;
-    struct fsync_args sync = {.fd=fd};
-    if ((error = fsync(p, &sync, &result))) goto done;
-    static struct stat64 st;
-    memset(&st, 0, sizeof(st));
-    struct fstat64_args sa = {.fd=fd, .ub=scratch+0x800};
-    if ((error=sys_fstat64(p,&sa,&result)) || (error=copyin(sa.ub,&st,sizeof(st)))) goto done;
-    if (st.st_uid || st.st_gid || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 ||
-        st.st_size != (off_t)(policy_bytes)) error=EINVAL;
+    error = elden_atomic_write_file(p, scratch, path, path_tmp, policy, policy_bytes, 1);
 done:
-    if (fd>=0) { struct close_args cl={.fd=fd}; int e=sys_close(p,&cl,&result); if(!error)error=e; }
     if (!error) {
         error=copyout(marker,scratch,sizeof(marker));
         if (!error) {
             struct open_args mark={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
             error=open(p,&mark,&result);
-            if(!error){struct close_args cl={.fd=result};error=sys_close(p,&cl,&result);}
+            if(!error){
+                struct fsync_args msync={.fd=result};(void)fsync(p,&msync,&result);
+                struct close_args cl={.fd=result};error=sys_close(p,&cl,&result);
+            }
             else if(error==EEXIST && reused){error=0;}
         }
     }
@@ -1265,21 +1300,11 @@ done:
                 }
             }
             if (strcmp(prev_model, want_model) != 0) {
-                model_changed = 1;
-                if (copyout(model_state_path, scratch, sizeof(model_state_path)) == 0) {
-                    int32_t msfd = -1, mscr = 0;
-                    struct open_args msop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
-                    if (open(p, &msop, &msfd) == 0) {
-                        size_t wlen = strlen(want_model);
-                        if (copyout(want_model, scratch + 0x200, wlen) == 0) {
-                            user_ssize_t msw = 0;
-                            struct write_args mswr = {.fd = msfd, .cbuf = scratch + 0x200, .nbyte = wlen};
-                            (void)write(p, &mswr, &msw);
-                        }
-                        struct close_args mscl = {.fd = msfd};
-                        (void)sys_close(p, &mscl, &mscr);
-                    }
-                }
+                static const char model_state_tmp[] = "/private/var/db/.elden_model_state.tmp";
+                int ms_err = elden_atomic_write_file(p, scratch, model_state_path, model_state_tmp,
+                                                     want_model, strlen(want_model), 0);
+                if (ms_err == 0) model_changed = 1;
+                else printf("ELDEN_BOOT model_state atomic write err=%d\n", ms_err);
             }
         }
         if (native_data_persist_state != 2u || mg_clean == 1u || model_changed) {
@@ -1392,38 +1417,12 @@ done:
                     struct mkdir_args md2 = {.path = scratch, .mode = 0755};
                     (void)mkdir(p, &md2, &smr);
                 }
-                sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
-                if (!sm_err) {
-                    int32_t smfd = -1;
-                    struct open_args smop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
-                    sm_err = open(p, &smop, &smfd);
-                    if (!sm_err) {
-                        sm_err = copyout(sm_body, scratch + 0x200, sizeof(sm_body) - 1);
-                        if (!sm_err) {
-                            user_ssize_t smw = 0;
-                            struct write_args smwr = {.fd = smfd, .cbuf = scratch + 0x200, .nbyte = sizeof(sm_body) - 1};
-                            sm_err = write(p, &smwr, &smw);
-                        }
-                        struct close_args smcl = {.fd = smfd};
-                        (void)sys_close(p, &smcl, &smr);
-                    }
-                }
-                wm_err = copyout(wm_plist, scratch, sizeof(wm_plist));
-                if (!wm_err) {
-                    int32_t wmfd = -1;
-                    struct open_args wmop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
-                    wm_err = open(p, &wmop, &wmfd);
-                    if (!wm_err) {
-                        wm_err = copyout(wm_body, scratch + 0x200, sizeof(wm_body) - 1);
-                        if (!wm_err) {
-                            user_ssize_t wmw = 0;
-                            struct write_args wmwr = {.fd = wmfd, .cbuf = scratch + 0x200, .nbyte = sizeof(wm_body) - 1};
-                            wm_err = write(p, &wmwr, &wmw);
-                        }
-                        struct close_args wmcl = {.fd = wmfd};
-                        (void)sys_close(p, &wmcl, &smr);
-                    }
-                }
+                static const char sm_plist_tmp[] = "/Library/Managed Preferences/mobile/com.apple.springboard.plist.tmp";
+                static const char wm_plist_tmp[] = "/Library/Managed Preferences/mobile/com.apple.WindowManager.plist.tmp";
+                sm_err = elden_atomic_write_file(p, scratch, sm_plist, sm_plist_tmp,
+                                                 sm_body, sizeof(sm_body) - 1, 0);
+                wm_err = elden_atomic_write_file(p, scratch, wm_plist, wm_plist_tmp,
+                                                 wm_body, sizeof(wm_body) - 1, 0);
                 if (ux_model_changed) {
                     static const char cc_plist[] = "/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist";
                     int cc_err = copyout(cc_plist, scratch, sizeof(cc_plist));
@@ -1461,6 +1460,8 @@ done:
                         int32_t wfd = -1;
                         struct open_args wop = {.path = scratch, .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, .mode = 0644};
                         if (open(p, &wop, &wfd) == 0) {
+                            struct fsync_args wsync = {.fd = wfd};
+                            (void)fsync(p, &wsync, &smr);
                             struct close_args wcl = {.fd = wfd};
                             (void)sys_close(p, &wcl, &smr);
                         }

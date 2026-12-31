@@ -335,11 +335,12 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
     }
     const uint64_t gap = (st->last_ns && now_ns >= st->last_ns) ? (now_ns - st->last_ns) : 0ULL;
     const int temp_ok = gpu_usable && (gpu_raw_deci >= -400) && (gpu_raw_deci <= 1250);
-    /* G12-DCVS: Soft-rearm single transient scheduling jitter (250ms..2s) when silicon temp is valid & cool,
-     * eliminating the 250ms lease cliff to OPP 1 (160 MHz) during game frame spikes; >2s or hot still hard-clamps. */
+    /* G16A-R3b: When silicon TSENS is valid and < 85.0 C (gpuMc < 85000), soft-rearm
+     * across transient scheduling/idle gaps instead of cliff-clamping to OPP 1 (160 MHz).
+     * Keep hard-clamp when !temp_ok or >= 85.0 C with stale lease (> 1s). */
     const int soft_rearm = (st->last_ns && now_ns >= st->last_ns &&
-                            gap > ELDEN_GPU_R3B_LEASE_NS && gap <= ELDEN_GPU_R3B_LEASE_SOFT_MAX_NS &&
-                            temp_ok && gpu_raw_deci < ELDEN_GPU_R3B_SOFT_DECI);
+                            gap > ELDEN_GPU_R3B_LEASE_NS &&
+                            temp_ok && gpu_raw_deci < 850);
     const int lease_ok = (!st->last_ns || (now_ns >= st->last_ns && gap <= ELDEN_GPU_R3B_LEASE_NS) || soft_rearm);
     st->raw_deci = temp_ok ? gpu_raw_deci : -400;
     st->halt = (temp_ok && gpu_raw_deci >= ELDEN_GPU_R3B_HALT_DECI) ? 1U : 0U;
@@ -379,7 +380,7 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
     }
     st->ready = (entry && st->entry_rounds >= 2U) ? 1U : 0U;
 
-    if (temp_ok && (!st->last_ns || (now_ns - st->last_ns >= ELDEN_GPU_R3B_PERIOD_NS))) {
+    if (temp_ok && (!st->last_ns || (now_ns >= st->last_ns && now_ns - st->last_ns >= ELDEN_GPU_R3B_PERIOD_NS))) {
         if (!st->filter_valid) {
             st->filter16 = st->raw_deci * 16;
             st->filter_valid = 1U;
@@ -396,14 +397,14 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
         st->cool_since_ns = 0ULL;
     } else if (!st->cool_since_ns) {
         st->cool_since_ns = now_ns;
-    } else if (now_ns - st->cool_since_ns >= ELDEN_GPU_R3B_UP_DWELL_NS && st->step < st->top) {
+    } else if (now_ns >= st->cool_since_ns && now_ns - st->cool_since_ns >= ELDEN_GPU_R3B_UP_DWELL_NS && st->step < st->top) {
         st->step++;
         st->cool_since_ns = now_ns;
     }
 
     if (running && st->healthy &&
         (st->raw_deci >= ELDEN_GPU_R3B_SOFT_DECI || st->filter16 >= ELDEN_GPU_R3B_SOFT_DECI * 16) &&
-        (!st->down_at_ns || now_ns - st->down_at_ns >= ELDEN_GPU_R3B_DOWN_WINDOW_NS)) {
+        (!st->down_at_ns || (now_ns >= st->down_at_ns && now_ns - st->down_at_ns >= ELDEN_GPU_R3B_DOWN_WINDOW_NS))) {
         if (st->step > 3U) {
             st->step--;
         }
@@ -419,9 +420,10 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
     if (hard) {
         st->cause = ELDEN_GPU_R3B_CAUSE_HARD;
     } else if (st->skin_cap < st->step && st->skin_cap < st->top) {
-        st->cause = !(skin_valid && xo_valid) ? ELDEN_GPU_R3B_CAUSE_SKIN_UNKNOWN
-                  : (st->skin45 ? ELDEN_GPU_R3B_CAUSE_SKIN45
-                  : (st->xo_hot ? ELDEN_GPU_R3B_CAUSE_XO : ELDEN_GPU_R3B_CAUSE_SKIN25));
+        st->cause = (skin_valid && st->skin45) ? ELDEN_GPU_R3B_CAUSE_SKIN45
+                  : (xo_valid && st->xo_hot) ? ELDEN_GPU_R3B_CAUSE_XO
+                  : (skin_valid && st->skin25) ? ELDEN_GPU_R3B_CAUSE_SKIN25
+                  : ELDEN_GPU_R3B_CAUSE_SKIN_UNKNOWN;
     } else if (st->step < st->top) {
         st->cause = ELDEN_GPU_R3B_CAUSE_LADDER;
     } else {

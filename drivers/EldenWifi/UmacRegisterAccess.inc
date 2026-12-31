@@ -13,6 +13,7 @@ static spinlock_t elden_umac_access_lock;
 static unsigned elden_umac_access_refs, elden_umac_access_notes;
 static int elden_umac_access_fault;
 static bool elden_umac_access_enabled;
+static bool elden_umac_waking;
 
 static int elden_umac_wake_get(struct ath12k_base *ab)
 {
@@ -80,14 +81,47 @@ static int elden_umac_register_begin(struct ath12k_base *ab, u32 offset, bool *t
      * UMAC lock held, and never balance a failed get with an extra put. */
     ret = mhi_device_get_sync(elden_umac_device);
     if (ret) return ret;
-    spin_lock_bh(&elden_umac_access_lock);
-    ret = elden_umac_access_fault;
-    if (!ret && elden_umac_access_refs == ~0U) ret = -EOVERFLOW;
-    need_wake = !ret && (!elden_umac_access_refs ||
-                         elden_pci_read32_raw(ab, ELDEN_UMAC_WAKE_OFFSET) != 1U);
-    if (need_wake) {
+    bool do_wake = false;
+    bool waited = false;
+    unsigned snap_refs = 0, snap_notes = 0;
+    for (unsigned spin = 0; spin < 200U; spin++) {
+        spin_lock_bh(&elden_umac_access_lock);
+        ret = elden_umac_access_fault;
+        if (ret) {
+            snap_refs = elden_umac_access_refs;
+            snap_notes = elden_umac_access_notes;
+            spin_unlock_bh(&elden_umac_access_lock);
+            break;
+        }
+        if (elden_umac_waking) {
+            spin_unlock_bh(&elden_umac_access_lock);
+            waited = true;
+            udelay(250);
+            continue;
+        }
+        if (elden_umac_access_refs == ~0U) {
+            ret = -EOVERFLOW;
+            snap_refs = elden_umac_access_refs;
+            snap_notes = elden_umac_access_notes;
+            spin_unlock_bh(&elden_umac_access_lock);
+            break;
+        }
+        need_wake = (!elden_umac_access_refs ||
+                     elden_pci_read32_raw(ab, ELDEN_UMAC_WAKE_OFFSET) != 1U);
+        if (!need_wake) {
+            elden_umac_access_refs++;
+            *taken = true;
+            snap_refs = elden_umac_access_refs;
+            snap_notes = elden_umac_access_notes++;
+            spin_unlock_bh(&elden_umac_access_lock);
+            break;
+        }
         rewake = elden_umac_access_refs > 0;
+        elden_umac_waking = true;
+        do_wake = true;
+        /* G16A-WIFI: NEVER hold spin_lock_bh across the up-to-50ms hardware wake poll! */
         elden_pci_write32_raw(ab, ELDEN_UMAC_WAKE_OFFSET, 1);
+        spin_unlock_bh(&elden_umac_access_lock);
         for (checks = 0; checks < ELDEN_UMAC_CHECKS; checks++) {
             after = elden_pci_read32_raw(ab, ELDEN_UMAC_SCRATCH_OFFSET);
             if (after == ELDEN_UMAC_AWAKE || after == 0xffffffffU) break;
@@ -95,27 +129,35 @@ static int elden_umac_register_begin(struct ath12k_base *ab, u32 offset, bool *t
         }
         ret = after == ELDEN_UMAC_AWAKE ? 0 :
               after == 0xffffffffU ? -EIO : -ETIMEDOUT;
+        spin_lock_bh(&elden_umac_access_lock);
+        elden_umac_waking = false;
         if (ret) {
-            elden_pci_write32_raw(ab, ELDEN_UMAC_WAKE_OFFSET, 0);
-            /* A failed hardware handshake is terminal for this binding.
-             * Retain the provider, do not repeat polls on every failed read. */
+            if (!elden_umac_access_refs)
+                elden_pci_write32_raw(ab, ELDEN_UMAC_WAKE_OFFSET, 0);
             elden_umac_access_fault = ret;
+        } else if (elden_umac_access_refs == ~0U) {
+            ret = -EOVERFLOW;
+        } else {
+            elden_umac_access_refs++;
+            *taken = true;
         }
+        snap_refs = elden_umac_access_refs;
+        snap_notes = elden_umac_access_notes++;
+        spin_unlock_bh(&elden_umac_access_lock);
+        break;
     }
-    if (!ret) {
-        elden_umac_access_refs++;
-        *taken = true;
+    if (!*taken && !ret) {
+        ret = waited ? -ETIMEDOUT : -EBUSY;
     }
-    spin_unlock_bh(&elden_umac_access_lock);
     if (ret) mhi_device_put(elden_umac_device);
-    if (rewake)
+    if (rewake && do_wake)
         ath12k_warn(ab, "ELDEN_UMAC_REG rewake=1 ret=%d offset=%x scratch=%x checks=%u refs=%u\n",
                     ret, offset, after, checks < ELDEN_UMAC_CHECKS ? checks + 1 : checks,
-                    elden_umac_access_refs);
-    if (ret || elden_umac_access_notes++ < 8)
+                    snap_refs);
+    if (ret || snap_notes < 8)
         ath12k_warn(ab, "ELDEN_UMAC_REG begin=%d offset=%x scratch=%x checks=%u refs=%u\n",
                     ret, offset, after, checks < ELDEN_UMAC_CHECKS ? checks + 1 : checks,
-                    elden_umac_access_refs);
+                    snap_refs);
     return ret;
 }
 
@@ -140,21 +182,32 @@ static void elden_umac_register_end(struct ath12k_base *ab, bool taken)
 
 static void elden_umac_wake_put(struct ath12k_base *ab)
 {
-    struct mhi_device *device;
-    if (ab != elden_umac_owner || !elden_umac_device) return;
-    if (READ_ONCE(elden_umac_access_refs) > 1) {
-        ath12k_warn(ab, "ELDEN_UMAC_REG unbind-refused refs=%u\n", elden_umac_access_refs);
+    struct mhi_device *device = NULL;
+    bool put_dev = false;
+    int fault = 0;
+    if (!elden_umac_access_enabled || ab != elden_umac_owner) return;
+    spin_lock_bh(&elden_umac_access_lock);
+    if (ab != elden_umac_owner || !elden_umac_device) {
+        spin_unlock_bh(&elden_umac_access_lock);
+        return;
+    }
+    if (elden_umac_access_refs > 1 || elden_umac_waking) {
+        unsigned refs = elden_umac_access_refs;
+        spin_unlock_bh(&elden_umac_access_lock);
+        ath12k_warn(ab, "ELDEN_UMAC_REG unbind-refused refs=%u\n", refs);
         return;
     }
     device = elden_umac_device;
+    fault = elden_umac_access_fault;
     if (elden_umac_access_refs == 1) {
         elden_umac_access_refs = 0;
         elden_pci_write32_raw(ab, ELDEN_UMAC_WAKE_OFFSET, 0);
-        mhi_device_put(device);
+        put_dev = true;
     }
-    ath12k_warn(ab, "ELDEN_UMAC_REG unbound=1 refs=0 fault=%d startup-hold=1\n",
-                elden_umac_access_fault);
     elden_umac_access_enabled = false;
     elden_umac_owner = NULL;
     elden_umac_device = NULL;
+    spin_unlock_bh(&elden_umac_access_lock);
+    if (put_dev && device) mhi_device_put(device);
+    ath12k_warn(ab, "ELDEN_UMAC_REG unbound=1 refs=0 fault=%d startup-hold=1\n", fault);
 }

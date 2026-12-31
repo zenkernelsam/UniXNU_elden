@@ -46,6 +46,12 @@ def source():
     text=replace(text,'extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");',
         'extern "C" int sheng_kev_post(struct kev_msg *) __asm__("_kev_post_msg");\n'
         'extern "C" int elden_ifnet_set_link_quality(ifnet_t, int) __asm__("_ifnet_set_link_quality");\n'
+        'static inline uint64_t net_now_us(void) {\n'
+        '  uint64_t abs_t = 0, ns = 0;\n'
+        '  clock_get_uptime(&abs_t);\n'
+        '  absolutetime_to_nanoseconds(abs_t, &ns);\n'
+        '  return ns / 1000ULL;\n'
+        '}\n'
         'static inline int32_t clamp_rssi_dbm(int32_t raw) {\n'
         '  if (raw >= 0 || raw < -127) return -55;\n'
         '  if (raw > -50) return -50;\n'
@@ -187,7 +193,7 @@ struct NetCall {
     text=replace(text,'void on_scan_done() {','void on_scan_done() { NetCall call;if(!call.open)return;')
     text=replace(text,'void on_connect_done(int result) {','static void post_lqm_snapshot(const nw_wifi_status *st);\nvoid on_connect_done(int result) {\n  NetCall call;if(!call.open)return;')
     text=replace(text,'  if (result == NW_RES_OK) { post_link(true); }',
-        '  if (result == NW_RES_OK) { elden_wlan_fp_set_link(&gWlanFp, true); elden_wifi_tx_resume(&gWifiTxQueue); elden_btcoex_arb_on_wbm_reclaim(&gBtcoexArb, 1u, true, 0ULL); { nw_wifi_status cst = {}; nw_wifi_status_get(&cst); elden_btcoex_arb_set_wifi_freq(cst.freq_mhz); } post_link(true); }')
+        '  if (result == NW_RES_OK) { elden_wlan_fp_set_link(&gWlanFp, true); elden_wifi_tx_resume(&gWifiTxQueue); { if (gLock) lck_mtx_lock(gLock); elden_btcoex_arb_on_wbm_reclaim(&gBtcoexArb, 1u, true, net_now_us()); if (gLock) lck_mtx_unlock(gLock); } { nw_wifi_status cst = {}; nw_wifi_status_get(&cst); elden_btcoex_arb_set_wifi_freq(cst.freq_mhz); } post_link(true); }')
     text=replace(text,'  log(6, "wifi-net: join finished: module result %d", result);',
         '  { nw_wifi_status jst = {}; nw_wifi_status_get(&jst); log(6, "wifi-net: join finished: module result %d rssi %d", result, static_cast<int>(jst.signal_dbm)); }')
     assert text.count('  sheng_kev_post(&msg);') == 2
@@ -247,12 +253,26 @@ void on_link_update(const nw_wifi_status *st) {
     text=replace(text,'  size_t length = mbuf_pkthdr_len(m);',
         '  if(!m)return EINVAL;\n  NetCall call;if(!call.open){mbuf_freem(m);return ENETDOWN;}\n  size_t length = mbuf_pkthdr_len(m);')
     text=replace(text,'    uint8_t frame[2000]; mbuf_copydata(m, 0, length, frame);\n    note_frame(frame, length, true);',
-        '    uint8_t frame_buf[2000]; const uint8_t *frame = nullptr;\n'
+        '    if (length > 1600u) { ifnet_stat_increment_out(gIf, 0, 0, 1); mbuf_freem(m); return EMSGSIZE; }\n'
+        '    uint8_t frame_buf[1600]; const uint8_t *frame = nullptr;\n'
         '    if (gRxBatchEnabled && mbuf_len(m) >= length) { frame = static_cast<const uint8_t *>(mbuf_data(m)); }\n'
         '    else { if (mbuf_copydata(m, 0, length, frame_buf)) { mbuf_freem(m); return EFAULT; } frame = frame_buf; }\n'
         '    note_frame(frame, length, true);')
     text=replace(text,'    if (nw_wifi_tx(frame, length)) log(6, "wifi-net: a frame was dropped (queue full)");\n    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake();}',
-        '    EldenWifiPktClass pcls = elden_wifi_classify_eth_frame(frame, length);\n    (void)elden_btcoex_arb_submit_tx(&gBtcoexArb, pcls, 0ULL);\n    bool fp_admitted = elden_wlan_fp_try_tx_passthrough(&gWlanFp, false);\n    if (nw_wifi_tx(frame, length)) { if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u); log(6, "wifi-net: a frame was dropped (queue full)"); }\n    else { ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u); if (elden_wlan_fp_request_ifnet_start(&gWlanFp)) { sheng_wifi_wake(); elden_wlan_fp_complete_ifnet_start(&gWlanFp); } else { sheng_wifi_wake(); } }')
+        '    EldenWifiPktClass pcls = elden_wifi_classify_eth_frame(frame, length);\n'
+        '    { if (gLock) lck_mtx_lock(gLock); (void)elden_btcoex_arb_submit_tx(&gBtcoexArb, pcls, net_now_us()); if (gLock) lck_mtx_unlock(gLock); }\n'
+        '    bool fp_admitted = elden_wlan_fp_try_tx_passthrough(&gWlanFp, false);\n'
+        '    const int tx_rc = nw_wifi_tx(frame, length);\n'
+        '    if (tx_rc) {\n'
+        '      if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u);\n'
+        '      ifnet_stat_increment_out(gIf, 0, 0, 1);\n'
+        '      log(6, "wifi-net: a frame was dropped (rc=%d len=%zu)", tx_rc, length);\n'
+        '      mbuf_freem(m);\n'
+        '      return (tx_rc == -22) ? EINVAL : ((tx_rc == -100 || tx_rc == -19) ? ENETDOWN : ENOBUFS);\n'
+        '    }\n'
+        '    ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0);\n'
+        '    if (fp_admitted) elden_wlan_fp_on_tx_done(&gWlanFp, 1u);\n'
+        '    if (elden_wlan_fp_request_ifnet_start(&gWlanFp)) { sheng_wifi_wake(); elden_wlan_fp_complete_ifnet_start(&gWlanFp); }')
     text=replace(text,'ifnet_set_baudrate(ifp, 54000000ULL);',
         '{ uint32_t pf = 0x3fu; PE_parse_boot_argn("elden-wifi-perf", &pf, sizeof pf); gRxBatchEnabled = (pf & (1u << 5)) != 0u;\n'
         '  uint32_t ip = 1u; PE_parse_boot_argn("elden-wifi-ioctl-parity", &ip, sizeof ip); gIoctlParityEnabled = (ip != 0u);\n'
@@ -521,7 +541,7 @@ static void trafficLog(void){
     text=replace(text,'  if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp); return; }',
         '  if (e) { log(3, "wifi-net: ifnet attach failed: %d", e); ifnet_release(ifp);lck_mtx_free(gLock,gGrp);lck_grp_free(gGrp);gLock=nullptr;gGrp=nullptr;return e; }')
     text=replace(text,'  gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);',
-        '  gIf = ifp; elden_wifi_wave33a_init_and_selftest(0ULL); __atomic_store_n(&gStopping,0u,__ATOMIC_RELEASE); ifnet_set_flags(ifp, IFF_UP, IFF_UP);')
+        '  gIf = ifp; elden_wifi_wave33a_init_and_selftest(net_now_us()); __atomic_store_n(&gStopping,0u,__ATOMIC_RELEASE); ifnet_set_flags(ifp, IFF_UP, IFF_UP);')
     start=text.index('  // sheng-wifi-aj=0');end=text.index('\n}',start)
     text=text[:start]+'''  log(6,"wifi-net: en0 attached; original factory identity supplied; capabilities 0x%x",ifnet_capabilities_enabled(ifp));
   return 0;'''+text[end:]
@@ -534,7 +554,6 @@ extern "C" int elden_wifi_net_station_ready(uint8_t mac[6]){
   memcpy(mac,state.mac,6);return 0;
 }
 extern "C" void elden_wifi_net_stop_begin(void){
-  elden_wifi_wave33a_init_and_selftest(0ULL);
   elden_wlan_fp_set_link(&gWlanFp,false);
   uint32_t purged=elden_wifi_tx_hold_and_purge(&gWifiTxQueue);
   elden_btcoex_arb_set_wifi_freq(0u);
@@ -551,7 +570,7 @@ extern "C" int elden_wifi_net_drain(void){
 }
 extern "C" void elden_wifi_net_pump(uint64_t now_ms){
   NetCall call;if(!call.open)return;static uint64_t next,next_lqm;
-  (void)elden_btcoex_arb_check_wbm_stall(&gBtcoexArb,now_ms*1000ULL);
+  { if (gLock) lck_mtx_lock(gLock); (void)elden_btcoex_arb_check_wbm_stall(&gBtcoexArb, net_now_us()); if (gLock) lck_mtx_unlock(gLock); }
   if(now_ms>=next_lqm){
     nw_wifi_status lst={};nw_wifi_status_get(&lst);
     if(lst.state==NW_STA_UP)post_lqm_snapshot(&lst);

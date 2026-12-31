@@ -161,26 +161,28 @@ static __attribute__((noinline)) IOReturn eldenUfsHaltSyncCache(void){
     return last;
 }
 extern "C" void elden_ufs_queue_halt(){
-    /* R2-UFS-02: Clean UFS shutdown — stop IRQ (pure poll), drain doorbell (0x58),
-     * issue bounded SYNCHRONIZE CACHE(10) (0x35) to LUN 0, freeze queue, drain again,
-     * then cleanly disable Auto-H8 & stop controller (saved_ahit -> IE=0 -> AHIT=0 -> RUN=0). */
+    /* G16A-UFS (post-Red-Team P1 fix): Stop IRQ (pure poll), drain doorbell (0x58),
+     * issue bounded SYNCHRONIZE CACHE(10) (0x35) via eldenUfsHaltSyncCache() BEFORE
+     * setting gQueueFinalStop=1 (so nativeSlotTake/hostScsiDir accept the sync slot),
+     * then freeze new queue admissions, drain again, clear IE (0x24), and clear
+     * AHIT (0x18) / UTRLRSR RUN (0x60) only when 0x58 == 0. */
     eldenUfsIrqStop();
     if(gHost.hc){
         for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
     }
-    if(gHost.ready&&gHost.hc&&!read32(gHost.hc,0x58)){
+    if(!panic_active()&&__atomic_load_n(&gHost.ready,__ATOMIC_ACQUIRE)&&gHost.hc&&!read32(gHost.hc,0x58)){
         (void)eldenUfsHaltSyncCache();
     }
     __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);
     thread_wakeup((event_t)&gQueuePool);
     if(gHost.hc){
         for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
-        const uint32_t saved_ahit=read32(gHost.hc,0x18);
-        (void)saved_ahit;
         hostWrite(0x24,0u); /* IE = 0 */
-        hostWrite(0x18,0u); /* AHIT = 0 (disable Auto-H8) */
-        hostWrite(0x60,0u); /* UTRLRSR RUN = 0 */
-        for(unsigned w=0;w<10000u&&(read32(gHost.hc,0x60)&1u);++w)IODelay(10);
+        if(!read32(gHost.hc,0x58)){
+            hostWrite(0x18,0u); /* AHIT = 0 (disable Auto-H8) */
+            hostWrite(0x60,0u); /* UTRLRSR RUN = 0 */
+            for(unsigned w=0;w<10000u&&(read32(gHost.hc,0x60)&1u);++w)IODelay(10);
+        }
     }
 }
 '''

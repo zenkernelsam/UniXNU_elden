@@ -91,21 +91,51 @@ def open_verified_edl_port(timeout=20,enumerate_ports=None,open_fn=None,now=None
     raise RuntimeError('expected Y700 COM7/05c6:9008/location1-5 not openable; attempts='+str(attempts))
 
 def check_gpt(b):
-    h=bytearray(b[4096:8192]);assert h[:8]==b'EFI PART'
-    rev,size,expected=struct.unpack_from('<III',h,8)
-    assert rev==0x10000 and 92<=size<=4096
-    struct.pack_into('<I',h,16,0);assert zlib.crc32(h[:size])==expected
-    assert struct.unpack_from('<QQ',h,24)==(1,1048575)
-    table,n,esize,crc=struct.unpack_from('<QIII',h,72)
-    assert table==2 and 0<n<=128 and esize==128
-    entries=b[table*4096:table*4096+n*esize]
-    assert len(entries)==n*esize and zlib.crc32(entries)==crc
-    found=[]
+    if len(b) < 8192:
+        raise RuntimeError(f'GPT dump too small: {len(b)} < 8192 bytes')
+    if b[510:512] != b'\x55\xaa':
+        raise RuntimeError(f'Protective MBR signature invalid: {b[510:512].hex()}')
+    h = bytearray(b[4096:8192])
+    if h[:8] != b'EFI PART':
+        raise RuntimeError(f'GPT header signature invalid: {bytes(h[:8])!r}')
+    rev, size, expected = struct.unpack_from('<III', h, 8)
+    if rev != 0x10000 or not (92 <= size <= 4096):
+        raise RuntimeError(f'GPT rev/size invalid: rev=0x{rev:x} size={size}')
+    struct.pack_into('<I', h, 16, 0)
+    got_crc = zlib.crc32(h[:size]) & 0xffffffff
+    if got_crc != expected:
+        raise RuntimeError(f'GPT header CRC mismatch: got=0x{got_crc:08x} exp=0x{expected:08x}')
+    cur_lba, bak_lba = struct.unpack_from('<QQ', h, 24)
+    if (cur_lba, bak_lba) != (1, 1048575):
+        raise RuntimeError(f'GPT LBA pair mismatch: got=({cur_lba},{bak_lba})')
+    first_usable, last_usable = struct.unpack_from('<QQ', h, 40)
+    table, n, esize, crc = struct.unpack_from('<QIII', h, 72)
+    if table != 2 or not (0 < n <= 128) or esize != 128:
+        raise RuntimeError(f'GPT table descriptor invalid: table={table} n={n} esize={esize}')
+    end_off = table * 4096 + n * esize
+    if end_off > len(b):
+        raise RuntimeError(f'GPT entries truncated: need={end_off} have={len(b)}')
+    entries = b[table * 4096:end_off]
+    ent_crc = zlib.crc32(entries) & 0xffffffff
+    if ent_crc != crc:
+        raise RuntimeError(f'GPT entries CRC mismatch: got=0x{ent_crc:08x} exp=0x{crc:08x}')
+    found_a, found_b = [], []
     for i in range(n):
-        e=entries[i*esize:(i+1)*esize]
-        if e[:16]!=bytes(16) and e[56:128].decode('utf-16-le').split('\0')[0]=='boot_a':
-            found.append(struct.unpack_from('<QQ',e,32))
-    assert found==[(113318,137893)]
+        e = entries[i * esize:(i + 1) * esize]
+        if e[:16] == bytes(16):
+            continue
+        name = e[56:128].decode('utf-16-le', errors='replace').split('\0', 1)[0]
+        span = struct.unpack_from('<QQ', e, 32)
+        if name == 'boot_a':
+            found_a.append(span)
+        elif name == 'boot_b':
+            found_b.append(span)
+    if found_a != [(113318, 137893)]:
+        raise RuntimeError(f'boot_a GPT span mismatch: got={found_a} exp=[(113318, 137893)]')
+    if found_b != [(321824, 346399)]:
+        raise RuntimeError(f'boot_b GPT span mismatch: got={found_b} exp=[(321824, 346399)]')
+    if not (first_usable <= 113318 and 137893 <= last_usable and first_usable <= 321824 and 346399 <= last_usable):
+        raise RuntimeError(f'boot_a/boot_b outside usable LBA range ({first_usable}..{last_usable})')
 
 def main():
     global ROOT

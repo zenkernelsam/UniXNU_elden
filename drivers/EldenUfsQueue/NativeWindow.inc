@@ -3,7 +3,7 @@
   uint8_t *bounces[kBounces]={};uint32_t bounceFree=0;
   IOLock *windowLock=nullptr;bool online=false;
   uint8_t *takeBounce(){
-    if(panic_active()||!queueReady())return nullptr;
+    if(panic_active()||!windowLock||!queueReady())return nullptr;
     IOLockLock(windowLock);uint64_t deadline;
     clock_interval_to_deadline(1000,kMillisecondScale,&deadline);
     while(!bounceFree&&queueReady()){
@@ -22,6 +22,7 @@
     IOLockUnlock(windowLock);return result;
   }
   void giveBounce(uint8_t *buffer){
+    if(!buffer||panic_active()||!windowLock)return;
     IOLockLock(windowLock);
     if(!queueFailed())for(unsigned i=0;i<kBounces;i++)if(bounces[i]==buffer)bounceFree|=1u<<i;
     IOLockUnlock(windowLock);thread_wakeup((event_t)&bounceFree);

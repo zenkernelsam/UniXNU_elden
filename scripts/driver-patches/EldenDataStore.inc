@@ -105,9 +105,9 @@ static int eldenDataStoreWriteCached(uint64_t rel,uint32_t blocks,const void *so
     while(blocks){
         uint32_t count=blocks>kDataMax/4096?kDataMax/4096:blocks;if(count>32)count=32;
         uint64_t absolute=gStoreRegionFirst+rel;
-        if(!elden_data_command_write(&gEldenDataCommand,absolute,count)){result=0;break;}
+        if(!elden_data_command_write_cached(&gEldenDataCommand,absolute,count)){result=0;break;}
         bool ok=hostWrite4k(0,absolute,count,source,false)==kIOReturnSuccess;
-        elden_data_command_end(&gEldenDataCommand,ok);if(!ok){result=0;break;}
+        elden_data_command_end_cached(&gEldenDataCommand,ok);if(!ok){result=0;break;}
         __atomic_store_n(&gEldenDataWriteBackDirty,1U,__ATOMIC_RELEASE);
         __atomic_fetch_add(&native_data_persist_cached_writes,count,__ATOMIC_RELAXED);
         source=static_cast<const uint8_t *>(source)+count*4096;blocks-=count;rel+=count;
@@ -146,8 +146,11 @@ extern "C" int elden_data_panic_reset_ready(void){
 }
 extern "C" int elden_data_recovery_close(void){
     if(storeMode()<2)return 1;
-    if(!elden_data_fence_close(&gEldenDataCommand.fence))return 0;
-    int ok=eldenDataStoreSync()&&elden_data_fence_reset_ready(&gEldenDataCommand.fence);
+    /* G16A-UFS: Close admissions FIRST, flush any dirty write-back cache via SYNCHRONIZE CACHE(10)
+     * before asserting reset_ready (so issued == durable succeeds instead of failing prematurely). */
+    __atomic_store_n(&gEldenDataCommand.fence.closed,1,__ATOMIC_RELEASE);
+    int synced=eldenDataStoreSync();
+    int ok=synced&&elden_data_fence_reset_ready(&gEldenDataCommand.fence);
     char line[220];
     snprintf(line,sizeof(line),"\nELDEN_DATA_PERSIST_SUMMARY state=%u writes=%llu syncs=%llu present=%llu errors=%llu\n",
         (unsigned)native_data_persist_state,(unsigned long long)native_data_persist_writes,

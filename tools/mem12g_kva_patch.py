@@ -6,11 +6,11 @@ of KVA inside the 47.93 GiB window via:
   1. ZONE_MAP_VA_SIZE: 24 GiB -> 16 GiB (saves 8.000 GiB zones + 32 MiB zone_meta)
   2. vm_compressor.c: cap !XNU_TARGET_OS_OSX compressor_pool_max_size to 6 GiB
      (saves 2.000 GiB @ 8 GiB, 6.000 GiB @ 12 GiB, 10.000 GiB @ 16 GiB)
-  3. BOOTSTRAP_TABLE_SIZE: 16 -> 36 pages (147,456 B) for 12 GiB identity/linear maps
+  3. BOOTSTRAP_TABLE_SIZE: 16 -> 48 pages (196,608 B) for 12/16 GiB identity/linear maps
 """
 import hashlib
 
-BOOTSTRAP_PAGES_12G = 36
+BOOTSTRAP_PAGES_12G = 48
 BOOTSTRAP_BYTES_12G = BOOTSTRAP_PAGES_12G * 4096
 ZONE_MAP_VA_GIB = 16
 COMPRESSOR_MAX_GIB = 6
@@ -36,7 +36,7 @@ def derive(name: str, data: bytes, bootstrap_pages: int = BOOTSTRAP_PAGES_12G) -
             b'#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)'
         )
         new = (
-            f'/* Native 4 KiB: 12 GiB identity/linear maps + 1 GiB slide need at most 32 pages.\n'
+            f'/* Native 4 KiB: 12/16 GiB identity/linear maps + 1 GiB slide need at most 40 pages.\n'
             f' * Reserve {bootstrap_pages} pages for conservative aperture/slide margin.\n'
             f' */\n'
             f'#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * {bootstrap_pages})'

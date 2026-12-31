@@ -455,6 +455,8 @@ extern "C" int elden_wifi_portable_prepare(const EldenPortableIo *io,void *cpu,u
     reoq_slot=0;environment.reoq=reoq_pool[0];
     httFill(htt);const ChipIo chip{io->owner,io->read,io->write};
     dpProgram(dp,chip);ceProgram(ce,chip);
+    /* G16A-WIFI: Re-apply saved MSI1 ring target now that dp.programmed is true. */
+    if(saved_msi_valid)elden_wifi_station_apply_ring_msi();
     LinkOptions options;options.htt=&htt;options.handOff=true;options.ownMacSet=true;
     for(unsigned i=0;i<6;i++)options.ownMac[i]=mac[i];
     link.note=io->note;link.noteCtx=io->owner;link.hook=hook;linkBegin(link,ce,chip,options,now);
@@ -730,32 +732,46 @@ extern "C" int elden_wifi_station_is_idle(void){
     unlock();
     return idle?1:0;
 }
-extern "C" int elden_wifi_station_program_ring_msi(uint64_t msi_addr,uint32_t ce_vector,uint32_t dp_vector){
-    /* Goal 13 Sprint 13A WifiIrq: program WCN7860/QCC2072 per-ring MSI1 registers
-     * (r.r0 + 0x48/0x4c/0x50, enable=1<<8) + ath12k coalescing timers/batches without
-     * modifying SHA-pinned upstream/WifiCe.h or upstream/WifiDp.h. */
-    if(!prepared||stopping||disabled||!msi_addr||!owner_io.write)return -22;
+static uint64_t saved_msi_addr;
+static uint32_t saved_ce_vec,saved_dp_vec;
+static bool saved_msi_valid;
+static void elden_wifi_station_apply_ring_msi(void){
+    if(!prepared||stopping||disabled||!saved_msi_valid||!saved_msi_addr||!owner_io.write)return;
     static constexpr uint32_t kMsiLo=0x48u,kMsiHi=0x4cu,kMsiData=0x50u,kMsiEn=1u<<8;
     static constexpr uint32_t kIntTimerShift=16u,kDstTimerShift=3u;
     auto arm_ring=[&](const CeRing &r,bool host_produces,uint32_t vec,uint32_t batch,uint32_t timer_us){
         if(!r.entries||!r.r0)return;
-        owner_io.write(owner_io.owner,r.r0+kMsiLo,(uint32_t)(msi_addr&0xffffffffu));
-        owner_io.write(owner_io.owner,r.r0+kMsiHi,(uint32_t)((msi_addr>>32)&0xffu)|kMsiEn);
+        owner_io.write(owner_io.owner,r.r0+kMsiLo,(uint32_t)(saved_msi_addr&0xffffffffu));
+        owner_io.write(owner_io.owner,r.r0+kMsiHi,(uint32_t)((saved_msi_addr>>32)&0xffu)|kMsiEn);
         owner_io.write(owner_io.owner,r.r0+kMsiData,vec);
-        const uint32_t timer=host_produces?timer_us:(timer_us>>kDstTimerShift);
-        const uint32_t reg=host_produces?kSrcRingConsumerInt0:kDstRingProducerInt;
-        owner_io.write(owner_io.owner,r.r0+reg,(timer<<kIntTimerShift)|(batch*r.words));
+        /* G16A-WIFI: Do NOT fire per-descriptor IRQ (batch=1, timer=0) on host-producer CE rings. */
+        if(host_produces){
+            owner_io.write(owner_io.owner,r.r0+kSrcRingConsumerInt0,0u);
+        }else{
+            const uint32_t timer=timer_us>>kDstTimerShift;
+            owner_io.write(owner_io.owner,r.r0+kDstRingProducerInt,(timer<<kIntTimerShift)|(batch*r.words));
+        }
     };
     for(unsigned i=0;i<kCeHostPipeCount;++i){
         const CePipe &p=ce.pipes[i];
-        if(p.hasSrc)arm_ring(p.src,true,ce_vector,1u,0u);
-        if(p.hasDst)arm_ring(p.status,false,ce_vector,1u,4096u);
+        if(p.hasSrc)arm_ring(p.src,true,saved_ce_vec,1u,0u);
+        if(p.hasDst)arm_ring(p.status,false,saved_ce_vec,1u,4096u);
     }
     if(dp.programmed){
-        arm_ring(dp.txComp,false,dp_vector,256u,1000u);
-        arm_ring(dp.reo,false,dp_vector,128u,500u);
-        arm_ring(dp.reoExc,false,dp_vector,1u,256u);
-        arm_ring(dp.rel3,false,dp_vector,1u,256u);
+        arm_ring(dp.txComp,false,saved_dp_vec,256u,1000u);
+        arm_ring(dp.reo,false,saved_dp_vec,128u,500u);
+        arm_ring(dp.reoExc,false,saved_dp_vec,1u,256u);
+        arm_ring(dp.rel3,false,saved_dp_vec,1u,256u);
     }
+}
+extern "C" int elden_wifi_station_program_ring_msi(uint64_t msi_addr,uint32_t ce_vector,uint32_t dp_vector){
+    /* Goal 13/16A WifiIrq: save target and apply to CE + DP rings (re-applied after dpProgram()). */
+    if(!msi_addr)return -22;
+    saved_msi_addr=msi_addr;
+    saved_ce_vec=ce_vector;
+    saved_dp_vec=dp_vector;
+    saved_msi_valid=true;
+    if(!prepared||stopping||disabled||!owner_io.write)return 0;
+    elden_wifi_station_apply_ring_msi();
     return 0;
 }

@@ -4,7 +4,7 @@ with upstream window-outside-memory-adoption (7 XNU files) for 13.822 GiB RAM.
 Route B KVA preserved intact:
   - ZONE_MAP_VA_SIZE = 16 GiB (down from 24 GiB)
   - compressor_pool_max_size <= 6 GiB
-  - BOOTSTRAP_TABLE_SIZE = 36 pages (147,456 B)
+  - BOOTSTRAP_TABLE_SIZE = 48 pages (196,608 B)
   - T1SZ_BOOT = 25, gVirtBase = 0xfffffff00427c000 unchanged
 
 Upstream window-outside-memory-adoption (7 files, 5 XNU 23.6.0 conflict hunks resolved):

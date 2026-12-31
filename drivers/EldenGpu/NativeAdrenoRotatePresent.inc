@@ -741,7 +741,10 @@ extern "C" int elden_gpu_rotate_present_submit(
         &deferredMemIdx, &deferredDesc);
     if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
         (void)g.submit->retireCompleted(g.lock);
-        if (g.submit->outstanding()) {
+        if (eldenGpuClosed(&eldenGate) || !g.published || !g.ring || g.ring->poisoned() ||
+            !gRotatePresent.ready || !gRotatePresent.vm) {
+            rc = kIOReturnNotReady;
+        } else if (g.submit->outstanding()) {
             drainFence = g.ring->lastSubmitted();
             rc = kIOReturnBusy;
         }
@@ -870,7 +873,10 @@ extern "C" int elden_gpu_rotate_present_submit_to_desc(
         &deferredMemIdx, &deferredDesc);
     if (!rc && g.submit->tableMode() == 1 && gEldenLastSubmitVm != gRotatePresent.vm->vm()) {
         (void)g.submit->retireCompleted(g.lock);
-        if (g.submit->outstanding()) {
+        if (eldenGpuClosed(&eldenGate) || !g.published || !g.ring || g.ring->poisoned() ||
+            !gRotatePresent.vm) {
+            rc = kIOReturnNotReady;
+        } else if (g.submit->outstanding()) {
             drainFence = g.ring->lastSubmitted();
             rc = kIOReturnBusy;
         }

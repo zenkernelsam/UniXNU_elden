@@ -917,12 +917,21 @@ extern "C" uint32_t elden_gpu_render_lease_active(uint64_t tid) {
 }
 extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     if(!__atomic_load_n(&dcvsTuneEnabled,__ATOMIC_ACQUIRE) || __atomic_load_n(&dcvsTuneBlocked,__ATOMIC_ACQUIRE))return;
-    if(!idleVotesLock || __atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE))return;
+    static uint64_t dcvsR3bPausedAtUs=0ULL;
     const uint32_t screenOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;
-    if(screenOff)return;
+    if(!idleVotesLock || __atomic_load_n(&idleVotesDown,__ATOMIC_ACQUIRE) || screenOff) {
+        const uint64_t pauseUs=clockUs();
+        uint64_t zero=0ULL;
+        __atomic_compare_exchange_n(&dcvsR3bPausedAtUs,&zero,pauseUs,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+        return;
+    }
     State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
     if(!st || !st->oob_lock || st->gmu.poisoned || st->startup.gpu_count<2u || st->startup.bandwidth_count<2u)return;
     const uint64_t nowUs=clockUs();
+    const uint64_t pausedAt=__atomic_exchange_n(&dcvsR3bPausedAtUs,0ULL,__ATOMIC_ACQ_REL);
+    if(pausedAt && nowUs>pausedAt) {
+        elden_gpu_r3b_resume_after(&dcvsR3bState,nowUs*1000ULL,(nowUs-pausedAt)*1000ULL);
+    }
     const uint64_t peekWinStart=__atomic_load_n(&dcvsWindowStartUs,__ATOMIC_ACQUIRE);
     const bool earlyWake=(peekWinStart && nowUs>peekWinStart && (nowUs-peekWinStart)<100000ULL);
     const uint64_t dispWaitUs=__atomic_load_n(&dcvsDisplayWaitUs,__ATOMIC_ACQUIRE);
@@ -956,9 +965,15 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
         }
         __atomic_store_n(&dcvsLastThermalCap,thermalCap,__ATOMIC_RELEASE);
         const uint32_t wakeTarget=(topOpp>=ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP)?ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP:effMin;
-        if(wakeTarget<=cur)return;
-        want=wakeTarget;reason=6u;
-        __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+        if(thermalCap>=1u && thermalCap<cur) {
+            want=thermalCap;reason=3u;
+            __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+        } else if(wakeTarget<=cur) {
+            return;
+        } else {
+            want=wakeTarget;reason=6u;
+            __atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);
+        }
     } else {
         submits=__atomic_exchange_n(&dcvsWindowSubmits,0u,__ATOMIC_ACQ_REL);
         const uint64_t activeUs=__atomic_exchange_n(&dcvsWindowActiveUs,0ULL,__ATOMIC_ACQ_REL);
@@ -1001,7 +1016,7 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     if(want<1u)want=1u;
     if(want>topOpp)want=topOpp;
     if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}
-    if(earlyWake && want<=cur)return;
+    if(earlyWake && want<=cur && reason!=3u)return;
     if(want==cur) {
         if(!outstanding && submits==0u && quietUs>=kEldenGpuOobGraceUs && st->gmu.gpu_oob_held) {
             IOLockLock(st->oob_lock);

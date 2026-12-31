@@ -30,7 +30,7 @@ static void test_dcvs_policy(void) {
     /* 1. Single source of truth defaults */
     assert(ELDEN_GPU_DCVS_TUNE_DEFAULT == 1U);
     assert(ELDEN_GPU_DCVS_DISPLAY_TOP_DEFAULT == 0U);
-    assert(ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT == 5U);
+    assert(ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT == 6U);
     assert(ELDEN_GPU_DCVS_TOP_BUSY_PCT == 85U);
     assert(ELDEN_GPU_DCVS_COLD_FLOOR_OPP == 8U);
     assert(ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX == 3U);
@@ -64,8 +64,8 @@ static void test_dcvs_policy(void) {
     /* 2 C hysteresis holds Stage 3 at 94.5 C */
     assert(elden_gpu_thermal_cap_level(&tst, 94500, 0, 14, 1) == 4U);
     assert(tst.stage == 3U);
-    /* Cooling to 85 C restores full top */
-    assert(elden_gpu_thermal_cap_level(&tst, 85000, 0, 14, 1) == 14U);
+    /* Cooling below 83 C (85 C - 2 C hysteresis) restores full top */
+    assert(elden_gpu_thermal_cap_level(&tst, 82000, 0, 14, 1) == 14U);
     assert(tst.stage == 0U);
     /* TRAPPING & SLEEPING clamps */
     assert(elden_gpu_thermal_cap_level(&tst, 70000, 3, 14, 1) == 4U);
@@ -82,11 +82,31 @@ static void test_dcvs_policy(void) {
     uint8_t cap_jitter = elden_gpu_r3b_thermal_tick(&r3b, t, 650, 1, 1, 1, 20000, 1, 40000);
     assert(r3b.healthy == 1U);
     assert(cap_jitter == 10U);
-    /* 2500ms stall (> 2000ms): MUST hard-clamp to OPP 1 */
+    /* 2500ms stall while cool (65.0 C < 85.0 C): G16A soft-rearm, NO cliff to OPP 1 (climbs 10->11 after 3s cool dwell) */
     t += 2500000000ULL;
-    uint8_t cap_stale = elden_gpu_r3b_thermal_tick(&r3b, t, 650, 1, 1, 1, 20000, 1, 40000);
+    uint8_t cap_stale_cool = elden_gpu_r3b_thermal_tick(&r3b, t, 650, 1, 1, 1, 20000, 1, 40000);
+    assert(r3b.healthy == 1U);
+    assert(cap_stale_cool == 11U);
+    /* 2500ms stall while >= 85.0 C (85.0 C): MUST hard-clamp to OPP 1 */
+    t += 2500000000ULL;
+    uint8_t cap_stale_hot = elden_gpu_r3b_thermal_tick(&r3b, t, 850, 1, 1, 1, 20000, 1, 40000);
     assert(r3b.healthy == 0U);
-    assert(cap_stale == 1U);
+    assert(cap_stale_hot == 1U);
+    /* Unusable sensor (gpu_usable=0) even within 100ms: MUST hard-clamp to OPP 1 */
+    t += 100000000ULL;
+    assert(elden_gpu_r3b_thermal_tick(&r3b, t, 450, 0, 1, 1, 20000, 1, 40000) == 1U);
+    assert(r3b.healthy == 0U);
+    /* Resume helper shifts timestamps across sleep so wake stays healthy at 85.0 C */
+    t += 100000000ULL;
+    assert(elden_gpu_r3b_thermal_tick(&r3b, t, 650, 1, 1, 1, 20000, 1, 40000) == 11U);
+    elden_gpu_r3b_resume_after(&r3b, t + 5000000000ULL, 5000000000ULL);
+    t += 5000000000ULL;
+    assert(elden_gpu_r3b_thermal_tick(&r3b, t, 850, 1, 1, 1, 20000, 1, 40000) == 11U);
+    assert(r3b.healthy == 1U);
+    /* Single-sensor cause attribution (skin_valid=1, xo_valid=0, skin45=1) */
+    t += 100000000ULL;
+    (void)elden_gpu_r3b_thermal_tick(&r3b, t, 650, 1, 1, 1, 46000, 0, 0);
+    assert(r3b.cause == ELDEN_GPU_R3B_CAUSE_SKIN45);
     /* Hot 100.0 C even within 100ms: MUST hard-clamp to OPP 1 */
     t += 100000000ULL;
     uint8_t cap_hot = elden_gpu_r3b_thermal_tick(&r3b, t, 1000, 1, 1, 1, 20000, 1, 40000);

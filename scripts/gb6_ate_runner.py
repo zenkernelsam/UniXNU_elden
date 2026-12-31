@@ -69,31 +69,58 @@ BASELINE_ANDROID = {
     },
 }
 
-# Coordinates in normalized 0..32768 HID digitizer space (calibrated from GB 6.7.2 SplashBoard PNGs).
+# Coordinates in normalized 0..32768 HID digitizer space (calibrated from GB 6.7.2 layouts).
 # In orient=4 (landscape-right): x_raw = y_img * 32768, y_raw = (1 - x_img) * 32768.
-COORDS: dict[str, dict[str, Any]] = {
-    "portrait": {
-        "swipe": ("swipe", {"x1": 16384, "y1": 32500, "x2": 16384, "y2": 12000}),
-        "back": (1638, 1638),
-        "cpu": (16384, 12007),
-        "gpu": (16384, 13085),
-        "run": (4406, 9226),
-        "run_alt": (16384, 9226),
-        "keepalive": (16384, 30000),
+# In orient=3 (landscape-left, 180 deg rotated): (x_raw, y_raw) -> (32768 - x_raw, 32768 - y_raw).
+LAYOUT_COORDS: dict[str, dict[str, dict[str, Any]]] = {
+    "sc14_2732": {
+        "portrait": {
+            "swipe": ("swipe", {"x1": 16384, "y1": 32500, "x2": 16384, "y2": 12000}),
+            "back": (1638, 1638),
+            "cpu": (16384, 12007),
+            "gpu": (16384, 13085),
+            "run": (4406, 9226),
+            "run_alt": (16384, 9226),
+            "keepalive": (16384, 30000),
+        },
+        "landscape": {
+            "swipe": ("swipe-landscape", {}),
+            "back": (1638, 31457),
+            # Calibrated for :sc14 (main-screen-class=14, ArtworkDeviceSubType=2732)
+            "cpu": (11471, 16384),
+            "gpu": (12679, 16384),
+            "run": (8356, 16384),
+            "run_cpu": (8356, 16384),
+            "run_gpu": (8960, 16384),
+            "run_alt": (8356, 22000),
+            "keepalive": (30000, 16384),
+        },
     },
-    "landscape": {
-        "swipe": ("swipe-landscape", {}),
-        "back": (1638, 31457),
-        # Calibrated for 1668x2388 GB6 6.7.2 layout (H37e live coordinates)
-        "cpu": (11471, 16384),
-        "gpu": (12679, 16384),
-        "run": (8356, 16384),
-        "run_cpu": (8356, 16384),
-        "run_gpu": (8960, 16384),
-        "run_alt": (8356, 16384),
-        "keepalive": (30000, 16384),
+    "1668x2388": {
+        "portrait": {
+            "swipe": ("swipe", {"x1": 16384, "y1": 32500, "x2": 16384, "y2": 12000}),
+            "back": (1638, 1638),
+            "cpu": (16384, 12007),
+            "gpu": (16384, 13085),
+            "run": (4406, 9226),
+            "run_alt": (16384, 9226),
+            "keepalive": (16384, 30000),
+        },
+        "landscape": {
+            "swipe": ("swipe-landscape", {}),
+            "back": (1638, 31457),
+            # Legacy pre-sc14 1668x2388 (main-screen-class=11, ArtworkDeviceSubType=2388)
+            "cpu": (16520, 16384),
+            "gpu": (18173, 20000),
+            "run": (11963, 29701),
+            "run_cpu": (11963, 29701),
+            "run_gpu": (11963, 29701),
+            "run_alt": (11963, 16384),
+            "keepalive": (30000, 16384),
+        },
     },
 }
+COORDS: dict[str, dict[str, Any]] = LAYOUT_COORDS["sc14_2732"]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_WORKBENCH = pathlib.Path(r"D:\Desktop\Git\Patch\Y700-Elden")
@@ -149,14 +176,34 @@ def find_ip(run_dir: pathlib.Path) -> str | None:
     return ms[-1] if ms else None
 
 
-def detect_orient(run_dir: pathlib.Path) -> str:
+def detect_orient_code(run_dir: pathlib.Path) -> tuple[str, int]:
     ms = re.findall(r"ELDEN_MOTION_HID[^\r\n]*orient=([0-9]+)\(([^)]+)\)", read_serial_text(run_dir))
     if ms:
         code, name = ms[-1]
         log(f"ORIENT_RAW orient={code}({name})")
-        return "landscape" if (code in ("3", "4") or "landscape" in name) else "portrait"
+        c = int(code)
+        return ("landscape" if (c in (3, 4) or "landscape" in name) else "portrait"), c
     log("ORIENT_RAW none found, defaulting to portrait")
-    return "portrait"
+    return "portrait", 1
+
+
+def detect_orient(run_dir: pathlib.Path) -> str:
+    return detect_orient_code(run_dir)[0]
+
+
+def detect_layout(run_dir: pathlib.Path, requested: str = "auto") -> str:
+    if requested in LAYOUT_COORDS:
+        return requested
+    txt = read_serial_text(run_dir)
+    if ":sc14" in txt or "elden-screen-class=14" in txt or "ELDEN_SCREEN_CLASS patched=1 class=14" in txt:
+        return "sc14_2732"
+    return "1668x2388"
+
+
+def orient_xy(xy: tuple[int, int], orient_code: int) -> tuple[int, int]:
+    if orient_code == 3:
+        return (32768 - xy[0], 32768 - xy[1])
+    return xy
 
 
 def doc_counts(db_path: pathlib.Path) -> tuple[int, int]:
@@ -520,17 +567,22 @@ def run_gb6_mode(
     timeout_s: float,
     pre_crashes: set[tuple[str, str, int]] | None = None,
     reset_to_home: bool = False,
+    layout: str = "sc14_2732",
+    orient_code: int = 4,
 ) -> tuple[bool, int, int, dict[str, Any] | None]:
     pre_meta = get_hist_meta(ip) or {}
+    layout_map = LAYOUT_COORDS[layout]
     for ori in orient_order:
         st_h, _ = http_get(f"http://{ip}:17777/health", 6.0)
         if st_h != 200:
             log(f"ABORT :17777 unreachable before {mode}/{ori} (st={st_h})")
             break
-        cfg = COORDS[ori]
+        cfg = layout_map[ori]
+        oc = orient_code if ori == "landscape" else 1
         sw_cmd, sw_kw = cfg["swipe"]
-        log(f"TRY mode={mode} orient={ori} pre={pre_c}/{pre_g} meta={pre_meta}")
-        send_ctrl(ctrl, session, "tap", x=cfg["keepalive"][0], y=cfg["keepalive"][1])
+        log(f"TRY mode={mode} layout={layout} orient={ori}({oc}) pre={pre_c}/{pre_g} meta={pre_meta}")
+        ka = orient_xy(cfg["keepalive"], oc)
+        send_ctrl(ctrl, session, "tap", x=ka[0], y=ka[1])
         time.sleep(1.0)
         send_ctrl(ctrl, session, "home")
         time.sleep(2.0)
@@ -543,13 +595,15 @@ def run_gb6_mode(
             log(f"LAUNCH_AUTO {ori} st={st} {body.decode('utf-8', 'replace').strip()}")
         time.sleep(7.0)
         if reset_to_home and "back" in cfg:
-            log(f"RESET_TO_HOME {mode}/{ori} tapping back {cfg['back']}")
-            send_ctrl(ctrl, session, "tap", x=cfg["back"][0], y=cfg["back"][1])
+            bk = orient_xy(cfg["back"], oc)
+            log(f"RESET_TO_HOME {mode}/{ori} tapping back {bk}")
+            send_ctrl(ctrl, session, "tap", x=bk[0], y=bk[1])
             time.sleep(1.5)
-        send_ctrl(ctrl, session, "tap", x=cfg[mode][0], y=cfg[mode][1])
+        tab_xy = orient_xy(cfg[mode], oc)
+        send_ctrl(ctrl, session, "tap", x=tab_xy[0], y=tab_xy[1])
         time.sleep(3.0)
         run_offsets = snapshot_log_offsets(run_dir)
-        run_xy = cfg.get(f"run_{mode}", cfg["run"])
+        run_xy = orient_xy(cfg.get(f"run_{mode}", cfg["run"]), oc)
         send_ctrl(ctrl, session, "tap", x=run_xy[0], y=run_xy[1])
 
         t1 = time.monotonic()
@@ -712,6 +766,7 @@ def main() -> int:
     ap.add_argument("--gpu-timeout", type=float, default=170.0)
     ap.add_argument("--cpu-timeout", type=float, default=400.0)
     ap.add_argument("--pull-gpu-diag", action="store_true", help="Also pull /gpu-diag & /gpu-diag?format=perfetto")
+    ap.add_argument("--layout", choices=["auto", "sc14_2732", "1668x2388"], default="auto", help="GB6 UI coordinate layout profile")
     ap.add_argument("--no-restore", action="store_true", help="Skip automatic Stock green-lock restore (debug only)")
     ap.add_argument("--dry-run", action="store_true", help="Validate args/manifest and print plan without touching device")
     args = ap.parse_args()
@@ -855,7 +910,9 @@ def main() -> int:
                     pre_crashes = parse_crashes_set(body_pc)
                     log(f"PRE_CRASHES count={len(pre_crashes)}")
                 time.sleep(8.0)
-                ori0 = detect_orient(run_dir)
+                ori0, ori0_code = detect_orient_code(run_dir)
+                layout = detect_layout(run_dir, args.layout)
+                log(f"LAYOUT selected={layout} (requested={args.layout})")
                 order = ["landscape", "portrait"] if ori0 == "landscape" else ["portrait", "landscape"]
                 modes_to_run = ["cpu", "gpu"] if args.mode == "both" else [args.mode]
                 all_ok = True
@@ -866,6 +923,8 @@ def main() -> int:
                         ip, session, run_dir, ctrl, m, order, pre_c, pre_g, tmo,
                         pre_crashes=pre_crashes,
                         reset_to_home=(len(bench_docs) > 0),
+                        layout=layout,
+                        orient_code=ori0_code,
                     )
                     bench_docs[m] = doc_m
                     all_ok = all_ok and ok_m

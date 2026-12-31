@@ -15,7 +15,7 @@ Route B keeps T1SZ_BOOT=25, gVirtBase, DarwinBoot loader contract, and 30/30
 Apple prelinked regions 100% unchanged while freeing 14 GiB of KVA at 12 GiB:
   - ZONE_MAP_VA_SIZE: 24 GiB -> 16 GiB (still 2.0x ZONE_MAP_MAX=8 GiB)
   - vm_compressor.c: cap non-macOS compressor_pool_max_size at 6 GiB
-  - BOOTSTRAP_TABLE_SIZE: 16 -> 36 pages (147,456 B) for 12 GiB linear/id maps
+  - BOOTSTRAP_TABLE_SIZE: 16 -> 48 pages (196,608 B) for 12/16 GiB linear/id maps
 
 Resulting kmem_*_range KVA headroom:
   -  8.000 GiB: 15.65 GiB (was 5.62 GiB)
@@ -37,10 +37,10 @@ index 0e08e56..12g36p0 100644
 - * The physical and virtual bases may each straddle an extra 1 GiB region.
 - */
 -#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
-+/* Native 4 KiB: 12 GiB identity/linear maps + 1 GiB slide need at most 32 pages.
-+ * Reserve 36 pages for conservative aperture/slide margin.
-+ */
-+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 36)
+-/* Native 4 KiB: 12 GiB identity/linear maps + 1 GiB slide need at most 32 pages.
+- * Reserve 36 pages for conservative aperture/slide margin.
+- */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 36)
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index 372d044..12g36p0 100644
 --- a/osfmk/arm64/arm_vm_init.c
