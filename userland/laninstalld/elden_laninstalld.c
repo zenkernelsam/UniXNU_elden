@@ -711,7 +711,7 @@ static void sanitize_sync_msg(const char *src, char *dst, size_t cap) {
 }
 
 static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_sinf,
-                                 int *scanned, int *ok_cnt, int *fail_cnt,
+                                 int *scanned, int *ok_cnt, int *skip_cnt, int *fail_cnt,
                                  char *fail_buf, size_t fail_cap) {
     char sc_dir[1024], local_sinf[1024] = {0};
     if (snprintf(sc_dir, sizeof(sc_dir), "%s/SC_Info", bundle_dir) >= (int)sizeof(sc_dir)) return 0;
@@ -752,11 +752,17 @@ static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_si
         if (rrc == 0) {
             (*ok_cnt)++;
         } else {
-            (*fail_cnt)++;
             const char *bname = strrchr(bundle_dir, '/');
             bname = bname ? (bname + 1) : bundle_dir;
             char clean_msg[128] = {0};
             sanitize_sync_msg(rlog, clean_msg, sizeof(clean_msg));
+            if (strstr(clean_msg, "no_encrypted_slice") != NULL) {
+                if (skip_cnt) (*skip_cnt)++;
+                console_log("ELDEN_LANINSTALLD native_sync_skip bundle=%s stem=%s msg=%s\n",
+                            bname, stem, clean_msg);
+                continue;
+            }
+            (*fail_cnt)++;
             console_log("ELDEN_LANINSTALLD native_sync_fail bundle=%s stem=%s rc=%d msg=%s\n",
                         bname, stem, rrc, clean_msg[0] ? clean_msg : "(empty)");
             if (fail_buf && fail_cap > 0) {
@@ -775,7 +781,7 @@ static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_si
 }
 
 static int sync_apps_native(char *out, size_t out_cap) {
-    int scanned = 0, ok_cnt = 0, fail_cnt = 0;
+    int scanned = 0, ok_cnt = 0, skip_cnt = 0, fail_cnt = 0;
     char fail_buf[512] = {0};
     DIR *ad = opendir(APPS_ROOT);
     if (!ad) {
@@ -798,7 +804,7 @@ static int sync_apps_native(char *out, size_t out_cap) {
             if (snprintf(app_sc, sizeof(app_sc), "%s/SC_Info", app_dir) < (int)sizeof(app_sc)) {
                 (void)find_first_sinf(app_sc, parent_sinf, sizeof(parent_sinf));
             }
-            (void)sync_bundle_dir_supfs(app_dir, parent_sinf, &scanned, &ok_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
+            (void)sync_bundle_dir_supfs(app_dir, parent_sinf, &scanned, &ok_cnt, &skip_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
             static const char *const kSubDirs[] = { "Frameworks", "PlugIns", NULL };
             for (int si = 0; kSubDirs[si]; si++) {
                 char sdir[896];
@@ -814,7 +820,7 @@ static int sync_apps_native(char *out, size_t out_cap) {
                     if (!is_fw && !is_ext) continue;
                     char bsub[1024];
                     if (snprintf(bsub, sizeof(bsub), "%s/%s", sdir, sube->d_name) >= (int)sizeof(bsub)) continue;
-                    (void)sync_bundle_dir_supfs(bsub, parent_sinf, &scanned, &ok_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
+                    (void)sync_bundle_dir_supfs(bsub, parent_sinf, &scanned, &ok_cnt, &skip_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
                 }
                 closedir(subd);
             }
@@ -822,13 +828,13 @@ static int sync_apps_native(char *out, size_t out_cap) {
         closedir(bd);
     }
     closedir(ad);
-    console_log("ELDEN_LANINSTALLD native_sync scanned=%d ok=%d fail=%d\n", scanned, ok_cnt, fail_cnt);
+    console_log("ELDEN_LANINSTALLD native_sync scanned=%d ok=%d skip=%d fail=%d\n", scanned, ok_cnt, skip_cnt, fail_cnt);
     if (out && out_cap > 0) {
         if (fail_buf[0]) {
-            snprintf(out, out_cap, "native_sync scanned=%d ok=%d fail=%d fails=[%s]",
-                     scanned, ok_cnt, fail_cnt, fail_buf);
+            snprintf(out, out_cap, "native_sync scanned=%d ok=%d skip=%d fail=%d fails=[%s]",
+                     scanned, ok_cnt, skip_cnt, fail_cnt, fail_buf);
         } else {
-            snprintf(out, out_cap, "native_sync scanned=%d ok=%d fail=%d", scanned, ok_cnt, fail_cnt);
+            snprintf(out, out_cap, "native_sync scanned=%d ok=%d skip=%d fail=%d", scanned, ok_cnt, skip_cnt, fail_cnt);
         }
     }
     return (fail_cnt == 0) ? 0 : 1;
@@ -1408,6 +1414,61 @@ static void handle_launch(int cfd, const char *query) {
         "{\"ok\":%s,\"bundle_id\":\"%s\",\"rc\":%d,\"sbs_rc\":%d,\"fbs_rc\":%d,\"fbs_code\":%ld,\"fbs_domain\":\"%s\",\"fbs_desc\":\"%s\",\"method\":\"%s\"}\n",
         rc == 0 ? "true" : "false", esc, rc, sbs_rc, fbs_rc, fbs_code, edom, edesc, method);
     send_http_json(cfd, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", resp);
+}
+
+static void handle_open_url(int cfd, const char *query) {
+    char url[512] = {0};
+    get_query_param(query, "url", url, sizeof(url));
+    if (!url[0] || strlen(url) >= 500 ||
+        (strncmp(url, "itms-apps://", 12) != 0 &&
+         strncmp(url, "itms-appss://", 13) != 0 &&
+         strncmp(url, "https://", 8) != 0 &&
+         strncmp(url, "http://", 7) != 0)) {
+        send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_url_scheme\"}\n");
+        return;
+    }
+    for (size_t i = 0; url[i]; i++) {
+        if ((unsigned char)url[i] < 0x20 || (unsigned char)url[i] >= 0x7f) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_url_char\"}\n");
+            return;
+        }
+    }
+    pthread_mutex_lock(&g_hid_mu);
+    if (!g_objc_h) g_objc_h = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY);
+    void *oh = g_objc_h;
+    pthread_mutex_unlock(&g_hid_mu);
+    int opened = 0, used_sens = 0;
+    if (oh) {
+        fn_objc_getClass get_cls = (fn_objc_getClass)dlsym(oh, "objc_getClass");
+        fn_sel_registerName reg_sel = (fn_sel_registerName)dlsym(oh, "sel_registerName");
+        fn_msg_id msg_id = (fn_msg_id)dlsym(oh, "objc_msgSend");
+        typedef void *(*fn_msg_id_obj)(void *, void *, void *);
+        typedef bool (*fn_msg_bool_obj_obj)(void *, void *, void *, void *);
+        fn_msg_id_obj msg_id_obj = (fn_msg_id_obj)dlsym(oh, "objc_msgSend");
+        fn_msg_bool_obj msg_bool_obj = (fn_msg_bool_obj)dlsym(oh, "objc_msgSend");
+        fn_msg_bool_obj_obj msg_bool_oo = (fn_msg_bool_obj_obj)dlsym(oh, "objc_msgSend");
+        if (get_cls && reg_sel && msg_id && msg_id_obj && msg_bool_obj && msg_bool_oo) {
+            void *nsstr_cls = get_cls("NSString");
+            void *nsurl_cls = get_cls("NSURL");
+            void *lsw_cls = get_cls("LSApplicationWorkspace");
+            void *cfstr = nsstr_cls ? msg_id_obj(nsstr_cls, reg_sel("stringWithUTF8String:"), url) : NULL;
+            void *nsurl = (nsurl_cls && cfstr) ? msg_id_obj(nsurl_cls, reg_sel("URLWithString:"), cfstr) : NULL;
+            void *ws = lsw_cls ? msg_id(lsw_cls, reg_sel("defaultWorkspace")) : NULL;
+            if (ws && nsurl) {
+                if (msg_bool_oo(ws, reg_sel("openSensitiveURL:withOptions:"), nsurl, NULL)) {
+                    opened = 1;
+                    used_sens = 1;
+                } else if (msg_bool_obj(ws, reg_sel("openURL:"), nsurl)) {
+                    opened = 1;
+                }
+            }
+        }
+    }
+    char esc[640], resp[800];
+    json_escape(url, esc, sizeof(esc));
+    snprintf(resp, sizeof(resp), "{\"ok\":%s,\"sensitive\":%d,\"url\":\"%s\"}\n",
+             opened ? "true" : "false", used_sens, esc);
+    send_http_json(cfd, opened ? 200 : 500, opened ? "OK" : "Internal Server Error", resp);
 }
 
 static void handle_unlock(int cfd, const char *query) {
@@ -2884,6 +2945,12 @@ static void handle_client(int cfd) {
     /* === Merged Mainline H39c Game/UI Routes === */
     if (strcmp(target, "/launch") == 0 && strcmp(method, "GET") == 0) {
         handle_launch(cfd, query);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/open-url") == 0 && strcmp(method, "GET") == 0) {
+        handle_open_url(cfd, query);
         close(cfd);
         return;
     }

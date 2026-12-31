@@ -1391,6 +1391,8 @@ def main() -> int:
             "elden-cpu-cap0=",
             "elden-cpu-cap1=",
             "elden-touch-burst-ms=",
+            "elden-touch-fast=",
+            "elden-touch-latch=",
         ))
     ]
     for add in (
@@ -1400,6 +1402,8 @@ def main() -> int:
         "elden-cpu-cap0=2496000",
         "elden-cpu-cap1=2841600",
         "elden-touch-burst-ms=180",
+        "elden-touch-fast=0",
+        "elden-touch-latch=1",
         "efp=3",
     ):
         if add not in toks:
@@ -1409,6 +1413,7 @@ def main() -> int:
         "elden-thermal-profile=0", "elden-prime-first=0", "elden-wifi-aspm=0",
         "elden-dpu-hz=120", "elden-gpu-max-opp=8", "gpu-dcvs-active-min=3",
         "elden-cpu-cap0=2496000", "elden-cpu-cap1=2841600", "elden-touch-burst-ms=180",
+        "elden-touch-fast=0", "elden-touch-latch=1",
         "elden-screen-class=14", "elden-model=ipad13,4", "elden-stage-manager=1",
         "elden-gop-console", "efcc=0", "elden-audio=0", "elden-dpu-panel-off=0", "efp=3",
     ):
