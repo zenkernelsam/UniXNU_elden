@@ -289,6 +289,11 @@
     - **Touch**：`frames/s = 575.4`（SPI DMA 持续 `poll-ms=1` 轮询！）、`reports/s = 93.9`、`edge=1,876,73,0`。
     - **Wi-Fi**：`rounds/s = 253.0`、`irq/s = 83.3`、**`sw_wakes/s = 189.7`**（软件唤醒是硬中断的 2.3×），`sw_lost=0`，`error=0`（`0` 断连）。
   - **后台守护进程与异常噪声（`/proc` 340 进程 + `/crashes` 37 份）**：`ExcUserFault_apsd` **`19` 次**、`ExcUserFault_siriactionsd` **`5` 次**、`ExcUserFault_imagent` **`2` 次**（均 `EXC_GUARD / LIBXPC XPC_EXIT_REASON_FAULT`），以及 `SiriSearchFeedback` `7` 份；同时确认 `net-diag` `en0` 默认路由 `0x40010803` 正常，`/stageb-diag` `anisetted` HTTP 200。
+  - **回答「40–80 fps 与是否锁 60 Hz 屏」+ 卡顿/冻屏新实锤（`:17777` 持续采集中）**：
+    - **物理屏幕并未锁 60 Hz**：v4 启动日志明确打印 `ELDEN_DISPLAY vsync event=5 hz=120`（内置 `sheng-vsync=120`）→ `ELDEN_DPU_165HZ switch=1 hz=120->165` → `ELDEN_DISPLAY vsync event=4 hz=165`（`6060 µs`）；v5（`elden-dpu-hz=120`）同样继承内置 `sheng-vsync=120`，输出 `120 Hz` 而非 `60 Hz`。
+    - **卡顿/冻屏高嫌疑实锤 — 局内实时 Metal 着色器冷编译**：从 `GET /app-data?bundle_id=com.tencent.smoba`（489 项）实查 `Library/Caches/com.apple.metal/NativeAdrenoMetalV2-msl-cache/libraries*.data` 在 **`01:00:32–01:05:03`（`mtime 1798736432..1798736703`）局内连续生成数十份新缓存**，与 `smoba.cpu_resource-2027-01-01-010456.ips` 采样窗（`01:01:57–01:04:53`）**完全重合**；说明对局中大量着色器仍在冷编译，是突然掉帧/卡屏/冻屏的重要诱因。
+    - **瞬时帧率分布（`n=218` 间隔）**：`p10=51.0` / `p50=51.1` / `p90=51.2 fps`（受 `256` flip 打印粒度量化，实际跨 722 s 均 `60.0 fps`），高段出现 `63.0 / 76.7 / 102.3 fps`，无长时间 DPU 死锁（`fb_max=0`）。
+    - **持续采集任务**：`COM13` 只读监听（`cdc-v4-smoba-gameplay-20270101-run2`）与 `:17777` 持续采样（`v4-smoba-telemetry-20270101-continuous`，每 30 s 抓 `/crashes` 新 IPS + `/proc` + `/gpu-diag` + `/net-diag`）均保持后台运行。
 
 | 优先级 | 编号 | 优化项 | 预期收益 / 验收目标 | 状态 |
 | --- | --- | --- | --- | --- |
