@@ -124,6 +124,11 @@ static int eldenDataStoreSync(void){
      * panic teardown uses elden_data_panic_reset_ready() exclusively. */
     if(panic_active()||!gEldenDataWriteLock)return 0;
     IOLockLock(gEldenDataWriteLock);
+    /* G16.1-AUTO-01: Concurrent close/halt callers serialize here; once closed & durable, return ok. */
+    if(elden_data_fence_reset_ready(&gEldenDataCommand.fence)){
+        IOLockUnlock(gEldenDataWriteLock);
+        return 1;
+    }
     bool ok=elden_data_command_sync(&gEldenDataCommand,false);
     if(ok){
         ok=hostSyncCache()==kIOReturnSuccess;
@@ -146,17 +151,29 @@ extern "C" int elden_data_panic_reset_ready(void){
 }
 extern "C" int elden_data_recovery_close(void){
     if(storeMode()<2)return 1;
-    /* G16A-UFS: Close admissions FIRST, flush any dirty write-back cache via SYNCHRONIZE CACHE(10)
-     * before asserting reset_ready (so issued == durable succeeds instead of failing prematurely). */
+    /* G16A-UFS / G16.1-AUTO-01: Close admissions FIRST, short-circuit idempotently if already
+     * cleanly closed and durable, otherwise flush dirty write-back cache via SYNCHRONIZE CACHE(10)
+     * before asserting reset_ready. */
     __atomic_store_n(&gEldenDataCommand.fence.closed,1,__ATOMIC_RELEASE);
+    if(elden_data_fence_reset_ready(&gEldenDataCommand.fence))return 1;
     int synced=eldenDataStoreSync();
     int ok=synced&&elden_data_fence_reset_ready(&gEldenDataCommand.fence);
-    char line[220];
+    char line[240];
     snprintf(line,sizeof(line),"\nELDEN_DATA_PERSIST_SUMMARY state=%u writes=%llu syncs=%llu present=%llu errors=%llu\n",
         (unsigned)native_data_persist_state,(unsigned long long)native_data_persist_writes,
         (unsigned long long)native_data_persist_syncs,(unsigned long long)native_data_persist_present,
         (unsigned long long)native_data_persist_errors);
     eldenDataLog(line);
+    if(!ok){
+        snprintf(line,sizeof(line),"\nELDEN_DATA REBOOT_FENCE_DIAG synced=%d closed=%u poisoned=%u inflight=%u issued=%llu durable=%llu\n",
+            synced,
+            (unsigned)__atomic_load_n(&gEldenDataCommand.fence.closed,__ATOMIC_ACQUIRE),
+            (unsigned)__atomic_load_n(&gEldenDataCommand.fence.poisoned,__ATOMIC_ACQUIRE),
+            (unsigned)__atomic_load_n(&gEldenDataCommand.fence.inflight,__ATOMIC_ACQUIRE),
+            (unsigned long long)__atomic_load_n(&gEldenDataCommand.fence.issued,__ATOMIC_ACQUIRE),
+            (unsigned long long)__atomic_load_n(&gEldenDataCommand.fence.durable,__ATOMIC_ACQUIRE));
+        eldenDataLog(line);
+    }
     return ok;
 }
 extern "C" int elden_data_rpc_ready(void){

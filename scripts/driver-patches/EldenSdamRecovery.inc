@@ -325,8 +325,14 @@ extern "C" void elden_rpc_halt(void){
   eldenSdamLog("\nELDEN_RPC RESET_AFTER_SYNC route=sdam-v7\n");
 #if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE
   if(!elden_data_recovery_reset_ready()){
-    eldenSdamLog("\nELDEN_DATA RESET_HOLD: storage fence not durable\n");
-    for(;;){elden_usb_panic_drain();IODelay(1000);} // do not fall through to PE reset
+    /* G16.1-AUTO-01: launchd may beat eldenRecoveryShutdown() into reboot_kernel();
+     * flush & close the persistent fence here before refusing reset. */
+    if(ml_get_interrupts_enabled()&&preemption_enabled()&&elden_data_reboot_fence()){
+      eldenSdamLog("\nELDEN_DATA RESET_FENCE_FROM_HALT durable=1\n");
+    } else {
+      eldenSdamLog("\nELDEN_DATA RESET_HOLD: storage fence not durable\n");
+      for(;;){elden_usb_panic_drain();IODelay(1000);} // do not fall through to PE reset
+    }
   }
 #endif
   // Park peer SMP cores before draining USB CDC so userspace threads cannot

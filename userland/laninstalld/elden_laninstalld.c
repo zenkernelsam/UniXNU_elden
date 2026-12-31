@@ -2913,8 +2913,11 @@ static void handle_client(int cfd) {
     }
 
     if (strcmp(target, "/proc") == 0 && strcmp(method, "GET") == 0) {
-        char q[128] = {0};
+        char q[128] = {0}, sort_mode[16] = {0};
         get_query_param(query, "q", q, sizeof(q));
+        get_query_param(query, "sort", sort_mode, sizeof(sort_mode));
+        int sort_cpu = (strcmp(sort_mode, "cpu") == 0);
+        int sort_rss = (strcmp(sort_mode, "rss") == 0);
         int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
         size_t sz = 0;
         if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0 || sz > 8u * 1024u * 1024u) {
@@ -2931,27 +2934,114 @@ static void handle_client(int cfd) {
             return;
         }
         size_t count = alloc_sz / sizeof(struct kinfo_proc);
-        char *buf = (char *)malloc(32768);
-        if (!buf) {
+        struct elden_proc_taskinfo {
+            uint64_t pti_virtual_size;
+            uint64_t pti_resident_size;
+            uint64_t pti_total_user;
+            uint64_t pti_total_system;
+            uint64_t pti_threads_user;
+            uint64_t pti_threads_system;
+            int32_t pti_policy;
+            int32_t pti_faults;
+            int32_t pti_pageins;
+            int32_t pti_cow_faults;
+            int32_t pti_messages_sent;
+            int32_t pti_messages_received;
+            int32_t pti_syscalls_mach;
+            int32_t pti_syscalls_unix;
+            int32_t pti_csw;
+            int32_t pti_threadnum;
+            int32_t pti_numrunning;
+            int32_t pti_priority;
+        };
+        typedef int (*fn_proc_pidinfo)(int, int, uint64_t, void *, int);
+        static fn_proc_pidinfo s_proc_pidinfo = NULL;
+        static int s_proc_pidinfo_resolved = 0;
+        if (!s_proc_pidinfo_resolved) {
+            s_proc_pidinfo = (fn_proc_pidinfo)dlsym(RTLD_DEFAULT, "proc_pidinfo");
+            s_proc_pidinfo_resolved = 1;
+        }
+        mach_timebase_info_data_t tb = { 1, 1 };
+        (void)mach_timebase_info(&tb);
+        if (tb.denom == 0) { tb.numer = 1; tb.denom = 1; }
+        struct elden_proc_row {
+            int pid;
+            char name[32];
+            uint64_t cpu_ms;
+            uint64_t rss_mb;
+            int32_t threads;
+            int32_t csw;
+            int32_t faults;
+        };
+        struct elden_proc_row *rows = (struct elden_proc_row *)calloc(count ? count : 1, sizeof(*rows));
+        if (!rows) {
             free(procs);
             send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
             close(cfd);
             return;
         }
-        size_t pos = 0;
-        append_fmt(buf, 32768, &pos, "{\"ok\":true,\"procs\":[");
-        int first = 1;
-        for (size_t i = 0; i < count && pos < 31000; i++) {
+        size_t nrows = 0;
+        for (size_t i = 0; i < count; i++) {
             const char *name = procs[i].kp_proc.p_comm;
             if (q[0] && strcasestr(name, q) == NULL) continue;
+            struct elden_proc_row *r = &rows[nrows++];
+            r->pid = (int)procs[i].kp_proc.p_pid;
+            strlcpy(r->name, name, sizeof(r->name));
+            if (s_proc_pidinfo) {
+                struct elden_proc_taskinfo ti;
+                memset(&ti, 0, sizeof(ti));
+                if (s_proc_pidinfo(r->pid, 4 /* PROC_PIDTASKINFO */, 0, &ti, (int)sizeof(ti)) == (int)sizeof(ti)) {
+                    uint64_t ticks = ti.pti_total_user + ti.pti_total_system;
+                    __uint128_t ns = ((__uint128_t)ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom;
+                    r->cpu_ms = (uint64_t)(ns / 1000000ULL);
+                    r->rss_mb = ti.pti_resident_size >> 20;
+                    r->threads = ti.pti_threadnum;
+                    r->csw = ti.pti_csw;
+                    r->faults = ti.pti_faults;
+                }
+            }
+        }
+        free(procs);
+        if ((sort_cpu || sort_rss) && nrows > 1) {
+            for (size_t i = 0; i < nrows - 1; i++) {
+                size_t best = i;
+                for (size_t j = i + 1; j < nrows; j++) {
+                    uint64_t av = sort_cpu ? rows[j].cpu_ms : rows[j].rss_mb;
+                    uint64_t bv = sort_cpu ? rows[best].cpu_ms : rows[best].rss_mb;
+                    if (av > bv) best = j;
+                }
+                if (best != i) {
+                    struct elden_proc_row tmp = rows[i];
+                    rows[i] = rows[best];
+                    rows[best] = tmp;
+                }
+            }
+        }
+        size_t cap = 65536u;
+        char *buf = (char *)malloc(cap);
+        if (!buf) {
+            free(rows);
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t pos = 0;
+        append_fmt(buf, cap, &pos, "{\"ok\":true,\"count\":%zu,\"proc_pidinfo\":%d,\"procs\":[",
+            nrows, s_proc_pidinfo ? 1 : 0);
+        int first = 1;
+        for (size_t i = 0; i < nrows && pos < cap - 256u; i++) {
             char esc[128];
-            json_escape(name, esc, sizeof(esc));
-            append_fmt(buf, 32768, &pos, "%s{\"pid\":%d,\"name\":\"%s\"}",
-                first ? "" : ",", (int)procs[i].kp_proc.p_pid, esc);
+            json_escape(rows[i].name, esc, sizeof(esc));
+            append_fmt(buf, cap, &pos,
+                "%s{\"pid\":%d,\"name\":\"%s\",\"cpu_ms\":%llu,\"rss_mb\":%llu,\"thr\":%d,\"csw\":%d,\"flt\":%d}",
+                first ? "" : ",", rows[i].pid, esc,
+                (unsigned long long)rows[i].cpu_ms,
+                (unsigned long long)rows[i].rss_mb,
+                (int)rows[i].threads, (int)rows[i].csw, (int)rows[i].faults);
             first = 0;
         }
-        append_fmt(buf, 32768, &pos, "]}\n");
-        free(procs);
+        append_fmt(buf, cap, &pos, "]}\n");
+        free(rows);
         send_http_json(cfd, 200, "OK", buf);
         free(buf);
         close(cfd);

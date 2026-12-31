@@ -955,8 +955,17 @@ def main() -> int:
         "    if(want>topOpp)want=topOpp;\n"
         "    const uint32_t maxOpp=__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE);\n"
         "    if(maxOpp>=1u && maxOpp<topOpp && want>maxOpp)want=maxOpp;\n"
-        "    if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}",
-        "EldenGpuRuntime.cpp clamp want to maxOpp",
+        "    if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}\n"
+        "    if(!earlyWake) {\n"
+        "        static uint64_t dcvsLastStatUs=0ULL;\n"
+        "        if(nowUs>=dcvsLastStatUs && (nowUs-dcvsLastStatUs)>=5000000ULL) {\n"
+        "            dcvsLastStatUs=nowUs;\n"
+        "            const unsigned statBw=elden_gpu_dcvs_select_bw(cur,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1);\n"
+        '            IOLog("ELDEN_GPU_STAT opp=%u bw=%u busy=%u submits=%u cap=%u votes=%u\\n",\n'
+        "                cur,statBw,busyPct,submits,thermalCap,__atomic_load_n(&dcvsVotes,__ATOMIC_RELAXED));\n"
+        "        }\n"
+        "    }",
+        "EldenGpuRuntime.cpp clamp want to maxOpp + ELDEN_GPU_STAT",
     )
     gpu_rt_cpp = WORK / "EldenGpuRuntime.cpp"
     gpu_rt_cpp.write_text(rt_src, encoding="utf-8")
@@ -1078,6 +1087,105 @@ def main() -> int:
     run([LLVM_AR, "--format=darwin", "rcs", str(new_pmic_ar), *pmic_members], cwd=pmic_ar_dir, env=env)
     print(f"[PASS] libEldenPmicClient.a rebuilt (CpuPerfSurvey touch/gpu 1.55/1.85GHz + cap0/1, 0 FP/SIMD)", flush=True)
 
+    # 4d. Rebuild libShengUfs.a (G16.1-AUTO-01: idempotent elden_data_recovery_close + diag,
+    #     close persistent fence BEFORE elden_ufs_idle_stop, and flush inside elden_rpc_halt before queue_halt).
+    ufs_ar_dir = WORK / "ufs_ar"
+    ufs_ar_dir.mkdir()
+    run([LLVM_AR, "x", str(H39B_DIR / "ufs_ar/libShengUfs.a")], cwd=ufs_ar_dir, env=env)
+    ufs_src_dir = WORK / "ufs_src"
+    shutil.copytree(H39B_DIR / "ufs_src", ufs_src_dir)
+    shutil.copy2(WT / "scripts/driver-patches/EldenDataStore.inc", ufs_src_dir / "EldenDataStore.inc")
+    sdam_p = ufs_src_dir / "EldenSdamRecovery.inc"
+    sdam_txt = sdam_p.read_text(encoding="utf-8")
+    sdam_txt = rep_once(
+        sdam_txt,
+        '  int gpuStatus=elden_gpu_quiesce_for_reboot(2000000);\n'
+        '  char gpuLine[144];snprintf(gpuLine,sizeof(gpuLine),"\\nELDEN_GPU RPC quiesce=%d; resources retained until reset\\n",gpuStatus);eldenSdamLog(gpuLine);\n'
+        '  (void)elden_ufs_idle_stop();\n'
+        '  elden_ufs_wait_shutdown();',
+        '  int gpuStatus=elden_gpu_quiesce_for_reboot(2000000);\n'
+        '  char gpuLine[144];snprintf(gpuLine,sizeof(gpuLine),"\\nELDEN_GPU RPC quiesce=%d; resources retained until reset\\n",gpuStatus);eldenSdamLog(gpuLine);\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if(storeMode()==2)eldenShutdownPersistentData();\n'
+        '#endif\n'
+        '  (void)elden_ufs_idle_stop();\n'
+        '  elden_ufs_wait_shutdown();',
+        "EldenSdamRecovery.inc fence before ufs_idle_stop",
+    )
+    sdam_txt = rep_once(
+        sdam_txt,
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if(storeMode()==2)eldenShutdownPersistentData();\n'
+        '#endif\n'
+        '  int error=reboot_kernel(rebootFlags,nullptr);',
+        '  int error=reboot_kernel(rebootFlags,nullptr);',
+        "EldenSdamRecovery.inc remove duplicate late fence call",
+    )
+    sdam_txt = rep_once(
+        sdam_txt,
+        '  elden_ufs_queue_halt();\n'
+        '  eldenSdamLog("\\nELDEN_RPC RESET_AFTER_SYNC route=sdam-v7\\n");\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if(!elden_data_recovery_reset_ready()){',
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if(!elden_data_recovery_reset_ready()){\n'
+        '    if(ml_get_interrupts_enabled()&&preemption_enabled()&&elden_data_reboot_fence()){\n'
+        '      eldenSdamLog("\\nELDEN_DATA RESET_FENCE_FROM_HALT durable=1\\n");\n'
+        '    }\n'
+        '  }\n'
+        '#endif\n'
+        '  elden_ufs_queue_halt();\n'
+        '  eldenSdamLog("\\nELDEN_RPC RESET_AFTER_SYNC route=sdam-v7\\n");\n'
+        '#if defined(ELDEN_DATA_STORE) && ELDEN_DATA_STORE\n'
+        '  if(!elden_data_recovery_reset_ready()){',
+        "EldenSdamRecovery.inc flush fence in elden_rpc_halt before queue_halt",
+    )
+    sdam_p.write_text(sdam_txt, encoding="utf-8")
+    ufs_ov = json.loads((H39B_DIR / "ShengUfs.overlay.json").read_text(encoding="utf-8"))
+    for r in ufs_ov["roots"]:
+        ec = r.get("external-contents", "")
+        if "/stage7-fullstack-h39b-110g/ufs_src/" in ec:
+            r["external-contents"] = ec.replace(str(H39B_DIR / "ufs_src"), str(ufs_src_dir))
+    ufs_ov_p = WORK / "ShengUfs.v5b.overlay.json"
+    ufs_ov_p.write_text(json.dumps(ufs_ov), encoding="utf-8")
+    ucmd = strip_sanitizers(list(nres["582"]["command"]))
+    ucmd[ucmd.index("-ivfsoverlay") + 1] = str(ufs_ov_p)
+    new_ufs_o = WORK / "ShengUfs.o"
+    ucmd[ucmd.index("-o") + 1] = str(new_ufs_o)
+    ucmd = [a for a in ucmd if a not in ("-vectorize-loops", "-vectorize-slp")]
+    ins_u = ucmd.index("-cc1") + 1
+    ucmd = ucmd[:ins_u] + [
+        *macro_prefix,
+        "-D", "ELDEN_DATA_STORE=1",
+        "-I", str(ufs_src_dir),
+        "-I", str(WT / "scripts/driver-patches"),
+        "-I", str(WT / "drivers/EldenPersistentData"),
+        "-I", str(WT / "drivers/EldenUfsQueue"),
+        "-I", str(WT / "drivers/EldenUfsQueue/upstream"),
+        "-I", str(WT / "drivers/EldenUfsIdle"),
+        "-I", str(WT / "drivers/EldenUfsWait"),
+        "-I", str(WT / "drivers/EldenSmmu"),
+        "-I", str(WT / "drivers/EldenStorageMedium"),
+        "-I", str(STAGE6),
+        "-I", str(WT / "drivers/EldenUsbXdci"),
+        "-I", str(WT / "drivers"),
+        "-I", str(WT / "package"),
+        "-target-feature", "-neon", "-target-feature", "-fp-armv8",
+        "-fwarn-stack-size=512",
+    ] + ucmd[ins_u:]
+    ufs_cwd = CLEAN_BT_BASE / "units/working/ShengUfs"
+    run(ucmd, cwd=ufs_cwd if ufs_cwd.exists() else WORK, env=env)
+    assert_zero_fp_simd_obj(new_ufs_o, "ShengUfs.o(v5b)")
+    old_ufs_o = H39B_DIR / "ufs_ar/ShengUfs.o"
+    if mod_init_size(new_ufs_o) != mod_init_size(old_ufs_o):
+        raise RuntimeError(f"ShengUfs.o mod_init mismatch: {mod_init_size(new_ufs_o)} != {mod_init_size(old_ufs_o)}")
+    assert obj_defined_symbols(new_ufs_o) == obj_defined_symbols(old_ufs_o), "ShengUfs.o defined symbol delta mismatch"
+    shutil.copy2(new_ufs_o, ufs_ar_dir / "ShengUfs.o")
+    ufs_members = sorted(p.name for p in ufs_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
+    new_ufs_ar = ufs_ar_dir / "libShengUfs.a"
+    run([LLVM_AR, "--format=darwin", "rcs", str(new_ufs_ar), *ufs_members], cwd=ufs_ar_dir, env=env)
+    print(f"[PASS] libShengUfs.a rebuilt (G16.1-AUTO-01 reboot fence ordering + halt flush + idempotency, 0 FP/SIMD)", flush=True)
+
     # 5. Relink native.macho atop H39c link_cmd.json + H39b link.filelist
     lc = json.loads((H39C_DIR / "link_cmd.json").read_text(encoding="utf-8"))
     new_lc = []
@@ -1085,6 +1193,7 @@ def main() -> int:
     bt_swapped = 0
     gpu_swapped = 0
     pmic_swapped = 0
+    ufs_swapped = 0
     skip = False
     for a in lc:
         if skip:
@@ -1108,6 +1217,9 @@ def main() -> int:
         elif a.endswith("/libEldenPmicClient.a"):
             new_lc.append(a[:-len(a.split(",")[-1])] + str(new_pmic_ar) if "," in a else str(new_pmic_ar))
             pmic_swapped += 1
+        elif a.endswith("/libShengUfs.a"):
+            new_lc.append(a[:-len(a.split(",")[-1])] + str(new_ufs_ar) if "," in a else str(new_ufs_ar))
+            ufs_swapped += 1
         else:
             new_lc.append(a)
     if pcie_swapped != 1:
@@ -1118,6 +1230,8 @@ def main() -> int:
         raise RuntimeError(f"expected exactly 1 libEldenGpu.a swap, got {gpu_swapped}")
     if pmic_swapped != 1:
         raise RuntimeError(f"expected exactly 1 libEldenPmicClient.a swap, got {pmic_swapped}")
+    if ufs_swapped != 1:
+        raise RuntimeError(f"expected exactly 1 libShengUfs.a swap, got {ufs_swapped}")
     src_fl = (H39B_DIR / "link.filelist").read_text(encoding="utf-8").splitlines()
     out_fl = []
     replaced = {"264": 0, "564": 0, "594": 0, "584": 0}
@@ -1149,7 +1263,8 @@ def main() -> int:
     for tok in (b"ELDEN_FPDEC_LAUNCH", b"ELDEN_ANISETTED_LAUNCH", b"ELDEN_SAPD_LAUNCH", b"elden_fp",
                 b"libunixnu_apple_auth_store.dylib", b"elden-thermal-profile", b"elden-prime-first",
                 b"late-attach KEV_DL_IF_ATTACHED", b"ipad13,4-v7", b"elden_sm_user_sb_v3",
-                b"elden-gpu-max-opp", b"cap0=%u cap1=%u"):
+                b"elden-gpu-max-opp", b"cap0=%u cap1=%u",
+                b"ELDEN_GPU_STAT", b"ELDEN_DATA RESET_FENCE_FROM_HALT", b"ELDEN_DATA REBOOT_FENCE_DIAG"):
         if tok not in nb:
             raise RuntimeError(f"missing expected token in native.macho: {tok!r}")
     for bad_tok in (b"mac-address-wifi0", b"SBChamoisWindowingEnabled", b"AppWindowGroupingBehavior"):

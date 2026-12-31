@@ -47,6 +47,9 @@ static void test_dswb_cached_write_and_sync(void) {
     elden_data_command_end(&c, true);
     assert(c.fence.durable == 1 && c.fence.issued == 1);
     assert(elden_data_fence_reset_ready(&c.fence));
+    /* G16.1-AUTO-01: Repeated close after durable flush must stay reset-ready idempotently. */
+    assert(elden_data_fence_close(&c.fence));
+    assert(elden_data_fence_reset_ready(&c.fence));
 
     /* Failed cached write MUST poison fence. */
     memset(&c, 0, sizeof(c));

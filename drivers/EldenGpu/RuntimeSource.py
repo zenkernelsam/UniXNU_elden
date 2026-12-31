@@ -1026,6 +1026,15 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     const uint32_t maxOpp=__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE);
     if(maxOpp>=1u && maxOpp<topOpp && want>maxOpp)want=maxOpp;
     if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}
+    if(!earlyWake) {
+        static uint64_t dcvsLastStatUs=0ULL;
+        if(nowUs>=dcvsLastStatUs && (nowUs-dcvsLastStatUs)>=5000000ULL) {
+            dcvsLastStatUs=nowUs;
+            const unsigned statBw=elden_gpu_dcvs_select_bw(cur,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1);
+            IOLog("ELDEN_GPU_STAT opp=%u bw=%u busy=%u submits=%u cap=%u votes=%u\n",
+                cur,statBw,busyPct,submits,thermalCap,__atomic_load_n(&dcvsVotes,__ATOMIC_RELAXED));
+        }
+    }
     if(earlyWake && want<=cur && reason!=3u)return;
     if(want==cur) {
         if(!outstanding && submits==0u && quietUs>=kEldenGpuOobGraceUs && st->gmu.gpu_oob_held) {
