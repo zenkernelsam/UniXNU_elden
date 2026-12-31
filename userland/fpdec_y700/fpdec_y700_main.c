@@ -204,9 +204,9 @@ usage(void)
 	fprintf(stderr,
 	    "fpdec_y700 (KERNEL-only, fail-closed, zero disk writes)\n"
 	    "  inspect <macho>\n"
-	    "  register <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--replace] [--dry-run] [--dev PATH]\n"
-	    "  register-status <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--replace] [--dev PATH]\n"
-	    "  register-exec-status <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--delay-s N] [--replace] [--dev PATH]\n"
+	    "  register <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--supf-v3 PATH] [--replace] [--dry-run] [--dev PATH]\n"
+	    "  register-status <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--supf-v3 PATH] [--replace] [--dev PATH]\n"
+	    "  register-exec-status <macho> <sinf> <supf> <cred|cred_dir> [--cred-dir DIR] [--supf-v3 PATH] [--delay-s N] [--replace] [--dev PATH]\n"
 	    "  status [--dev PATH]\n"
 	    "  flush-all --confirm [--dev PATH]\n"
 	    "  unregister <dev> <ino> <cpu_type> <cpu_subtype> [--dev PATH]\n");
@@ -296,13 +296,19 @@ main(int argc, char **argv)
 	     strcmp(cmd, "register-status") == 0 ||
 	     strcmp(cmd, "register-exec-status") == 0) && argc >= 6) {
 		bool replace = false, dry_run = false;
-		const char *extra_cred_dir = NULL;
+		const char *extra_cred_dirs[4] = { NULL, NULL, NULL, NULL };
+		size_t extra_cred_dir_count = 0;
+		const char *supf_v3_path = NULL;
 		uint32_t delay_s = 25u;
 		for (int i = 6; i < argc; i++) {
 			if (strcmp(argv[i], "--replace") == 0) replace = true;
 			else if (strcmp(argv[i], "--dry-run") == 0) dry_run = true;
 			else if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) dev_path = argv[++i];
-			else if (strcmp(argv[i], "--cred-dir") == 0 && i + 1 < argc) extra_cred_dir = argv[++i];
+			else if (strcmp(argv[i], "--cred-dir") == 0 && i + 1 < argc) {
+				const char *cd = argv[++i];
+				if (extra_cred_dir_count < 4u) extra_cred_dirs[extra_cred_dir_count++] = cd;
+			}
+			else if (strcmp(argv[i], "--supf-v3") == 0 && i + 1 < argc) supf_v3_path = argv[++i];
 			else if (strcmp(argv[i], "--delay-s") == 0 && i + 1 < argc) (void)parse_u32_strict(argv[++i], &delay_s);
 		}
 		struct stat st;
@@ -310,16 +316,17 @@ main(int argc, char **argv)
 			fprintf(stderr, "error: cannot stat %s\n", argv[2]);
 			return 1;
 		}
-		size_t mlen = 0, slen = 0, ulen = 0;
+		size_t mlen = 0, slen = 0, ulen = 0, u3len = 0;
 		uint8_t *mbuf = read_entire_file(argv[2], &mlen);
 		uint8_t *sbuf = read_entire_file(argv[3], &slen);
 		uint8_t *ubuf = read_entire_file(argv[4], &ulen);
+		uint8_t *u3buf = supf_v3_path ? read_entire_file(supf_v3_path, &u3len) : NULL;
 		fpdec_cred_pool_t pool;
 		memset(&pool, 0, sizeof(pool));
 		fpdec_err_t rc = FPDEC_ERR_IO;
-		if (mbuf && sbuf && ubuf) {
-			if (extra_cred_dir != NULL) {
-				(void)load_cred_dir_into_pool(extra_cred_dir, &pool);
+		if (mbuf && sbuf && ubuf && (!supf_v3_path || u3buf)) {
+			for (size_t di = 0; di < extra_cred_dir_count; di++) {
+				(void)load_cred_dir_into_pool(extra_cred_dirs[di], &pool);
 			}
 			struct stat cst;
 			if (stat(argv[5], &cst) == 0 && S_ISDIR(cst.st_mode)) {
@@ -341,12 +348,15 @@ main(int argc, char **argv)
 				item.sinf_len = slen;
 				item.supf_buf = ubuf;
 				item.supf_len = ulen;
+				item.supf_v3_buf = u3buf;
+				item.supf_v3_len = u3len;
 				size_t reg_n = 0;
 				rc = fpdec_kernel_register_batch_pool(dev_path, NULL, &item, 1, &pool,
 				    replace, dry_run, &reg_n);
 			}
 		}
 		fpdec_secure_zero(&pool, sizeof(pool));
+		free(u3buf);
 		free(ubuf);
 		free(sbuf);
 		free(mbuf);

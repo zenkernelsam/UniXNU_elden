@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -182,5 +183,27 @@ func TestCLIRegistrarCanceledNoCall(t *testing.T) {
 	}
 	if err := reg.Unregister(ctx, testBundle("com.example.a", 1)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Unregister canceled error = %v", err)
+	}
+}
+
+func TestCLIRegistrarCredentialDirPassed(t *testing.T) {
+	b := testBundle("com.example.a", 1)
+	var gotArgs []string
+	runner := &scriptedRunner{fn: func(_ int, _ string, args []string) (string, string, error) {
+		gotArgs = append([]string(nil), args...)
+		return "registered\n", "", nil
+	}}
+	reg := &CLIRegistrar{
+		Executable:    "/usr/libexec/fpdec_y700",
+		DevicePath:    "/dev/elden_fp",
+		CredentialDir: "/private/var/db/elden-fp-creds",
+		Runner:        runner,
+	}
+	if err := reg.Register(context.Background(), b); err != nil {
+		t.Fatalf("Register error = %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--cred-dir /private/var/db/elden-fp-creds") {
+		t.Fatalf("expected --cred-dir in args, got: %v", gotArgs)
 	}
 }

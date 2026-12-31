@@ -30,9 +30,10 @@ func (ExecRunner) Run(ctx context.Context, executable string, args ...string) (s
 
 // CLIRegistrar adapts Manager's Registrar interface to the fpdec_y700 CLI.
 type CLIRegistrar struct {
-	Executable string
-	DevicePath string
-	Runner     Runner
+	Executable    string
+	DevicePath    string
+	CredentialDir string
+	Runner        Runner
 }
 
 func (r *CLIRegistrar) executable() string {
@@ -68,8 +69,11 @@ func briefStderr(stderr string) string {
 func (r *CLIRegistrar) registerArtifact(ctx context.Context, a Artifact) error {
 	args := []string{
 		"register", a.BinaryPath, a.SINFPath, a.SUPFPath, a.CredentialPath,
-		"--replace", "--dev", r.devicePath(),
 	}
+	if r.CredentialDir != "" {
+		args = append(args, "--cred-dir", r.CredentialDir)
+	}
+	args = append(args, "--replace", "--dev", r.devicePath())
 	stdout, stderr, err := r.runner().Run(ctx, r.executable(), args...)
 	if err != nil {
 		return fmt.Errorf("fpdec register %s: %w (stderr %q)", a.BinaryPath, err, briefStderr(stderr))

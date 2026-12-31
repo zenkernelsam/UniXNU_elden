@@ -143,6 +143,8 @@ typedef struct {
 	size_t sinf_len;
 	const uint8_t *supf_buf;
 	size_t supf_len;
+	const uint8_t *supf_v3_buf;
+	size_t supf_v3_len;
 } fpdec_reg_item_t;
 
 void fpdec_secure_zero(void *ptr, size_t len);

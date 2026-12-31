@@ -553,7 +553,20 @@ static void trafficLog(void){
     text=replace(text,'  gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);',
         '  gIf = ifp; elden_wifi_wave33a_init_and_selftest(net_now_us()); __atomic_store_n(&gStopping,0u,__ATOMIC_RELEASE); ifnet_set_flags(ifp, IFF_UP, IFF_UP);')
     start=text.index('  // sheng-wifi-aj=0');end=text.index('\n}',start)
-    text=text[:start]+'''  log(6,"wifi-net: en0 attached; original factory identity supplied; capabilities 0x%x",ifnet_capabilities_enabled(ifp));
+    text=text[:start]+'''  /* H25 (UniXNU-caihong 9d3d6d3 v117): post KEV_DL_IF_ATTACHED so airportd/configd re-bind en0
+   * cleanly even if WCN7850 bringup completes after initial startup. */
+  {
+    struct { struct net_event_data data; } ap; memset(&ap, 0, sizeof ap);
+    ap.data.if_family = IFNET_FAMILY_ETHERNET; ap.data.if_unit = 0;
+    snprintf(ap.data.if_name, sizeof ap.data.if_name, "en");
+    struct kev_msg amsg; memset(&amsg, 0, sizeof amsg);
+    amsg.vendor_code = KEV_VENDOR_APPLE; amsg.kev_class = KEV_NETWORK_CLASS;
+    amsg.kev_subclass = KEV_DL_SUBCLASS; amsg.event_code = KEV_DL_IF_ATTACHED;
+    amsg.dv[0].data_length = sizeof ap; amsg.dv[0].data_ptr = &ap;
+    const int krc = sheng_kev_post(&amsg);
+    log(6, "wifi-net: en0 late-attach KEV_DL_IF_ATTACHED posted rc=%d", krc);
+  }
+  log(6,"wifi-net: en0 attached; original factory identity supplied; capabilities 0x%x",ifnet_capabilities_enabled(ifp));
   return 0;'''+text[end:]
     text+='''
 extern "C" int elden_wifi_net_station_ready(uint8_t mac[6]){

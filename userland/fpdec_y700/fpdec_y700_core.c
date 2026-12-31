@@ -735,6 +735,20 @@ fpdec_supf_find_arch(const fpdec_supf_t *supf, uint32_t cpu_type, uint32_t cpu_s
 	return masked;
 }
 
+static const fpdec_supf_arch_t *
+fpdec_supf_find_arch_exact(const fpdec_supf_t *supf, uint32_t cpu_type, uint32_t cpu_subtype)
+{
+	if (supf == NULL) {
+		return NULL;
+	}
+	for (size_t i = 0; i < supf->arch_count; i++) {
+		if (supf->archs[i].cpu_type == cpu_type && supf->archs[i].cpu_subtype == cpu_subtype) {
+			return &supf->archs[i];
+		}
+	}
+	return NULL;
+}
+
 fpdec_err_t
 fpdec_supf_validate_pair(const fpdec_supf_t *v3, fpdec_supf_t *v5)
 {
@@ -745,8 +759,12 @@ fpdec_supf_validate_pair(const fpdec_supf_t *v3, fpdec_supf_t *v5)
 		return FPDEC_ERR_SUPF_MISMATCH;
 	}
 	for (size_t i = 0; i < v5->arch_count; i++) {
-		const fpdec_supf_arch_t *a3 = fpdec_supf_find_arch(v3, v5->archs[i].cpu_type, v5->archs[i].cpu_subtype);
+		const fpdec_supf_arch_t *a3 = fpdec_supf_find_arch_exact(v3, v5->archs[i].cpu_type, v5->archs[i].cpu_subtype);
 		if (a3 == NULL || a3->page_count != v5->archs[i].page_count) {
+			return FPDEC_ERR_SUPF_MISMATCH;
+		}
+		if (a3->has_sig_sha1 && v5->archs[i].has_sig_sha1 &&
+		    memcmp(a3->sig_sha1, v5->archs[i].sig_sha1, 20u) != 0) {
 			return FPDEC_ERR_SUPF_MISMATCH;
 		}
 		if (a3->has_sig_sha1 && !v5->archs[i].has_sig_sha1) {

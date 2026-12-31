@@ -407,6 +407,8 @@ main(void)
 		batch[i].sinf_len = sinf_len;
 		batch[i].supf_buf = supf_v3;
 		batch[i].supf_len = v3_len;
+		batch[i].supf_v3_buf = NULL;
+		batch[i].supf_v3_len = 0u;
 	}
 	size_t reg_n = 0;
 	assert(fpdec_kernel_register_batch("/dev/elden_fp", &missing_ops, batch, 3, &cred, false, true, &reg_n) == FPDEC_OK);
@@ -436,20 +438,21 @@ main(void)
 	printf("[PASS] Unregister ENOENT maps to not_registered; EIO/unset errno remain ioctl_failed\n");
 
 	/* Multi-cred pool two-pass selection (selector match + selector-less fallback) */
-	fpdec_cred_pool_t pool;
-	memset(&pool, 0, sizeof(pool));
+	fpdec_cred_pool_t *pool = (fpdec_cred_pool_t *)calloc(1, sizeof(*pool));
+	assert(pool != NULL);
 	uint8_t wrong_raw[16];
 	memset(wrong_raw, 0x77, sizeof(wrong_raw));
-	assert(fpdec_parse_cred(wrong_raw, 16, &pool.creds[0]) == FPDEC_OK);
-	pool.creds[0].has_selector = true;
-	pool.creds[0].user_id = 0x650b6edcu;
-	pool.creds[0].key_id = 1u;
-	pool.creds[1] = cred; /* selector-less matching cred */
-	pool.count = 2u;
+	assert(fpdec_parse_cred(wrong_raw, 16, &pool->creds[0]) == FPDEC_OK);
+	pool->creds[0].has_selector = true;
+	pool->creds[0].user_id = 0x650b6edcu;
+	pool->creds[0].key_id = 1u;
+	pool->creds[1] = cred; /* selector-less matching cred */
+	pool->count = 2u;
 	uint8_t pool_work[16];
 	fpdec_sinf_t sinf_parsed;
 	assert(fpdec_parse_sinf(sinf_buf, sinf_len, &sinf_parsed) == FPDEC_OK);
-	assert(fpdec_select_cred_and_derive(&pool, &sinf_parsed, pool_work) == FPDEC_OK);
+	assert(fpdec_select_cred_and_derive(pool, &sinf_parsed, pool_work) == FPDEC_OK);
+	free(pool);
 	printf("[PASS] Multi-cred pool two-pass selection (selector + fallback)\n");
 
 	/* All-zero sig_sha1 treated as absent; >32 MiB sig rejected */
@@ -464,6 +467,29 @@ main(void)
 	zsl.sig_size = FPDEC_Y700_MAX_SIG_BYTES + 1u;
 	assert(fpdec_verify_sig_binding(macho, 16384u, &zsl, &zarch) == FPDEC_ERR_SIG_BINDING);
 	printf("[PASS] Hardening: all-zero sig_sha1 skip & 32 MiB sig cap\n");
+
+	/* U9: SUPF v5+v3 cross-verification & sig_sha1 merge + exact subtype rejection */
+	fpdec_supf_t pv5_merge = parsed_v5;
+	assert(!pv5_merge.archs[0].has_sig_sha1);
+	assert(fpdec_supf_validate_pair(&parsed_v3, &pv5_merge) == FPDEC_OK);
+	assert(pv5_merge.archs[0].has_sig_sha1 && memcmp(pv5_merge.archs[0].sig_sha1, sig_sha1, 20u) == 0);
+	/* Mismatched sig_sha1 rejected */
+	fpdec_supf_t pv5_bad_sig = parsed_v5;
+	pv5_bad_sig.archs[0].has_sig_sha1 = true;
+	memset(pv5_bad_sig.archs[0].sig_sha1, 0xEE, 20u);
+	assert(fpdec_supf_validate_pair(&parsed_v3, &pv5_bad_sig) == FPDEC_ERR_SUPF_MISMATCH);
+	/* Exact cpu_subtype required (no masked fallback) */
+	fpdec_supf_t pv5_bad_sub = parsed_v5;
+	pv5_bad_sub.archs[0].cpu_subtype ^= 0x80000000u;
+	assert(fpdec_supf_validate_pair(&parsed_v3, &pv5_bad_sub) == FPDEC_ERR_SUPF_MISMATCH);
+	/* Batch dry-run with optional supf_v3_buf */
+	fpdec_reg_item_t pair_item = batch[0];
+	pair_item.supf_buf = supf_v5;
+	pair_item.supf_len = v5_len;
+	pair_item.supf_v3_buf = supf_v3;
+	pair_item.supf_v3_len = v3_len;
+	assert(fpdec_kernel_register_batch("/dev/elden_fp", &missing_ops, &pair_item, 1, &cred, false, true, &reg_n) == FPDEC_OK);
+	printf("[PASS] U9 SUPF v5+v3 cross-verification, sig_sha1 merge & exact subtype reject\n");
 
 	free(macho);
 	printf("ALL FPDEC_Y700 HOST TESTS PASSED\n");

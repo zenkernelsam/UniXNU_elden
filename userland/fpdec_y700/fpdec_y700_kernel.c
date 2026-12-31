@@ -98,6 +98,13 @@ fpdec_kernel_register_batch_pool(const char *dev_path, const fpdec_dev_ops_t *op
 		if (rc != FPDEC_OK) goto cleanup_prep;
 		rc = fpdec_parse_supf(it->supf_buf, it->supf_len, &supf);
 		if (rc != FPDEC_OK) goto cleanup_prep;
+		if (it->supf_v3_buf != NULL && it->supf_v3_len > 0u) {
+			fpdec_supf_t supf_v3;
+			rc = fpdec_parse_supf(it->supf_v3_buf, it->supf_v3_len, &supf_v3);
+			if (rc != FPDEC_OK) goto cleanup_prep;
+			rc = fpdec_supf_validate_pair(&supf_v3, &supf);
+			if (rc != FPDEC_OK) goto cleanup_prep;
+		}
 
 		uint8_t work16[16];
 		rc = fpdec_select_cred_and_derive(pool, &sinf, work16);

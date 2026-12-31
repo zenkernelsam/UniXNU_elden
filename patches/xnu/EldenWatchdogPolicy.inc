@@ -1262,7 +1262,7 @@ done:
                 if (strcmp(marg, "ipad8,9") == 0) {
                     memcpy(want_model, "ipad8,9", 8);
                 } else if (strcmp(marg, "ipad13,4") == 0) {
-                    memcpy(want_model, "ipad13,4-v6", 12);
+                    memcpy(want_model, "ipad13,4-v7", 12);
                 }
             }
             unsigned sc_arg = 1u;
@@ -1302,6 +1302,34 @@ done:
                                                      want_model, strlen(want_model), 0);
                 if (ms_err == 0) model_changed = 1;
                 else printf("ELDEN_BOOT model_state atomic write err=%d\n", ms_err);
+            }
+            /* Self-heal if an older iPad7,1 image (e.g. r29d) regenerated MobileGestalt cache
+             * while .elden_model_state already matched want_model. */
+            if (!model_changed && strncmp(want_model, "ipad13,4", 8) == 0) {
+                static const char mg_chk_path[] =
+                    "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+                if (copyout(mg_chk_path, scratch, sizeof(mg_chk_path)) == 0) {
+                    int32_t mgfd = -1, mgcr = 0;
+                    struct open_args mgop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};
+                    if (open(p, &mgop, &mgfd) == 0) {
+                        char *mgbuf = (char *)kalloc_data(4096, Z_WAITOK);
+                        if (mgbuf) {
+                            user_ssize_t mgrd = 0;
+                            struct read_args mgr = {.fd = mgfd, .cbuf = scratch + 0x200, .nbyte = 3072};
+                            if (read(p, &mgr, &mgrd) == 0 && mgrd > 16 && mgrd <= 3072 &&
+                                copyin(scratch + 0x200, mgbuf, (size_t)mgrd) == 0) {
+                                if (elden_psnap_contains(mgbuf, (size_t)mgrd, "iPad7,1", 7) ||
+                                    elden_psnap_contains(mgbuf, (size_t)mgrd, "J120AP", 6)) {
+                                    model_changed = 1;
+                                    printf("ELDEN_BOOT mobilegestalt stale iPad7,1/J120AP detected -> forcing cleanup\n");
+                                }
+                            }
+                            kfree_data(mgbuf, 4096);
+                        }
+                        struct close_args mgcl = {.fd = mgfd};
+                        (void)sys_close(p, &mgcl, &mgcr);
+                    }
+                }
             }
         }
         if (native_data_persist_state != 2u || mg_clean == 1u || model_changed) {
@@ -1400,7 +1428,7 @@ done:
                 "</dict></plist>\n";
             static const char sm_user_sb[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
             static const char sm_user_sb_bak[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist.pre-sm.bak";
-            static const char sm_sentinel[] = "/private/var/db/elden_sm_user_sb_v1";
+            static const char sm_sentinel[] = "/private/var/db/elden_sm_user_sb_v2";
             int sm_err = 0;
             int wm_err = 0;
             int usb_reset = 0;
@@ -1441,7 +1469,7 @@ done:
                         (void)sys_close(p, &scl, &smr);
                     }
                 }
-                if (!sent_present) {
+                if (!sent_present || ux_model_changed) {
                     if (copyout(sm_user_sb, scratch, sizeof(sm_user_sb)) == 0 &&
                         copyout(sm_user_sb_bak, scratch + 0x200, sizeof(sm_user_sb_bak)) == 0) {
                         struct rename_args srn = {.from = scratch, .to = scratch + 0x200};

@@ -16,12 +16,12 @@ import (
 
 func usage(w io.Writer) {
 	fmt.Fprintln(w, "elden-fairplayd (host/Gate-4 prototype; no polling)")
-	fmt.Fprintln(w, "  rebuild     --manifest PATH [--fpdec PATH] [--dev PATH]")
-	fmt.Fprintln(w, "  install     --manifest PATH --record PATH [--fpdec PATH] [--dev PATH]")
-	fmt.Fprintln(w, "  install-app --manifest PATH --app PATH --cred PATH --gen N [--id BUNDLE_ID] [--fpdec PATH] [--dev PATH]")
+	fmt.Fprintln(w, "  rebuild     --manifest PATH [--cred-dir DIR] [--fpdec PATH] [--dev PATH]")
+	fmt.Fprintln(w, "  install     --manifest PATH --record PATH [--cred-dir DIR] [--fpdec PATH] [--dev PATH]")
+	fmt.Fprintln(w, "  install-app --manifest PATH --app PATH --cred PATH [--cred-dir DIR] --gen N [--id BUNDLE_ID] [--fpdec PATH] [--dev PATH]")
 	fmt.Fprintln(w, "  scan        --app PATH --cred PATH --gen N [--id BUNDLE_ID] [--fpdec PATH]")
-	fmt.Fprintln(w, "  sync-apps   --manifest PATH --apps-root PATH --cred PATH [--strict-no-risk] [--fpdec PATH] [--dev PATH]")
-	fmt.Fprintln(w, "  serve       --manifest PATH --apps-root PATH --cred PATH [--listen :17777] [--appregd PATH] [--strict-no-risk] [--fpdec PATH] [--dev PATH]")
+	fmt.Fprintln(w, "  sync-apps   --manifest PATH --apps-root PATH --cred PATH [--cred-dir DIR] [--strict-no-risk] [--fpdec PATH] [--dev PATH]")
+	fmt.Fprintln(w, "  serve       --manifest PATH --apps-root PATH --cred PATH [--cred-dir DIR] [--listen :17777] [--appregd PATH] [--strict-no-risk] [--fpdec PATH] [--dev PATH]")
 	fmt.Fprintln(w, "  uninstall   --manifest PATH --id BUNDLE_ID [--fpdec PATH] [--dev PATH]")
 }
 
@@ -60,7 +60,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, runner fp
 	}
 	name := args[0]
 	fs, manifest, fpdec, dev := newFlags(name, stderr)
-	var recordPath, id, appPath, credPath, appsRoot, dataRoot, listenAddr, appregdPath string
+	var recordPath, id, appPath, credPath, credDir, appsRoot, dataRoot, listenAddr, appregdPath string
+	fs.StringVar(&credDir, "cred-dir", "", "optional multi-account FairPlay credential directory")
 	var gen uint64
 	var strictNoRisk bool
 	if name == "install" {
@@ -144,7 +145,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, runner fp
 	}
 
 	mf := fp.FileManifest{Path: *manifest}
-	reg := &fp.CLIRegistrar{Executable: *fpdec, DevicePath: *dev, Runner: r}
+	reg := &fp.CLIRegistrar{Executable: *fpdec, DevicePath: *dev, CredentialDir: credDir, Runner: r}
 	m, err := fp.NewManager(reg, mf)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)

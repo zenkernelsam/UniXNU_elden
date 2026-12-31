@@ -189,7 +189,9 @@ elden_fp_validate_uapi_reg(const struct elden_fp_reg_req *req)
 		return HAKIOS_FP_ERR_BOUNDS;
 	}
 	uint32_t expected_pages = req->cryptsize >> HAKIOS_FP_PAGE_SHIFT;
-	if (req->page_count == 0u || req->page_count != expected_pages) {
+	if (req->page_count == 0u ||
+	    req->page_count > (ELDEN_FP_BUDGET_BYTES / ELDEN_FP_RECORD_BYTES) ||
+	    req->page_count != expected_pages) {
 		return HAKIOS_FP_ERR_INVAL;
 	}
 	if (req->records_user_addr == 0ULL ||
@@ -228,7 +230,7 @@ elden_fp_page_decrypt(const void *src_vaddr, void *dst_vaddr,
 		return KERN_MEMORY_ERROR;
 	}
 	EldenFpBinding *binding = (EldenFpBinding *)crypt_ops;
-	if (binding->magic != ELDEN_FP_BINDING_MAGIC || binding->entry == NULL) {
+	if (__atomic_load_n(&binding->magic, __ATOMIC_ACQUIRE) != ELDEN_FP_BINDING_MAGIC || binding->entry == NULL) {
 		hakios_fp_note_decrypt_err(NULL, &g_efp_reg.stats);
 		return KERN_MEMORY_ERROR;
 	}
@@ -251,7 +253,7 @@ elden_fp_crypt_end(void *crypt_ops)
 		return;
 	}
 	EldenFpBinding *binding = (EldenFpBinding *)crypt_ops;
-	if (binding->magic != ELDEN_FP_BINDING_MAGIC) {
+	if (__atomic_exchange_n(&binding->magic, 0u, __ATOMIC_ACQ_REL) != ELDEN_FP_BINDING_MAGIC) {
 		return;
 	}
 	HakiosFpEntry *entry = binding->entry;

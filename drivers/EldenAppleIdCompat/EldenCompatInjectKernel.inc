@@ -50,7 +50,8 @@ elden_compat_resolve_apple_auth_store(struct image_params *imgp, const char *pat
         "ind", "familycircled", "cdpd", "cloudd",
         "bird", "cloudphotod", "photolibraryd", "dataaccessd",
         "calaccessd", "com.apple.sbd", "ProtectedCloudKeySyncing", "ckdiscretionaryd",
-        "fileproviderd", "identityservicesd", "apsd",
+        "fileproviderd", "identityservicesd", "syncdefaultsd", "gamed",
+        "icloudmailagent", "apsd",
     };
     static const char *const kIosStoreNames[] = {
         "AppStore", "appstored", "itunesstored", "amsaccountsd",
