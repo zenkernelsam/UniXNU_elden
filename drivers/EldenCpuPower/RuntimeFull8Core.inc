@@ -743,13 +743,19 @@ static void governorFull8Worker(void) {
         governorDumpDrv2BcamsReadOnly();
         govLastProbeCpu = 0u; govLastProbeMhz = 0u;
         for (unsigned i = 0; i < 8u; ++i) govLastBusyPct[i] = 0u;
-        unsigned cap0Khz = 3532800u, cap1Khz = 4320000u;
+        unsigned cap0Khz = 0u, cap1Khz = 0u;
         PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
         PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
-        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u quiet=%u memlat=%u dwell_ms=%u cap1=%u\n",
+        if (!cap0Khz) cap0Khz = 3532800u;
+        else if (cap0Khz < 1152000u) cap0Khz = 1152000u;
+        else if (cap0Khz > 3532800u) cap0Khz = 3532800u;
+        if (!cap1Khz) cap1Khz = 4320000u;
+        else if (cap1Khz < 1401600u) cap1Khz = 1401600u;
+        else if (cap1Khz > 4320000u) cap1Khz = 4320000u;
+        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u quiet=%u memlat=%u dwell_ms=%u cap0=%u cap1=%u\n",
             (unsigned)govScTurbo, govMcCap1Khz, govScTurboGateMc / 1000u,
             (unsigned)govPrimeDamped, govDampedRelMs, (unsigned)govFastMode,
-            (unsigned)govQuietMode, (unsigned)govMemlatMode, govPrimeDwellMs, cap1Khz);
+            (unsigned)govQuietMode, (unsigned)govMemlatMode, govPrimeDwellMs, cap0Khz, cap1Khz);
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;

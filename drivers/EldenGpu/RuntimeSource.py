@@ -90,7 +90,7 @@ struct EldenGpuRenderLeaseSlot {uint64_t tid,tg_id,expire_us;uint32_t seq;};
 static EldenGpuRenderLeaseSlot dcvsRenderLeaseSlots[kEldenGpuRenderLeaseSlots];
 static volatile uint32_t dcvsTuneEnabled=0,dcvsTuneBlocked=0;
 static volatile uint32_t dcvsDisplayTop=0,dcvsActiveMin=kEldenGpuDcvsActiveMinDefault,dcvsTopBusyPct=kEldenGpuDcvsTopBusyPctDefault;
-static volatile uint32_t dcvsLeaseMs=kEldenGpuRenderLeaseMsDefault,dcvsCurrentOpp=0,dcvsVotes=0,dcvsDownStreak=0;
+static volatile uint32_t dcvsLeaseMs=kEldenGpuRenderLeaseMsDefault,dcvsCurrentOpp=0,dcvsVotes=0,dcvsDownStreak=0,dcvsMaxOpp=0;
 static volatile uint32_t dcvsWindowSubmits=0,dcvsLeaseNotes=0,dcvsLastThermalCap=0,dcvsWaitEvent=0;
 extern "C" volatile uint32_t elden_gpu_dcvs_last_busy=0;
 static volatile uint64_t dcvsLastSubmitUs=0,dcvsColdFloorUntilUs=0;
@@ -773,7 +773,11 @@ static void eldenGpuDcvsTuneInit() {
     __atomic_store_n(&dcvsColdFloorMs,coldMs,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsColdFloorUntilUs,0ULL,__ATOMIC_RELEASE);
     State *st=__atomic_load_n(&context,__ATOMIC_ACQUIRE);
+    uint32_t maxOpp=0u;
+    PE_parse_boot_argn("elden-gpu-max-opp",&maxOpp,sizeof(maxOpp));
     const uint32_t topOpp=(st && st->startup.gpu_count>1u)?(st->startup.gpu_count-1u):1u;
+    if(maxOpp>=1u && maxOpp<topOpp)__atomic_store_n(&dcvsMaxOpp,maxOpp,__ATOMIC_RELEASE);
+    else __atomic_store_n(&dcvsMaxOpp,0u,__ATOMIC_RELEASE);
     if(actMin>topOpp)actMin=topOpp;
     __atomic_store_n(&dcvsDisplayTop,dispTop,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsActiveMin,actMin,__ATOMIC_RELEASE);
@@ -787,8 +791,8 @@ static void eldenGpuDcvsTuneInit() {
     elden_gpu_r3b_init(&dcvsR3bState,static_cast<uint8_t>(topOpp));
     __atomic_store_n(&dcvsTuneBlocked,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsTuneEnabled,1u,__ATOMIC_RELEASE);
-    IOLog("ELDEN_GPU_DCVS_TUNE enabled=1 display_top=%u active_min=%u top_pct=%u lease_ms=%u init_opp=%u top_opp=%u\n",
-        dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp);
+    IOLog("ELDEN_GPU_DCVS_TUNE enabled=1 display_top=%u active_min=%u top_pct=%u lease_ms=%u init_opp=%u top_opp=%u max_opp=%u\n",
+        dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp,__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE));
 }
 static int llcc_read(void *cookie,unsigned block,uint32_t offset,uint32_t *value) {
     State *st=static_cast<State *>(cookie);
@@ -894,9 +898,11 @@ extern "C" void elden_gpu_note_render_lease(uint64_t tid,uint64_t tg_id) {
     __atomic_store_n(&slot->seq,seq+1u,__ATOMIC_RELEASE);
     slot->tid=tid;slot->tg_id=tg_id;slot->expire_us=nowUs+leaseUs;
     __atomic_store_n(&slot->seq,seq+2u,__ATOMIC_RELEASE);
-    /* G12-DCVS: Accumulate real GPU active span (capped at 16ms per submit gap) for duty-cycle busy proxy. */
+    /* Cap per-submit wall-gap credit to 2.5ms so steady 60-120fps light games do not falsely
+     * pin busyPct=100% / OPP 14; true GPU backlog still ramps via outstanding>0. */
     const uint64_t prevUs=__atomic_exchange_n(&dcvsLastSubmitUs,nowUs,__ATOMIC_ACQ_REL);
-    const uint64_t spanUs=(prevUs && nowUs>prevUs && (nowUs-prevUs)<16000ULL)?(nowUs-prevUs):8000ULL;
+    const uint64_t dtUs=(prevUs && nowUs>prevUs && (nowUs-prevUs)<16000ULL)?(nowUs-prevUs):2500ULL;
+    const uint64_t spanUs=(dtUs<2500ULL)?dtUs:2500ULL;
     __atomic_fetch_add(&dcvsWindowActiveUs,spanUs,__ATOMIC_RELAXED);
     __atomic_fetch_add(&dcvsWindowSubmits,1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&dcvsLeaseNotes,1u,__ATOMIC_RELAXED);
@@ -1017,6 +1023,8 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     }
     if(want<1u)want=1u;
     if(want>topOpp)want=topOpp;
+    const uint32_t maxOpp=__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE);
+    if(maxOpp>=1u && maxOpp<topOpp && want>maxOpp)want=maxOpp;
     if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}
     if(earlyWake && want<=cur && reason!=3u)return;
     if(want==cur) {

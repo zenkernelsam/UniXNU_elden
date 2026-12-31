@@ -405,8 +405,11 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         /* Sprint 16B C1: Lower idle floor from kDefaultFloor=3 (960/1689.6 MHz) to Stock Android 16 floor
          * (Silver OPP 1 = 556.8 MHz, Prime OPP 0 = 1017.6 MHz). */
         domain.floor=cpufreq::clip(d==0u?1u:0u,cap);
-        domain.touch=cpufreq::clip(domain.touch,cap);
-        domain.gpu=cpufreq::clip(domain.gpu,cap);domain.launch=cpufreq::clip(domain.launch,cap);
+        /* Cap continuous touch/GPU-frame floor to efficient gaming range (1.55 / 1.85 GHz);
+         * demand-based scaling still climbs smoothly up to ceiling when load requires it. */
+        domain.touch=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1550000u:1850000u),cap);
+        domain.gpu=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1550000u:1850000u),cap);
+        domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
         if(c->perfMode){
             /* Keep idle floor low (0 -> normal governorStep) to avoid burning battery/thermals

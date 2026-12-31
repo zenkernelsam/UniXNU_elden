@@ -1408,46 +1408,34 @@ done:
             printf("ELDEN_BOOT container_splashboard_reset count=%u\n", c_reset);
         }
     }
-    /* G14-UX (default-OFF opt-in): elden-stage-manager=0|1 writes/removes managed SpringBoard + WindowManager Chamois prefs. */
+    /* G14-UX (default-OFF opt-in): elden-stage-manager=0|1 unlinks MDM locks so user can freely toggle Stage Manager / ••• / App Switcher. */
     {
         unsigned sm_arg = 0u;
         if (PE_parse_boot_argn("elden-stage-manager", &sm_arg, sizeof(sm_arg))) {
-            static const char sm_dir1[] = "/private/var/Managed Preferences";
-            static const char sm_dir2[] = "/private/var/Managed Preferences/mobile";
             static const char sm_plist[] = "/private/var/Managed Preferences/mobile/com.apple.springboard.plist";
-            static const char sm_body[] =
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<plist version=\"1.0\"><dict><key>SBChamoisWindowingEnabled</key><true/></dict></plist>\n";
             static const char wm_plist[] = "/private/var/Managed Preferences/mobile/com.apple.WindowManager.plist";
-            static const char wm_body[] =
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<plist version=\"1.0\"><dict>"
-                "<key>GloballyEnabled</key><true/>"
-                "<key>AutoHide</key><false/>"
-                "<key>AppWindowGroupingBehavior</key><integer>0</integer>"
-                "</dict></plist>\n";
             static const char sm_user_sb[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist";
             static const char sm_user_sb_bak[] = "/private/var/mobile/Library/Preferences/com.apple.springboard.plist.pre-sm.bak";
-            static const char sm_sentinel[] = "/private/var/db/elden_sm_user_sb_v2";
+            static const char sm_user_wm[] = "/private/var/mobile/Library/Preferences/com.apple.WindowManager.plist";
+            static const char sm_sentinel[] = "/private/var/db/elden_sm_user_sb_v3";
             int sm_err = 0;
             int wm_err = 0;
             int usb_reset = 0;
             int32_t smr = 0;
+            /* Never leave MDM-locked SpringBoard/WindowManager prefs behind in either mode. */
+            sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
+            if (!sm_err) {
+                struct unlink_args smul = {.path = scratch};
+                sm_err = unlink(p, &smul, &smr);
+                if (sm_err == ENOENT) sm_err = 0;
+            }
+            wm_err = copyout(wm_plist, scratch, sizeof(wm_plist));
+            if (!wm_err) {
+                struct unlink_args wmul = {.path = scratch};
+                wm_err = unlink(p, &wmul, &smr);
+                if (wm_err == ENOENT) wm_err = 0;
+            }
             if (sm_arg == 1u) {
-                if (copyout(sm_dir1, scratch, sizeof(sm_dir1)) == 0) {
-                    struct mkdir_args md1 = {.path = scratch, .mode = 0755};
-                    (void)mkdir(p, &md1, &smr);
-                }
-                if (copyout(sm_dir2, scratch, sizeof(sm_dir2)) == 0) {
-                    struct mkdir_args md2 = {.path = scratch, .mode = 0755};
-                    (void)mkdir(p, &md2, &smr);
-                }
-                static const char sm_plist_tmp[] = "/Library/Managed Preferences/mobile/com.apple.springboard.plist.tmp";
-                static const char wm_plist_tmp[] = "/Library/Managed Preferences/mobile/com.apple.WindowManager.plist.tmp";
-                sm_err = elden_atomic_write_file(p, scratch, sm_plist, sm_plist_tmp,
-                                                 sm_body, sizeof(sm_body) - 1, 0);
-                wm_err = elden_atomic_write_file(p, scratch, wm_plist, wm_plist_tmp,
-                                                 wm_body, sizeof(wm_body) - 1, 0);
                 if (ux_model_changed) {
                     static const char cc_plist[] = "/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist";
                     int cc_err = copyout(cc_plist, scratch, sizeof(cc_plist));
@@ -1458,7 +1446,7 @@ done:
                     }
                     printf("ELDEN_UX cc_reset=%d\n", cc_err);
                 }
-                /* One-shot clear of stale user_sb.SBChamoisWindowingEnabled=false override before cfprefsd/SpringBoard start. */
+                /* One-shot reset of stale user prefs before cfprefsd/SpringBoard start, then leave user-writable. */
                 int sent_present = 0;
                 if (copyout(sm_sentinel, scratch, sizeof(sm_sentinel)) == 0) {
                     int32_t sfd = -1;
@@ -1475,6 +1463,11 @@ done:
                         struct rename_args srn = {.from = scratch, .to = scratch + 0x200};
                         int rne = rename(p, &srn, &smr);
                         if (rne == 0) usb_reset = 1;
+                    }
+                    if (copyout(sm_user_wm, scratch, sizeof(sm_user_wm)) == 0) {
+                        struct unlink_args uwmul = {.path = scratch};
+                        int wul_err = unlink(p, &uwmul, &smr);
+                        if (wul_err != 0 && wul_err != ENOENT && wm_err == 0) wm_err = wul_err;
                     }
                     static const char cc_plist2[] = "/private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist";
                     if (copyout(cc_plist2, scratch, sizeof(cc_plist2)) == 0) {
@@ -1493,18 +1486,6 @@ done:
                     }
                 }
             } else {
-                sm_err = copyout(sm_plist, scratch, sizeof(sm_plist));
-                if (!sm_err) {
-                    struct unlink_args smul = {.path = scratch};
-                    sm_err = unlink(p, &smul, &smr);
-                    if (sm_err == ENOENT) sm_err = 0;
-                }
-                wm_err = copyout(wm_plist, scratch, sizeof(wm_plist));
-                if (!wm_err) {
-                    struct unlink_args wmul = {.path = scratch};
-                    wm_err = unlink(p, &wmul, &smr);
-                    if (wm_err == ENOENT) wm_err = 0;
-                }
                 if (copyout(sm_sentinel, scratch, sizeof(sm_sentinel)) == 0) {
                     struct unlink_args sul = {.path = scratch};
                     (void)unlink(p, &sul, &smr);
