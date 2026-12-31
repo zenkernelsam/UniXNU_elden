@@ -308,6 +308,12 @@
 | **P1** | **T-09** | **采样 `run1`/`run2` 与 `/proc` 核查 `b8` 10ms tick 量化误差 + `100%` 尖峰归属**；必要时给 `elden-laninstalld` `/proc` 增加每进程 CPU 时间（`proc_pidinfo` `PROC_PIDTASKINFO`），定位除 `smoba` (`0.51` 核) 外的后台大户 | 一眼看清 Top CPU 消耗进程，不再盲猜 | 待做（明日） |
 | **P2** | **T-10** | **后台 `EXC_GUARD / LIBXPC` 崩溃循环治理**：定位 `apsd`（19×）、`siriactionsd`（5×）、`imagent`（2×）重复 fault 原因，减少无效重启与唤醒消耗 | 消除后台周期性 fault 风暴与额外功耗 | 待查（明日） |
 | **P2** | **T-11** | **后台常驻内存/功耗裁剪**：`/proc` 显示 `340` 个进程（含 `Books`/`VoiceMemos`/`FindMy`/`Freeform`/`homeenergyd`/`backupd` 等），评估无害停用策略与 `smoba` 期间 `WebKit` 挂起 | 降低后台待机与游戏期内存/功耗底噪 | 待评估 |
+| **P0** | **T-12** | **局内着色器冷编译冻屏治理（`G16.1-FPS-01`）**：在 CiscoMac 独立分支排查 `NativeAdrenoMetalV2-msl-cache/libraries*.data` 局内连续编译（缓存键/持久化、`R7-MTL-01` 信号量、`CADisplayLink` `120 Hz` 与 `max-opp` A/B） | 二次进局不再大批新建 `libraries*.data`，消除掉帧/冻屏 | 已入 `GOAL-16.1-SSOT` |
+| **P0** | **T-13** | **自动回切 Fastboot 闭环（`G16.1-AUTO-01`）**：修复 `EldenSdamRecovery.inc:148-180` `/private/var` `UNMOUNT_WARN err=2 → REBOOT_FENCE refused (rc=16)`（确保 `errors==0` 且 UFS 同步后可靠复位） | 无人值守连续 2 次自动回 `fastboot -s HA2A1PT2` | 已入 `GOAL-16.1-SSOT` |
+| **P0** | **T-14** | **偶发无法上滑进多任务（`G16.1-UX-01`）**：随 `T-05` 一并复用 `archive\antigravity_work\wave38-patches\01-apple-pencil-mode\NativeHidInputPen80B.py` 补齐 `In Range`/`190×118 mm`/`ScanTime` 并查 `nx789j` Wave-79 `19.2 MHz` 定时 | 慢滑出 Dock、停顿进多任务、快滑回桌面区分清晰 | 已入 `GOAL-16.1-SSOT` |
+| **P1** | **T-15** | **Stage B 全端点终验（`G16.1-FP-03`）**：验证 `/health`/`/fp-engine`/`/sapd-health`/`/stageb-diag` 全 200 与 `smoba` `ELDEN_FPDEC_STATUS err=0`（零敏感凭据落日志） | 全端点 200 + `err=0` | 已入 `GOAL-16.1-SSOT` |
+
+> **唯一无人值守执行总纲**：全部 `11` 项已整合封板为 **[`D:\Desktop\Git\Patch\Y700-Elden\doc\GOAL-16.1-SSOT.md`](../../../doc/GOAL-16.1-SSOT.md)**（`[SEALED / READY FOR UNATTENDED EXECUTION]`，Wave `16.1-A..16.1-E`）。
 
 #### 8.3.1 2027-01-01 完整 22:33 对局结案数据（v4）
 
@@ -319,5 +325,5 @@
   - **DPU**：`flip=1280..104448`、`fb_max=0`、`rel_max=8`；
   - **Wi-Fi**：`488,377` rounds / `165,893` IRQs / `367,023` sw_wakes / `sw_lost=0` / `error=0` / **`0` 异常**；
   - **Touch**：`1,399,808` frames / `104,069` reports / `104,069` hid / `edge=1,1318,122,0`。
-- **回切 Stock Android 16 状态**：`COM13` 软重启 RPC 已干净停止全部外设并完成落盘（`ELDEN_DATA_PERSIST_SUMMARY state=2 writes=724877 syncs=209005 present=9356780 errors=0`，`BACKLIGHT restored=1`，`TOUCH/THERMAL/BT/RTC/GPU` 全停），随后触发已知 **`ELDEN_DATA UNMOUNT_WARN path=/private/var err=2 → REBOOT_FENCE refused (rc=16)`**，设备停在 `COM13`；待手动按住 **电源键 + 音量减** 进入 fastboot 后立即刷回 Stock Android 16 `signing\phase5_resign\boot_signed.img`（`SHA-256: 8b8e72dad85a65d3bf6fc2c6b2a88064d0487e4696ae578e9fd4c46a33565890`）。
+- **回切 Stock Android 16 状态**：**已完成并 4/4 ADB 验收通过** — 手动进 fastboot 后经 `flash_verified_boot.py --write`（`9020/9020` sectors 读回校验 OK）刷回 `signing\phase5_resign\boot_signed.img`（`SHA-256: 8b8e72dad85a65d3bf6fc2c6b2a88064d0487e4696ae578e9fd4c46a33565890`）；ADB 实测 `verifiedbootstate=green`、`vbmeta.device_state=locked`、`flash.locked=1`、`sys.boot_completed=1`、`mWakefulness=Dozing`、`level=81%`、`voltage=4229 mV`、`temperature=30.5°C`、`status=2 (USB charging)`；`_relay/LOCK.json = IDLE_STOCK`。*(注：软重启 RPC 此前触发 `ELDEN_DATA UNMOUNT_WARN path=/private/var err=2 → REBOOT_FENCE refused (rc=16)`，已登记为 `G16.1-AUTO-01` P0 首修项。)*
 
