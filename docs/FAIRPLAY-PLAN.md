@@ -309,3 +309,15 @@
 | **P2** | **T-10** | **后台 `EXC_GUARD / LIBXPC` 崩溃循环治理**：定位 `apsd`（19×）、`siriactionsd`（5×）、`imagent`（2×）重复 fault 原因，减少无效重启与唤醒消耗 | 消除后台周期性 fault 风暴与额外功耗 | 待查（明日） |
 | **P2** | **T-11** | **后台常驻内存/功耗裁剪**：`/proc` 显示 `340` 个进程（含 `Books`/`VoiceMemos`/`FindMy`/`Freeform`/`homeenergyd`/`backupd` 等），评估无害停用策略与 `smoba` 期间 `WebKit` 挂起 | 降低后台待机与游戏期内存/功耗底噪 | 待评估 |
 
+#### 8.3.1 2027-01-01 完整 22:33 对局结案数据（v4）
+
+- **用户体感与耗时**：整局 **`22:33`**，电量下降 **`16–17%`**（日志尾段 `percent=82%`，`v_start=4320/4317 mV → v_end=4242/4230 mV`，`full=7400 / design=7600 mAh = 98%`）。
+- **合并采集规模**：`run1 + run2` 共 **`85,862` 行 / `4.69 MB`** CDC 串口日志 + `:17777` 持续 **`8` 轮**采样（下载 **`3` 份** IPS：`JetsamEvent` + 2 份 `smoba.cpu_resource`）；全程 **`0` 次 `GPU_FAULT / SMMU_FAULT / WATCHDOG / panic`**。
+- **功耗与温度**：`ELDEN_BATTERY_DIAG`（`n=479` 局内样本）`fg1=-1045 mA`、`fg2=-842 mA`，电池净放电均 **`8.07 W`** + USB 输入均 **`2.78 W`** = **整机均 `10.85 W`（峰值 `13.54 W`）**；电池温度 `24.50°C →` **峰值 `40.90°C`**（局末回落 `37.50°C`，停驱动时 `35.10°C`）。
+- **各子系统终值**：
+  - **CPU**（`n=266`，`t=979..2448 s`，`tc_max=71°C`）：`lv=(5,3)` 占 **`177/266`（66.5%）**；
+  - **DPU**：`flip=1280..104448`、`fb_max=0`、`rel_max=8`；
+  - **Wi-Fi**：`488,377` rounds / `165,893` IRQs / `367,023` sw_wakes / `sw_lost=0` / `error=0` / **`0` 异常**；
+  - **Touch**：`1,399,808` frames / `104,069` reports / `104,069` hid / `edge=1,1318,122,0`。
+- **回切 Stock Android 16 状态**：`COM13` 软重启 RPC 已干净停止全部外设并完成落盘（`ELDEN_DATA_PERSIST_SUMMARY state=2 writes=724877 syncs=209005 present=9356780 errors=0`，`BACKLIGHT restored=1`，`TOUCH/THERMAL/BT/RTC/GPU` 全停），随后触发已知 **`ELDEN_DATA UNMOUNT_WARN path=/private/var err=2 → REBOOT_FENCE refused (rc=16)`**，设备停在 `COM13`；待手动按住 **电源键 + 音量减** 进入 fastboot 后立即刷回 Stock Android 16 `signing\phase5_resign\boot_signed.img`（`SHA-256: 8b8e72dad85a65d3bf6fc2c6b2a88064d0487e4696ae578e9fd4c46a33565890`）。
+
