@@ -1266,6 +1266,7 @@ def main() -> int:
     toks = [
         "elden-thermal-profile=0" if t == "elden-thermal-profile=1" else
         "elden-prime-first=0" if t == "elden-prime-first=1" else
+        "elden-dpu-hz=120" if t == "elden-dpu-hz=165" else
         t
         for t in toks
         if not t.startswith((
@@ -1274,14 +1275,16 @@ def main() -> int:
             "gpu-dcvs-active-min=",
             "elden-cpu-cap0=",
             "elden-cpu-cap1=",
+            "elden-touch-burst-ms=",
         ))
     ]
     for add in (
         "elden-wifi-aspm=0",
-        "elden-gpu-max-opp=9",
-        "gpu-dcvs-active-min=5",
+        "elden-gpu-max-opp=8",
+        "gpu-dcvs-active-min=3",
         "elden-cpu-cap0=2496000",
         "elden-cpu-cap1=2841600",
+        "elden-touch-burst-ms=180",
         "efp=3",
     ):
         if add not in toks:
@@ -1289,8 +1292,8 @@ def main() -> int:
     new_args = " ".join(toks)
     for req in (
         "elden-thermal-profile=0", "elden-prime-first=0", "elden-wifi-aspm=0",
-        "elden-gpu-max-opp=9", "gpu-dcvs-active-min=5",
-        "elden-cpu-cap0=2496000", "elden-cpu-cap1=2841600",
+        "elden-dpu-hz=120", "elden-gpu-max-opp=8", "gpu-dcvs-active-min=3",
+        "elden-cpu-cap0=2496000", "elden-cpu-cap1=2841600", "elden-touch-burst-ms=180",
         "elden-screen-class=14", "elden-model=ipad13,4", "elden-stage-manager=1",
         "elden-gop-console", "efcc=0", "elden-audio=0", "elden-dpu-panel-off=0", "efp=3",
     ):

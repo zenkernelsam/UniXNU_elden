@@ -6,6 +6,7 @@
  * and <= 45.0 C battery thermal cutoff. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 extern "C" volatile uint32_t elden_gpu_dcvs_last_busy __attribute__((weak_import));
+extern "C" volatile uint32_t native_touch_count __attribute__((weak_import));
 volatile uint32_t elden_key_event_seq = 0u;
 volatile uint32_t elden_exec_launch_seq = 0u;
 extern "C" void elden_cpu_governor_wake_touch(void) {
@@ -43,6 +44,8 @@ static elden_cpufreq::TsensGlitchFilter govTsensFilter[2];
 static uint64_t govScreenOffSinceMs = 0ULL;
 static uint8_t govMemlatMode = 0u;
 static uint32_t govMemlatIpm = 20000000u;
+static uint32_t govTouchBurstMs = 180u;
+static elden_cpufreq::TouchBurstState govTouchBurst;
 static uint32_t govMemlatMs = 4u;
 static bool govMemlatRunning = false;
 static bool govMemlatOk[elden_memlat::kGroups];
@@ -616,7 +619,7 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
     const auto &c = governorControl;
     uint32_t cur0 = c.governor.domain[0].khz[c.governor.domain[0].level];
     uint32_t cur1 = c.governor.domain[1].khz[c.governor.domain[1].level];
-    report("\nELDEN_CPU_GOV m=4 %s t=%llu s=%u e=%u w=%u sc=%u/%u fc=%u/%u r=%u/%u lv=%u,%u k=%u,%u pk=%u,%u pr=%u ts=%u,%u tc=%d,%d,%d pc=%u pm=%u b8=%u,%u,%u,%u,%u,%u,%u,%u\n",
+    report("\nELDEN_CPU_GOV m=4 %s t=%llu s=%u e=%u w=%u sc=%u/%u fc=%u/%u r=%u/%u lv=%u,%u k=%u,%u pk=%u,%u pr=%u ts=%u,%u tc=%d,%d,%d pc=%u pm=%u b8=%u,%u,%u,%u,%u,%u,%u,%u tb=%u/%u\n",
         phase, (counter(nullptr) - started) / (hz / 1000), (unsigned)c.phase, (unsigned)c.failure,
         c.windows, c.sets, c.confirmations,
         c.fcSets, c.fcConfirms,
@@ -627,7 +630,8 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
         govLastCpuMc[0] / 1000, govLastCpuMc[1] / 1000, govLastCpuMc[2] / 1000,
         govLastProbeCpu, govLastProbeMhz,
         (unsigned)govLastBusyPct[0], (unsigned)govLastBusyPct[1], (unsigned)govLastBusyPct[2], (unsigned)govLastBusyPct[3],
-        (unsigned)govLastBusyPct[4], (unsigned)govLastBusyPct[5], (unsigned)govLastBusyPct[6], (unsigned)govLastBusyPct[7]);
+        (unsigned)govLastBusyPct[4], (unsigned)govLastBusyPct[5], (unsigned)govLastBusyPct[6], (unsigned)govLastBusyPct[7],
+        govTouchBurst.bursts, govTouchBurst.suppressed);
 }
 static void governorFull8Worker(void) {
     unsigned idle = 0;
@@ -744,6 +748,12 @@ static void governorFull8Worker(void) {
         govLastProbeCpu = 0u; govLastProbeMhz = 0u;
         for (unsigned i = 0; i < 8u; ++i) govLastBusyPct[i] = 0u;
         unsigned cap0Khz = 0u, cap1Khz = 0u;
+        govTouchBurstMs = 180u;
+        govTouchBurst = {};
+        unsigned burstArg = 180u;
+        if (PE_parse_boot_argn("elden-touch-burst-ms", &burstArg, sizeof(burstArg))) {
+            govTouchBurstMs = (burstArg > 1000u) ? 1000u : burstArg;
+        }
         PE_parse_boot_argn("elden-cpu-cap0", &cap0Khz, sizeof(cap0Khz));
         PE_parse_boot_argn("elden-cpu-cap1", &cap1Khz, sizeof(cap1Khz));
         if (!cap0Khz) cap0Khz = 3532800u;
@@ -752,10 +762,11 @@ static void governorFull8Worker(void) {
         if (!cap1Khz) cap1Khz = 4320000u;
         else if (cap1Khz < 1401600u) cap1Khz = 1401600u;
         else if (cap1Khz > 4320000u) cap1Khz = 4320000u;
-        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u quiet=%u memlat=%u dwell_ms=%u cap0=%u cap1=%u\n",
+        report("\nELDEN_CPU_GOV mode=4 phase3 sc_turbo=%u mc_cap1=%u sc_gate_c=%u damped=%u rel_ms=%u fast=%u quiet=%u memlat=%u dwell_ms=%u cap0=%u cap1=%u burst_ms=%u\n",
             (unsigned)govScTurbo, govMcCap1Khz, govScTurboGateMc / 1000u,
             (unsigned)govPrimeDamped, govDampedRelMs, (unsigned)govFastMode,
-            (unsigned)govQuietMode, (unsigned)govMemlatMode, govPrimeDwellMs, cap0Khz, cap1Khz);
+            (unsigned)govQuietMode, (unsigned)govMemlatMode, govPrimeDwellMs, cap0Khz, cap1Khz,
+            govTouchBurstMs);
         /* R2-CPU-05: Zero stale peak/min stats before initialize() so refused startup never reports stale kHz. */
         govPeakKhz[0] = govPeakKhz[1] = 0u;
         govMinKhz[0] = govMinKhz[1] = 0u;
@@ -859,7 +870,13 @@ static void governorFull8Worker(void) {
                         const uint32_t seqAfter = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
                         if (!(seqAfter & 1u) && seqAfter != touch) {
                             touch = seqAfter;
-                            if (canTouchWake && !__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
+                            const uint32_t activeContacts = (&native_touch_count != nullptr)
+                                ? __atomic_load_n(&native_touch_count, __ATOMIC_ACQUIRE) : 1u;
+                            uint32_t filteredTouch = 0u;
+                            const bool shouldBoost = elden_cpufreq::touchBurstFilter(
+                                &govTouchBurst, wakeAt, hz, seqAfter, activeContacts,
+                                govTouchBurstMs, 250u, &filteredTouch);
+                            if (shouldBoost && canTouchWake && !__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
                                 uint32_t tcapEarly[2] = { govLastThermalCapKhz[0], govLastThermalCapKhz[1] };
                                 (void)governorThermalCap(tcapEarly, (wakeAt - started) / (hz / 1000ULL));
                                 if ((govFcReady[0] || govFcReady[1]) && governorControl.fcSet) {
@@ -909,8 +926,18 @@ static void governorFull8Worker(void) {
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;
                 uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
-                if (!(seq & 1)) touch = seq;
-                input.touches = touch;
+                if (!(seq & 1)) {
+                    touch = seq;
+                    const uint32_t activeContacts = (&native_touch_count != nullptr)
+                        ? __atomic_load_n(&native_touch_count, __ATOMIC_ACQUIRE) : 1u;
+                    uint32_t filteredTouch = 0u;
+                    (void)elden_cpufreq::touchBurstFilter(
+                        &govTouchBurst, at, hz, seq, activeContacts,
+                        govTouchBurstMs, 250u, &filteredTouch);
+                    input.touches = filteredTouch;
+                } else {
+                    input.touches = govTouchBurst.passedSeq;
+                }
                 input.screenState = (&elden_screen_off_state != nullptr)
                     ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
                 input.gpuBusy = (&elden_gpu_dcvs_last_busy != nullptr)

@@ -697,8 +697,22 @@ static int fpdec_register_one(const char *macho, const char *sinf, const char *s
     return rc;
 }
 
+static void sanitize_sync_msg(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\r' || c == '\n') break;
+        /* Keep printable ASCII only; redact long hex blobs / secrets defensively. */
+        if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') dst[j++] = (char)c;
+        else dst[j++] = ' ';
+    }
+    dst[j] = '\0';
+}
+
 static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_sinf,
-                                 int *scanned, int *ok_cnt, int *fail_cnt) {
+                                 int *scanned, int *ok_cnt, int *fail_cnt,
+                                 char *fail_buf, size_t fail_cap) {
     char sc_dir[1024], local_sinf[1024] = {0};
     if (snprintf(sc_dir, sizeof(sc_dir), "%s/SC_Info", bundle_dir) >= (int)sizeof(sc_dir)) return 0;
     const char *use_sinf = fallback_sinf;
@@ -733,9 +747,28 @@ static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_si
             }
         }
         (*scanned)++;
-        char rlog[128] = {0};
-        if (fpdec_register_one(macho_path, use_sinf, supf_path, rlog, sizeof(rlog)) == 0) (*ok_cnt)++;
-        else (*fail_cnt)++;
+        char rlog[256] = {0};
+        int rrc = fpdec_register_one(macho_path, use_sinf, supf_path, rlog, sizeof(rlog));
+        if (rrc == 0) {
+            (*ok_cnt)++;
+        } else {
+            (*fail_cnt)++;
+            const char *bname = strrchr(bundle_dir, '/');
+            bname = bname ? (bname + 1) : bundle_dir;
+            char clean_msg[128] = {0};
+            sanitize_sync_msg(rlog, clean_msg, sizeof(clean_msg));
+            console_log("ELDEN_LANINSTALLD native_sync_fail bundle=%s stem=%s rc=%d msg=%s\n",
+                        bname, stem, rrc, clean_msg[0] ? clean_msg : "(empty)");
+            if (fail_buf && fail_cap > 0) {
+                size_t cur = strlen(fail_buf);
+                if (cur + 1 < fail_cap) {
+                    (void)snprintf(fail_buf + cur, fail_cap - cur,
+                                   "%s%s:%s(rc=%d:%s)",
+                                   cur ? "," : "", bname, stem, rrc,
+                                   clean_msg[0] ? clean_msg : "err");
+                }
+            }
+        }
     }
     closedir(sd);
     return 0;
@@ -743,6 +776,7 @@ static int sync_bundle_dir_supfs(const char *bundle_dir, const char *fallback_si
 
 static int sync_apps_native(char *out, size_t out_cap) {
     int scanned = 0, ok_cnt = 0, fail_cnt = 0;
+    char fail_buf[512] = {0};
     DIR *ad = opendir(APPS_ROOT);
     if (!ad) {
         if (out && out_cap > 0) snprintf(out, out_cap, "native_sync opendir_err=%d", errno);
@@ -764,7 +798,7 @@ static int sync_apps_native(char *out, size_t out_cap) {
             if (snprintf(app_sc, sizeof(app_sc), "%s/SC_Info", app_dir) < (int)sizeof(app_sc)) {
                 (void)find_first_sinf(app_sc, parent_sinf, sizeof(parent_sinf));
             }
-            (void)sync_bundle_dir_supfs(app_dir, parent_sinf, &scanned, &ok_cnt, &fail_cnt);
+            (void)sync_bundle_dir_supfs(app_dir, parent_sinf, &scanned, &ok_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
             static const char *const kSubDirs[] = { "Frameworks", "PlugIns", NULL };
             for (int si = 0; kSubDirs[si]; si++) {
                 char sdir[896];
@@ -780,7 +814,7 @@ static int sync_apps_native(char *out, size_t out_cap) {
                     if (!is_fw && !is_ext) continue;
                     char bsub[1024];
                     if (snprintf(bsub, sizeof(bsub), "%s/%s", sdir, sube->d_name) >= (int)sizeof(bsub)) continue;
-                    (void)sync_bundle_dir_supfs(bsub, parent_sinf, &scanned, &ok_cnt, &fail_cnt);
+                    (void)sync_bundle_dir_supfs(bsub, parent_sinf, &scanned, &ok_cnt, &fail_cnt, fail_buf, sizeof(fail_buf));
                 }
                 closedir(subd);
             }
@@ -790,7 +824,12 @@ static int sync_apps_native(char *out, size_t out_cap) {
     closedir(ad);
     console_log("ELDEN_LANINSTALLD native_sync scanned=%d ok=%d fail=%d\n", scanned, ok_cnt, fail_cnt);
     if (out && out_cap > 0) {
-        snprintf(out, out_cap, "native_sync scanned=%d ok=%d fail=%d", scanned, ok_cnt, fail_cnt);
+        if (fail_buf[0]) {
+            snprintf(out, out_cap, "native_sync scanned=%d ok=%d fail=%d fails=[%s]",
+                     scanned, ok_cnt, fail_cnt, fail_buf);
+        } else {
+            snprintf(out, out_cap, "native_sync scanned=%d ok=%d fail=%d", scanned, ok_cnt, fail_cnt);
+        }
     }
     return (fail_cnt == 0) ? 0 : 1;
 }

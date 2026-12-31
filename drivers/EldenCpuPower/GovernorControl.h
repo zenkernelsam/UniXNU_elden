@@ -232,6 +232,62 @@ struct WorkloadSplit {
     bool scActive;
     uint8_t exitStreak;
 };
+/* Apple Interactive-First Touch Burst Filter:
+ * - Short UI taps, swipes, scroll starts, and additional finger-downs (e.g. skill tap)
+ *   arm an instant interactive burst window (default 180 ms) for snappy response.
+ * - Sustained continuous touch (e.g. MOBA left-thumb joystick held > 180 ms) freezes
+ *   the touch sequence passed to both fast-channel wake boost and governorStep() so
+ *   Silver/Prime drop to real CPU demand instead of pinning at touch floor all match.
+ * - burstMs == 0 acts as an explicit kill-switch (passes raw touch seq through). */
+struct TouchBurstState {
+    uint32_t lastSeq = 0u;
+    uint32_t lastActiveCount = 0u;
+    uint32_t passedSeq = 0u;
+    uint64_t lastEventAt = 0ULL;
+    uint64_t burstUntil = 0ULL;
+    uint32_t bursts = 0u;
+    uint32_t suppressed = 0u;
+};
+static inline bool touchBurstFilter(TouchBurstState *st, uint64_t nowTicks, uint64_t hz,
+                                    uint32_t seq, uint32_t activeCount,
+                                    uint32_t burstMs, uint32_t idleResetMs,
+                                    uint32_t *outTouchSeq) {
+    if (!st || !outTouchSeq) return false;
+    if (burstMs == 0u || hz == 0ULL) {
+        st->lastSeq = seq;
+        st->lastActiveCount = activeCount;
+        st->passedSeq = seq;
+        *outTouchSeq = seq;
+        return seq != 0u;
+    }
+    const bool seqChanged = (seq != st->lastSeq);
+    const uint64_t idleTicks = (hz * (uint64_t)idleResetMs) / 1000ULL;
+    const uint64_t burstTicks = (hz * (uint64_t)burstMs) / 1000ULL;
+    const bool idleGap = (st->lastEventAt == 0ULL) ||
+                         (nowTicks >= st->lastEventAt && (nowTicks - st->lastEventAt) >= idleTicks);
+    const bool newGesture = (activeCount > st->lastActiveCount) ||
+                            (seqChanged && st->lastActiveCount == 0u && idleGap);
+    if (newGesture) {
+        st->burstUntil = nowTicks + burstTicks;
+        ++st->bursts;
+    }
+    if (seqChanged) {
+        st->lastSeq = seq;
+        st->lastEventAt = nowTicks;
+    }
+    st->lastActiveCount = activeCount;
+    const bool inBurst = (st->burstUntil != 0ULL && nowTicks < st->burstUntil);
+    if (inBurst && seqChanged) {
+        st->passedSeq = seq;
+        *outTouchSeq = seq;
+        return true;
+    }
+    if (!inBurst && seqChanged) {
+        ++st->suppressed;
+    }
+    *outTouchSeq = st->passedSeq;
+    return false;
+}
 static inline bool classifyScTurboMode(const uint8_t busyPct[8],int32_t primeMc,
                                        int32_t gateMc,WorkloadSplit *st){
     if(!busyPct||!st)return false;
@@ -405,10 +461,11 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         /* Sprint 16B C1: Lower idle floor from kDefaultFloor=3 (960/1689.6 MHz) to Stock Android 16 floor
          * (Silver OPP 1 = 556.8 MHz, Prime OPP 0 = 1017.6 MHz). */
         domain.floor=cpufreq::clip(d==0u?1u:0u,cap);
-        /* Cap continuous touch/GPU-frame floor to efficient gaming range (1.55 / 1.85 GHz);
-         * demand-based scaling still climbs smoothly up to ceiling when load requires it. */
+        /* Apple Interactive-First: snappy touch-burst floor (1.55 / 1.85 GHz, gated by
+         * TouchBurstState in RuntimeFull8Core.inc to 180 ms per gesture) and lower continuous
+         * GPU-frame floor (1.15 / 1.40 GHz) so 60-120 fps light games follow real CPU load. */
         domain.touch=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1550000u:1850000u),cap);
-        domain.gpu=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1550000u:1850000u),cap);
+        domain.gpu=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1152000u:1401600u),cap);
         domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
         if(c->perfMode){
