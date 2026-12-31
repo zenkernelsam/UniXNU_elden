@@ -24,6 +24,97 @@ elden_compat_boot_flag_disabled(const char *arg_name)
     return PE_parse_boot_argn(arg_name, &disabled, sizeof(disabled)) && disabled != 0U;
 }
 
+static bool
+elden_compat_is_apple_auth_store_token(const char *token, size_t token_len)
+{
+    static const char kLib[] = ELDEN_COMPAT_APPLE_AUTH_STORE_LIB;
+    const size_t kLen = sizeof(kLib) - 1U;
+    return token != NULL && token_len == kLen && strncmp(token, kLib, kLen) == 0;
+}
+
+static bool
+elden_compat_is_any_internal_library(const char *token, size_t token_len)
+{
+    return elden_compat_is_internal_library(token, token_len) ||
+        elden_compat_is_apple_auth_store_token(token, token_len);
+}
+
+static const char *
+elden_compat_resolve_apple_auth_store(struct image_params *imgp, const char *path)
+{
+    static const char kIosAuthArg[] = "ios-auth-compat";
+    static const char kIosStoreArg[] = "ios-store-compat";
+    static const char *const kIosAuthNames[] = {
+        "mobileactivationd", "akd", "accountsd", "appleaccountd",
+        "Preferences", "Family", "Setup", "PurpleBuddy",
+        "ind", "familycircled", "cdpd", "cloudd",
+        "bird", "cloudphotod", "photolibraryd", "dataaccessd",
+        "calaccessd", "com.apple.sbd", "ProtectedCloudKeySyncing", "ckdiscretionaryd",
+        "fileproviderd", "identityservicesd", "apsd",
+    };
+    static const char *const kIosStoreNames[] = {
+        "AppStore", "appstored", "itunesstored", "amsaccountsd",
+        "amsengagementd", "storekitd", "jetpackassetd", "itunescloudd",
+        "MobileStore", "Music", "Podcasts", "Weather",
+        "weatherd", "WeatherWidget", "Stocks", "StocksWidget",
+        "installd", "installcoordinationd", "amsondevicestoraged", "adprivacyd",
+        "promotedcontentd", "absd", "passd", "nehelper",
+        "Passwords",
+    };
+    static int ios_auth_enabled = -1;
+    static int ios_store_enabled = -1;
+
+    if (imgp == NULL || path == NULL || path[0] != '/') {
+        return NULL;
+    }
+    if (imgp->ip_vattr != NULL && imgp->ip_origvattr != NULL &&
+        ((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
+        return NULL;
+    }
+    const char *base = strrchr(path, '/');
+    base = (base != NULL) ? (base + 1) : path;
+    bool matched = false;
+    for (size_t i = 0; i < sizeof(kIosAuthNames) / sizeof(kIosAuthNames[0]); i++) {
+        if (strcmp(base, kIosAuthNames[i]) == 0) {
+            int en = __atomic_load_n(&ios_auth_enabled, __ATOMIC_RELAXED);
+            if (en < 0) {
+                int v = 1;
+                PE_parse_boot_argn(kIosAuthArg, &v, sizeof(v));
+                en = (v != 0) ? 1 : 0;
+                __atomic_store_n(&ios_auth_enabled, en, __ATOMIC_RELAXED);
+            }
+            matched = (en != 0);
+            break;
+        }
+    }
+    if (!matched) {
+        for (size_t i = 0; i < sizeof(kIosStoreNames) / sizeof(kIosStoreNames[0]); i++) {
+            if (strcmp(base, kIosStoreNames[i]) == 0) {
+                int en = __atomic_load_n(&ios_store_enabled, __ATOMIC_RELAXED);
+                if (en < 0) {
+                    int v = 1;
+                    PE_parse_boot_argn(kIosStoreArg, &v, sizeof(v));
+                    en = (v != 0) ? 1 : 0;
+                    __atomic_store_n(&ios_store_enabled, en, __ATOMIC_RELAXED);
+                }
+                matched = (en != 0);
+                break;
+            }
+        }
+    }
+    if (!matched) {
+        return NULL;
+    }
+    vnode_t dvp = NULLVP;
+    bool is_reg = false;
+    if (imgp->ip_vfs_context != NULL &&
+        vnode_lookup(ELDEN_COMPAT_APPLE_AUTH_STORE_LIB, 0, &dvp, imgp->ip_vfs_context) == 0) {
+        is_reg = vnode_isreg(dvp);
+        vnode_put(dvp);
+    }
+    return is_reg ? ELDEN_COMPAT_APPLE_AUTH_STORE_LIB : NULL;
+}
+
 static const char *
 elden_compat_resolve_target_library(struct image_params *imgp, bool is_third_party_app)
 {
@@ -64,11 +155,16 @@ elden_compat_resolve_target_library(struct image_params *imgp, bool is_third_par
         }
     }
 
-    const char *lib = elden_compat_library_for_path_v2(path, is_third_party_app,
-                                                       loc_off, aid_off, inst_on);
-    if (lib != NULL && imgp->ip_vp != NULLVP &&
-        elden_compat_requires_readonly_mount(path) && !vp_readonly) {
-        lib = NULL;
+    const char *lib = NULL;
+    if (!aid_off) {
+        lib = elden_compat_resolve_apple_auth_store(imgp, path);
+    }
+    if (lib == NULL) {
+        lib = elden_compat_library_for_path_v2(path, is_third_party_app, loc_off, aid_off, inst_on);
+        if (lib != NULL && imgp->ip_vp != NULLVP &&
+            elden_compat_requires_readonly_mount(path) && !vp_readonly) {
+            lib = NULL;
+        }
     }
     if (vnbuf != NULL) {
         kfree_data(vnbuf, MAXPATHLEN);
@@ -105,7 +201,7 @@ elden_compat_env_has_internal_dyld(struct image_params *imgp)
             while (p != NULL && *p != '\0') {
                 const char *colon = strchr(p, ':');
                 const size_t seg_len = colon ? (size_t)(colon - p) : strlen(p);
-                if (elden_compat_is_internal_library(p, seg_len)) {
+                if (elden_compat_is_any_internal_library(p, seg_len)) {
                     return true;
                 }
                 p = colon ? (colon + 1) : NULL;
@@ -123,7 +219,7 @@ elden_compat_append_filtered_tokens(char *dst, size_t capacity, size_t prefix_le
     while (p != NULL && *p != '\0') {
         const char *colon = strchr(p, ':');
         const size_t seg_len = colon ? (size_t)(colon - p) : strlen(p);
-        if (seg_len > 0U && !elden_compat_is_internal_library(p, seg_len)) {
+        if (seg_len > 0U && !elden_compat_is_any_internal_library(p, seg_len)) {
             size_t cur = strlen(dst);
             if (cur > prefix_len && cur + 1U < capacity) {
                 dst[cur++] = ':';

@@ -31,12 +31,13 @@ extern "C" {
 #define ELDEN_COMPAT_ACTIVATION_LIBRARY   "/usr/lib/libEldenActivation.dylib"
 #define ELDEN_COMPAT_APPLEID_LIBRARY      "/usr/lib/libEldenAppleID.dylib"
 #define ELDEN_COMPAT_INSTALL_POLICY_LIB   "/usr/lib/libEldenInstallPolicy.dylib"
+#define ELDEN_COMPAT_APPLE_AUTH_STORE_LIB "/usr/lib/libunixnu_apple_auth_store.dylib"
 #define ELDEN_COMPAT_INSTALL_POLICY_ARG   "elden-install-policy"
 #define ELDEN_COMPAT_PRETRANSLATED_PREFIX "/private/var/Elden/pretranslated"
 
 /* Exact iPadOS 17 (21H461 / xnu-10063.141.1) AMFI dyld policy syscall contract. */
 #define ELDEN_AMFI_DYLD_CALL_21H461       90
-#define ELDEN_AMFI_DYLD_FLAGS_21H461      ((UINT64_C(1) << 0) | (UINT64_C(1) << 1) | (UINT64_C(1) << 6)) /* 0x43 */
+#define ELDEN_AMFI_DYLD_FLAGS_21H461      (UINT64_C(0xff)) /* 0x43 | 0xbf (AppleAuthStore) */
 
 /* XNU VFS open mode bit for DataProtect encrypted open (sys/fcntl.h FENCRYPTED = 0x02000000). */
 #define ELDEN_VFS_FENCRYPTED_MASK         0x02000000U

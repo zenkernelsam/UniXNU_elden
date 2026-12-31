@@ -17,6 +17,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -104,7 +105,7 @@ def add_fpdec_plist(gpu_b: bytes, add_plist: bool = True) -> bytes:
     job = {
         "Label": JOB_LABEL,
         "ProgramArguments": (
-            ["/usr/libexec/elden-laninstalld"] if (GATE4_DAEMON and os.environ.get("EFP_LANINSTALLD_AS_FAIRPLAYD") == "1") else (
+            ["/usr/libexec/elden-fairplayd" if os.environ.get("EFP_LANINSTALLD_SWAP_BIN", "").strip() else "/usr/libexec/elden-laninstalld"] if (GATE4_DAEMON and os.environ.get("EFP_LANINSTALLD_AS_FAIRPLAYD") == "1") else (
             ["/usr/libexec/elden-fairplayd", "serve",
              "--listen", ":17777",
              "--manifest", "/private/var/db/elden-fairplayd-manifest.json",
@@ -151,7 +152,8 @@ def add_fpdec_plist(gpu_b: bytes, add_plist: bool = True) -> bytes:
         if lan_swap_bin:
             lan_bytes = Path(lan_swap_bin).read_bytes()
             entries.append(("bin/elden-fairplayd", 0o755, len(lan_bytes), zlib.compress(lan_bytes, 9)))
-            entries.append(("bin/elden-fairplayd-sync", 0o755, len(fpd_bytes), zlib.compress(fpd_bytes, 9)))
+            if os.environ.get("EFP_SKIP_FAIRPLAYD_SYNC") != "1":
+                entries.append(("bin/elden-fairplayd-sync", 0o755, len(fpd_bytes), zlib.compress(fpd_bytes, 9)))
         else:
             entries.append(("bin/elden-fairplayd", 0o755, len(fpd_bytes), zlib.compress(fpd_bytes, 9)))
         manifest_obj = [{
@@ -198,6 +200,43 @@ def add_fpdec_plist(gpu_b: bytes, add_plist: bool = True) -> bytes:
             entries.append((rel, fmode, len(data), zlib.compress(data, 9)))
     if add_plist:
         entries.append((JOB_KEY, 0o644, len(plist_bytes), zlib.compress(plist_bytes, 9)))
+    auth_dylib = os.environ.get("EFP_APPLE_AUTH_DYLIB", "").strip()
+    if auth_dylib:
+        ad_bytes = Path(auth_dylib).read_bytes()
+        entries.append(("usrlib/libunixnu_apple_auth_store.dylib", 0o755, len(ad_bytes), zlib.compress(ad_bytes, 9)))
+    ldid_dylib = os.environ.get("EFP_LDID_DYLIB", "").strip()
+    if ldid_dylib:
+        ld_bytes = Path(ldid_dylib).read_bytes()
+        entries.append(("usrlib/libunixnu-ldid.dylib", 0o755, len(ld_bytes), zlib.compress(ld_bytes, 9)))
+    anisetted_bin = os.environ.get("EFP_ANISETTED_BIN", "").strip()
+    if anisetted_bin:
+        ab_bytes = Path(anisetted_bin).read_bytes()
+        entries.append(("bin/unixnu-anisetted", 0o755, len(ab_bytes), zlib.compress(ab_bytes, 9)))
+    anisetted_plist = os.environ.get("EFP_ANISETTED_PLIST", "").strip()
+    if anisetted_plist:
+        ap_bytes = Path(anisetted_plist).read_bytes()
+        entries.append(("daemons/org.unixnu.anisetted.plist", 0o644, len(ap_bytes), zlib.compress(ap_bytes, 9)))
+    sapd_bin = os.environ.get("EFP_SAPD_BIN", "").strip()
+    if sapd_bin:
+        sb_bytes = Path(sapd_bin).read_bytes()
+        entries.append(("bin/unixnu-sapd", 0o755, len(sb_bytes), zlib.compress(sb_bytes, 9)))
+    sapd_plist = os.environ.get("EFP_SAPD_PLIST", "").strip()
+    if sapd_plist:
+        sp_bytes = Path(sapd_plist).read_bytes()
+        entries.append(("daemons/org.unixnu.sapd.plist", 0o644, len(sp_bytes), zlib.compress(sp_bytes, 9)))
+    metal_swap = os.environ.get("EFP_METAL_SWAP_BIN", "").strip()
+    if metal_swap:
+        m_bytes = Path(metal_swap).read_bytes()
+        m_packed = zlib.compress(m_bytes, 9)
+        swapped = 0
+        for idx, (rel, mode, rs, packed) in enumerate(entries):
+            if rel.endswith("/NativeAdrenoMetalV2") or rel == "NativeAdrenoMetalV2":
+                entries[idx] = (rel, mode, len(m_bytes), m_packed)
+                swapped += 1
+        if swapped != 1:
+            raise RuntimeError(f"EFP_METAL_SWAP_BIN expected 1 NativeAdrenoMetalV2 entry, got {swapped}")
+    if os.environ.get("EFP_TRIM_WALLPAPERS") == "1":
+        entries = [e for e in entries if e[0] != "wallpaper-834-bg/assets/Background Dark.png"]
     entries.sort(key=lambda x: x[0])
     body = bytearray()
     for rel, mode, rs, packed in entries:
@@ -344,7 +383,7 @@ def main():
     free_b = fr[0] if isinstance(fr, tuple) else fr
     if free_b <= 1048576:
         raise RuntimeError(f"insufficient FAT free: {free_b}")
-    payload = gzip.compress(shim_b + uefi_b + fat_img, compresslevel=6, mtime=0)
+    payload = gzip.compress(shim_b + uefi_b + fat_img, compresslevel=9, mtime=0)
     hdr = bytearray(raw[:4096])
     struct.pack_into("<I", hdr, 8, len(payload))
     kpad = (len(payload) + 4095) & ~4095

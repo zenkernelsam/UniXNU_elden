@@ -1,6 +1,6 @@
 # Y700 Elden FairPlay 支线唯一权威总计划（FAIRPLAY-PLAN · SSOT）
 
-> **更新日期**：2026-12-23 01:28 HKT（Batch 1–6 通宵离线构建完成，`r23p` 候选镜像 4/4 AVB 全绿待明晚上机）
+> **更新日期**：2026-12-29 20:55 HKT（Stage B 已推进至 **`r26l-stageb`** 离线就绪 `SHA-256: 215f675170373dc89cec91155be516aa473f84dd1e483a58a42a313c46ba7298`，待设备跑分释放后实机抓取 `buyProduct` #1/#2 差异定位 HTTP 500；同步完成 **2026-12-29 上游三仓（红魔哥 `nx789j-hakios-ios26`、`UniXNU/AppleAuthStore` `#5–#10` + Open PR `#12`、`UniXNU/AppleKeyStoreState` `#12–#13`）最新待吸收清单入账**，见第 6 节）
 > **适用范围**：Lenovo Legion Y700 四代（`TB322FC` / `HA2A1PT2` / `SM8750P` / iPadOS 17.7.11 `21H461` / XNU `10063` / ARM64 / 4KB 页）独立工作树 `D:\Desktop\Git\Patch\Y700-Elden\worktrees\y700-fairplay-pager-spike`
 > **权威声明**：本文档为 FairPlay 支线（`FP-01..FP-05`、`NO-RISK-IPA`）**唯一权威状态与执行计划（SSOT）**。同目录旧阶段文档（`FAIRPLAY-LAN-INSTALL-AND-STATUS.md`、`fairplay-gate2-build-and-gate3-checklist.md`、`fairplay-daytime-offline-plan-20261221.md`、`fairplay-wp0-baseline-report.md`）仅保留历史记录，结论冲突时一律以本文档为准。
 
@@ -17,6 +17,8 @@
 
 | 产物 | 精确字节 / 摘要 | 备注 |
 | --- | --- | --- |
+| **`boot-signed-efp-r24b-h33c-110g-s36k-165hz-full-lan-fwsinf-redwood-private.img`** | `100,663,296 B`，`SHA-256: 4303a9c1adea06faf3f77ab81a279cc0707a588a012ca096a1e339e3774e3c28`，`session=57e58983e7ade953` | **2026-12-24 今晚首选实机候选（`[EXPERIMENT-PENDING]`）**：基于主线 **`W51-S36k + H33c-110g`**（`7f4cad8`，横屏渲染 bug 彻底修复 + 9V PD / 1.5A USB_ICL + 全部 10 份 12/24 H33c 驱动归档）+ FairPlay `fpdec r6` + `laninstalld r2` + 内核 `K1–K4` + USB SMMU 锁序修复；`gzip=38,241,688 B`（距 `38,350,000 B` 余 `108,312 B`）/ `gpuaddon=19,057,400 B` / `FAT_FREE=8,613,888 B` / `avb_props_match_stock=true` / `trustcache_count=25`（全升序） |
+| `stage-b-appleauthstore/libunixnu_apple_auth_store-ios17-arm64-4k.dylib` | `471,744 B`，`CDHash=f772cb395585f318cf28359b47773a1be958ea28`，`SHA-256: 2336ef55c2dd77c3c7abb6154ea2914fd72397ba6fde3a86911c058bbb2aa205` | **Stage B 独立产物（`[CODE-VERIFIED]`）**：`UniXNU/AppleAuthStore` (`f10880f`) 交叉编译 Y700 `arm64-apple-ios17.0` / `pagesize=4096`（`hashes=110+2`，ad-hoc 签名，未塞入 `r24b` 以保护 UEFI 38.35 MB 上限） |
 | `boot-signed-efp-r23p-h32-110g-165hz-full-lan-fwsinf-batt10-redwood-private.img` | `100,663,296 B`，`SHA-256: 915c10570523b4e85ace2ee9a8fb8240608700b5bb5ca45055b023b5f7a4d631`，`session=0db264242a4560fa` | **2026-12-23 离线新候选（`[EXPERIMENT-PENDING]`）**：`gzip=38,230,944 B`（距 `38,350,000 B` 余 `119,056 B`）/ `gpuaddon=19,046,400 B` / `FAT_FREE=8,628,224 B` / `avb_props_match_stock=true` / `trustcache_count=25`（全升序）；含 Batch 1 `r6` + Batch 2 `laninstalld-r2` + Batch 3 `K1–K4` + Batch 6 `EldenAppleUsbXdci` SMMU 锁序修复 |
 | `fpdec_y700-ios-arm64-r6` | `88,528 B`，`CDHash=6eebe0994b29bf9b0940d5a950188d06a50793bd`，`SHA-256: 9163918184b58f30a058eb4ea98ca9a0cd5f446a04f125df0250a3fc343aabb6` | **Batch 1 完成**：`U1–U10` 全量落地；宿主 gcc+clang ASan/UBSan **11/11 PASS**（0 warnings） |
 | `elden-laninstalld-ios-arm64-r2` | `88,544 B`，`CDHash=2e3c8596c1b4f32a398d3e0a806d5dbb15044ff8`，`SHA-256: 152d22748cb421d847bfad4f6a78f05dd251e498064707bd4b28694fc7db3304` | **Batch 2 完成**：`/private/var/db/elden-fp-creds/` 多账号原子写 + 自动种入 `builtin_testflight.cred` + `POST /cred` 后自动 `sync-apps` + 统一 manifest |
@@ -92,6 +94,19 @@
 | **A3** | **App Store 注入库** (`inject_store26.m` -> `libredwood26_store.dylib`) | `userland/inject_store26.m` (14,793 行), `scripts/pack/pack_t155_full_platform.py:1402` | 挂钩 15 个商店/账号进程（`AppStore`/`appstored`/`akd`/`itunesstored`/`accountsd`/`installd` 等）及 `127.0.0.1:8099/sign`；包含大量 iOS 26 专有 ObjC 类（`ACDDatabaseInitializer`、`FKPaymentTransactionProcessor`、`PDCloudStoreContainer._queue_canInitializeContainer`、`ISAMSBagShim`、`NSPPrivateAccessTokenFetcher`） | **离线**：按 iPadOS 17 SDK 裁剪最小登录+下载子集（`akd`/`appstored`/`itunesstored` + anisette bridge）并编译；**实机**：验证 `21H461` 真实 ObjC selector、TrustCache 注入与登录下载流程 |
 | **A4** | **安装器兼容注入库** (`inject_fp26.c` -> `libredwood26_fp.dylib`) | `userland/inject_fp26.c` (1,774 行) | 含 `MIFileManager` HFS→APFS 伪装、`clonefile`→copy、`validateSinfWithError:` 旁路与 `redwood_anisetted` kqueue req 唤醒；**高危点**：`MIFileManager` 结构体硬编码偏移 `0x420` | **离线**：`-DRW_FP26_HOST_TEST` 宿主验证 + 交叉编译；**实机**：核实 `21H461` `MobileInstallation` 偏移与是否需要（Y700 已是真 APFS，重点仅在 `validateSinf` / req 唤醒） |
 
+### 3.1 `UniXNU/AppleAuthStore`（`research/AppleAuthStore` @ `f10880f`, MPL-2.0）深度吸收对照表（2026-12-24 `[CODE-VERIFIED]`）
+
+`UniXNU/AppleAuthStore` 已将原先分散在 NX789J 中的 `inject_store26.m` + `redwood_anisetted` + `FairPlayPager` + XNU 注入补丁整理为面向**原生 stock AMFI / Sandbox / APFS** 的统一开源组件库（与 Y700 架构 100% 契合）。逐模块吸收结论如下：
+
+| 模块 | `UniXNU/AppleAuthStore` (`f10880f`) | Y700 现状对比 | 吸收与炼化决议 |
+| --- | --- | --- | --- |
+| **1. 内核分页器** (`kernel-pager/FairPlayPager.c` + `FairPlayPagerCore.h`) | `/dev/unixnu_fp`、`unixnu-fp-pager=0/1`、32 MiB 预算、每次 page-fault 持 `lck_rw_lock_shared` 拷 224B 快照 | Y700 `EldenFairPlayKernel.c` 已有 `EFP-C1` split typed/raw、`EFP-C2` `retired_entries` 延迟扣减、`EFP-G2` **0-锁热路径 `page_decrypt`**、64 MiB 预算、`efp=0/1/3` | **保持 Y700 内核分页器领先架构**，不回退为 shared-lock 快照模式 |
+| **2. 统一兼容注入库** (`compat/AppleAuthStoreCompat.mm` 15,359 行 + `compat_policy.h` 611 行) | 单库 `/usr/lib/libunixnu_apple_auth_store.dylib` 覆盖 Keychain `akpu->cku`、AuthKit/Anisette (`.icloud.com` + `.icloud.com.cn`)、`mobileactivationd`、App Store/AMS/Mescal、`installd` 同步解密、iCloud/APNs/Passwords；**`f10880f` 新增 IOKit 三态 `AppleSEPManager`+`FairPlayIOKit` 探测**（无硬件 SEP 时即使 `fp-pager=0` 也保持 FairPlay IPC guard 生效） | Y700 现有 `drivers/EldenAppleIdCompat/dylibs/{EldenAppleID,EldenActivation,EldenLocation}.mm` 仅覆盖基础 9 路径，缺完整 Store/iCloud/APNs/Keychain 与非 SEP IOKit 探测 | **已完成 Y700 `arm64-apple-ios17.0` / `pagesize=4096` 零报错交叉编译**（`471,744 B`，`CDHash=f772cb395585f318cf28359b47773a1be958ea28`），作为 Stage B 独立产物暂存 `edl_work/efp-b1-20261219/stage-b-appleauthstore/` |
+| **3. XNU 注入与 AMFI-90 补丁** (`patches/xnu/apple-auth-store-inject.patch`) | `ios-auth-compat=1` (23 进程) + `ios-store-compat=1` (25 进程) 共 48 个平台进程；**冒号追加 `DYLD_INSERT_LIBRARIES=`**（不覆盖已有变量）；`__mac_syscall('AMFI', 90)` 按 `csblob_get_platform_binary` + 精确 `csblob_get_identity` 置 `flags |= 0xbfULL` | Y700 `EldenCompatInject.c` 仅 9 路径且靠 `ELDEN_P_LCOMPAT` 位 | **Stage B 直接吸收**：将 `EldenCompatInject.c` / XNU 注入层升级对齐 48 进程白名单、冒号追加与精确 `csblob_get_identity` 门控 |
+| **4. XNU `csops` XML 回退补丁** (`patches/xnu/csops-entitlements-teamid.patch`) | ad-hoc 重签用户 App 缺 `csb_os_entitlements`/`cd_teamid` 时从已校验嵌入式 XML 回退提供 `CS_OPS_ENTITLEMENTS_BLOB` 与 `CS_OPS_TEAMID`（不动 `CS_PLATFORM_BINARY`） | Y700 尚未合入（原计划 `K6` 条件项） | **Stage B 按需合入**：当 App Store 下载/重签后第三方 App 查询自身 TeamID/Entitlements 失败时直接合入 |
+| **5. 本地 Anisette 守护进程** (`anisetted/` + `scripts/build-anisetted.py`) | `unixnu_anisetted.mm` + `apple-auth v0.1.3` (+`store-v1-md.patch`) + MbedTLS 3.6.2 + `kqueue` `.fpdec_req_*` 热唤醒；**已定位构建坑点**：`build-anisetted.py:125` 硬编码 `-DCMAKE_OSX_ARCHITECTURES=arm64e`，Y700 需改为 `arm64` | Y700 已有 `fpdec_y700 r6` + `laninstalld r2` 解决离线/LAN 安装，缺本地 `:6969` Anisette | **Stage B 下一离线批次**：修 `build-anisetted.py` 架构参数为 `arm64`，在 CiscoMac 交叉编译 `unixnu-anisetted`（独立于 boot.img，通过 LAN 推送到 `/usr/libexec/` 测试） |
+| **6. 宿主 ASan+UBSan 测试** (`tests/test_*.c`) | 5 项宿主测试（Linux 需 `-D_POSIX_C_SOURCE=200809L`） | 已在 WSL 实跑：`test_anisetted_http` / `test_absinthe_nac` / `test_fairplay_pager` / `test_compat_policy` **4/4 PASS**（`test_fpdec_crypto` 在 ASan 下 exit 139 待查栈大小） | 纳入 Stage B 回归门禁 |
+
 ## 4. 今晚离线构建推荐批次（明晚一次性上机测 `r23p`）
 
 | 批次 | 覆盖项 | 预计耗时 | 产物与验收门禁 | 推荐顺序 |
@@ -101,3 +116,135 @@
 | **Batch 3** | 内核 `K1–K5` + 宿主测试 `T3` + WSL 增量重链 | ~20 min | `ZERO_IV` + `vfs_statfs` fallback + `cpu_type==0` 契约 + 预算评估 + `verify_zero_on_free`/TSan 宿主全绿 | **推荐 #3**（可选） |
 | **Batch 4** | 打包 `r23p` 候选镜像 + 4/4 AVB 校验 | ~5 min | `boot-signed-efp-r23p-*.img`，严格满足 `gzip <= 38.3 MB`、`gpuaddon <= 19.1 MB`、TrustCache 升序与 AVB 4/4 PASS | **收口必做** |
 | **Batch 5 (Stage B 预研)** | `A1` `redwood_anisetted` 离线交叉编译与 `redwood_anisette_util.h` 单测（不塞入 `r23p` 主包，避免撑爆 UEFI 38.3 MB 上限，明晚经 LAN 推送测试） | ~30 min | `redwood_anisetted-ios-arm64` + `com.redwood.anisetted.plist` 独立产物 | **加餐可选** |
+
+## 5. Stage B 实机推进与社区 131 仓深度吸收总账（2026-12-27 `[CODE-VERIFIED]`）
+
+### 5.1 Stage B 当前实机水位与 `r25t-stageb` 待测候选
+- **已实机通关（`r25m` → `r25r` → `r25s`）**：
+  - `unixnu-sapd-s2`（`:8099`，Unicorn + Apple Music Android `libCoreFP.so`/`libstoreapi.so`）实机 `sap_ready=true`，App Store `amp-api-edge` / `amp-api-search-edge` 全程 HTTP 200，`mescal signData` `20 -> 501 B`。
+  - `r25r-stageb` 通过 `method_getTypeEncoding()` 守卫的 `MIUserManagement` + `IXApplicationIdentity` Personal Persona 兼容，**100% 清零 `IXErrorDomain:56` / `MIInstallerErrorDomain:191` / `NSCocoaErrorDomain:4097`**；`appstored` 成功生成 `kbsync`（`212 B`）并命中 Apple `MZBuy.woa/wa/buyProduct`。
+  - `r25s-stageb` 实机验证 vphone（iOS 26）的 4 个 `SPKPaymentSheet` selector 在 iPadOS `21H461` 上全部未命中（`spk=0 scene=2`），确认 `21H461` 走 PassKit（`PKPaymentAuthorizationCoordinator` → `passd` → `PassbookUIService`）在无 SEP 硬件上必然失败并返回 `AMSErrorDomain:6 / 10 (Payment Sheet Failed)`（`MZCommerce.ConfirmPaymentSheet.Auth`，`akd -7075/-7013`）。
+- **明早首选实机候选（`r25u-stageb`，`OFFLINE PASS`，严禁在主线释放刷机权前刷机）**：
+  - 镜像：`edl_work/efp-b1-20261219/boot-signed-efp-r25u-stageb.img`（`100,663,296 B`）
+  - `SHA-256`：`f2be2174912f93b398e9303c5def930fac984704a3ab97dee2edce686a25bc67` | `session=52a5689323f663a2`
+  - `entry/kernel.macho`：`6acb3aca52062e375654ad2b5b3cab1c8215f586bc964824ab1b0a029c92df71`（增量合入 **`csops-entitlements-teamid.patch`**，`kern_proc.o` `360,488 B` 0 FP/SIMD / 0 mod_init，保留 48 进程注入 + AMFI-90 `0xff` + `EldenFairPlayKernel` 0-锁 Pager）
+  - `DYLIB_CDH`：`152924325d2fe04f7a66114b99654c68d3b23df4`（`AMSPaymentSheetTask perform` 旁路 + `MIExecutableBundle`/`MIInstallableBundle` `method_getTypeEncoding` 守卫与 armed 诊断日志）
+  - `gzip=36,708,452 B`（上限 `38,350,000`，余 `1,641,548 B`）| `gpuaddon=17,550,400 B` | `fat_free=10,121,216 B` | `avb=True` | `trustcache_count=25`
+  - `org.unixnu.anisetted.plist`（`EnablePressuredExit=false` / `JetsamPriority=100` / `ThrottleInterval=1`）+ `org.unixnu.sapd.plist`（`ThrottleInterval=1` 收紧对齐）
+  - 上一候选 `r25t-stageb`（`414877e8...`）保留作为纯 dylib 对照回滚点。
+
+### 5.2 `r25t-stageb` 现有方案 vs. 社区 `AppleAuthStore` + 内核 Pager 整合矩阵
+
+> 分类标准：**`可直接复用`**（与 Y700 `21H461`/arm64/4KB 架构兼容或可直接移植代码/参数）｜**`需按 iPadOS 17.7.11 (21H461) 核对符号`**（源自 iOS 26 需在 `21H461` DSC/实机确认 selector/偏移）｜**`暂不需要`**（Y700 已有更强实现或当前阶段不阻塞）。
+
+| 模块 / 能力 | 社区权威源码路径 | `r25t-stageb` 现有状态 | 整合判定 | 吸收落地动作与约束 |
+| --- | --- | --- | --- | --- |
+| **1. 内核态透明逐页 FairPlay Pager** | `research/AppleAuthStore/kernel-pager/FairPlayPager.c`；`research/buhuo666-xiaomi-pad5-nabu-ipad-os/docs/fairplay-pager-nabu.md` | Y700 `EldenFairPlayKernel.c` 已领先实现 `EFP-C1/C2/G2` **0-锁热路径 `page_decrypt`** + 64 MiB 预算 + `efp=0/1/3`（保留磁盘 `cryptid=1`/CMS/CD/Entitlements/TeamID） | **`暂不需要`（保留 Y700 领先实现）** | 不回退为 `lck_rw_lock_shared` 快照模式；继续保留 `efp=0` 逃生开关与 `01-vm-apple-protect-kern-memory-error.patch` |
+| **2. `vm_apple_protect` 返回 `KERN_MEMORY_ERROR`** | `research/AppleAuthStore/kernel-pager/patches/vm-apple-protect-decrypt-err.patch` | Y700 已内置 `01-vm-apple-protect-kern-memory-error.patch`（防 `KERN_ABORTED` 缺页死循环） | **`可直接复用`（已落地对齐）** | 保持现状，合并主线时确认不丢失 |
+| **3. `csops` 重签 App Entitlements / TeamID 回退** | `research/AppleAuthStore/patches/xnu/csops-entitlements-teamid.patch`（`bsd/kern/kern_proc.c`） | 尚未合入 Y700 XNU（原 `K6` 条件项） | **`可直接复用`** | **Stage B2 必合入**：从已校验嵌入式 XML 提取 `CS_OPS_ENTITLEMENTS_BLOB` 与 `CS_OPS_TEAMID`（`com.apple.developer.team-identifier` / `application-identifier` 前缀），修复重签 App 的 Keychain Access Groups / App Groups / Push 权限，且绝不伪造 `CS_PLATFORM_BINARY` |
+| **4. XNU 48 进程注入 + 冒号追加 `DYLD_INSERT_LIBRARIES` + AMFI-90** | `research/AppleAuthStore/patches/xnu/apple-auth-store-inject.patch` | Y700 `EldenCompatInject` 已覆盖核心 Store/Auth 进程，待完整核对 iCloud/APNs/passd 列表 | **`可直接复用`** | 对齐 `ios-auth-compat=1` (23) + `ios-store-compat=1` (25) 进程白名单、冒号追加环境变量、`csblob_get_identity` 精确门控；**红线**：`appstored` 保持干净，严禁注入 fpkb7/fprecon/fpcap（Nabu 踩坑） |
+| **5. `AMSPaymentSheetTask` 支付弹窗旁路** | `research/vphone-icloud/guest/AnisetteRemote.tweak/AnisetteRemote.m` (`ARInstallPaymentSheetFix`) | `r25s` 实测 `SPKPaymentSheet` 在 `21H461` 上 `spk=0`；`r25t` 已改为直接 hook `-[AMSPaymentSheetTask perform]` 返回合成 `AMSPaymentSheetResult` | **`需按 iPadOS 17.7.11 (21H461) 核对符号`** | `r25t` 实机验证 `perform` 旁路是否推进到 IPA 下载或触发 `AMSAuthenticateTask` 密码框；vphone `SPKPaymentSheet` 仅留作兼容兜底 |
+| **6. App Store Variant B 下载改写 + `.sinf` 透传 + `installd` 80% 同步解密重签** | `research/nx789j-hakios-ios26/docs/fairplay_appstore_guide.md`；`userland/inject_store26.m`、`inject_fp26.c`；`research/AppleAuthStore/compat/AppleAuthStoreCompat.mm` | `AppleAuthStoreCompat_diag.mm` 已内置 `AppInstallDownloadTask`/`AppInstallInstallTask`/`MIExecutableBundle validateSinfWithError:`/`MIInstallableBundle finalizeInstallationWithError:`，尚未在实机触发到 80% 阶段 | **`需按 iPadOS 17.7.11 (21H461) 核对符号`** | 待 `r25t` 冲过 `buyProduct` 后实机核验 `AppInstallDownloadTask`/`AppInstallInstallTask`/`MIInstallableBundle` selector 命中情况；**严禁照搬 `inject_fp26.c` 的 `MIFileManager` `0x420` 硬编码偏移**（Y700 已是真 APFS） |
+| **7. `21H461` 同版无 SEP 激活与 Keychain 最小钩子** | `research/ios-on-switch-lmao/drivers/SwitchAppleID/SwitchActivation.mm`、`SwitchAppleID.mm` | `AppleAuthStoreCompat_diag.mm` 已有 `DeviceType`/`GestaltHlpr` + `SecItem*` 钩子 | **`可直接复用`** | 吸收 Switch `21H461` 实证黄金准则：**`MGCopyAnswer` 仅在 image 0 重绑定 GOT，绝不触碰 `dyld_shared_cache` `__DATA_CONST` 页**；`SecItemAdd`/`SecItemUpdate` 剥离 `kSecAttrTokenID`/`kSecAttrAccessControl`；`ACDKeychain`/`ACDKeychainManager` + `ISAMSBagShim` + `AMSUserAgent` 已在 `21H461` 同版验证 |
+| **8. `anisetted` / `apsd` / `cloudd` Jetsam 调优红线** | `research/nx789j-hakios-ios26/docs/icloud_apns_guide.md`；`research/AppleAuthStore/anisetted/org.unixnu.anisetted.plist` | 当前 `org.unixnu.anisetted.plist` 需核对 Jetsam 键；`apsd`/`SecureBackupDaemon`/`ckdiscretionaryd` 尚未调优 | **`可直接复用`** | **硬红线**：`unixnu-anisetted` 必须设 `EnablePressuredExit=false`、`JetsamPriority=100`、`ThrottleInterval=1`（防被 Jetsam SIGKILL 引发 `AKAnisetteError -8025`）；阶段 C 启用 iCloud/APNs 时将 `apsd` / `SecureBackupDaemon` / `ckdiscretionaryd` Jetsam 上限从 `24 MiB` 提至 `48 / 32 MiB`（防 `apsd` RSS ~`26.6 MiB` 被杀） |
+| **9. iCloud / GSA / Keychain `akpu→cku` / `cloudd` HTTP/3 / `cdpd` / `akd cmd=100`** | `research/AppleAuthStore/compat/AppleAuthStoreCompat.mm`；`research/nx789j-hakios-ios26/docs/icloud_apns_guide.md` | `AppleAuthStoreCompat_diag.mm` 已携带全部源码逻辑，但 iCloud/APNs 进程尚未纳入 Stage B 主测范围 | **`需按 iPadOS 17.7.11 (21H461) 核对符号`** | Stage C 推进 iCloud 时启用：对齐 GSA/`*.icloud.com`/`*.icloud.com.cn`/`cloudd` 四元组（`X-MMe-Client-Info`、`X-Mme-Device-Id`、`X-Apple-I-Provisioning-Device-Id`、`X-Apple-I-MD-LU`）消 `HTTP 401` 死循环；Keychain `akpu`→`cku`；`cloudd` 禁 `icloud-content.com` HTTP/3；`akd` 仅屏蔽 `cmd=100`（`AKPushMessageCommandShowLoginCode`）消 `-8004`；`cdpd` 拦截非 SEP 修复弹窗 |
+| **10. 独立 `apsd` + `apns_identity.p12`（`0600`）推送身份** | `research/AppleAuthStore/scripts/mint_macos_apns_identity.sh`；`compat/AppleAuthStoreCompat.mm` (`APSIdentityUtilities` / `APSKeychainClientIdentityProvider`) | 尚未铸造设备专属 `.p12`（零秘密入库红线） | **`需按 iPadOS 17.7.11 (21H461) 核对符号`** | Stage C 按需执行：在关 SIP 的 macOS VM 用 `mint_macos_apns_identity.sh`（空密码 + 兼容 PBE）铸造 `apns_identity.p12`，设备上 `chown 501:501 && chmod 0600`，核验 `21H461` `apsd` 的 `APSIdentityUtilities` / `APSKeychainClientIdentityProvider` selector |
+| **11. `e2e` 抓包/导入实操坑与 `key_id` 1–8 枚举** | `research/buhuo666-xiaomi-pad5-nabu-ipad-os/analysis/fairplay-store-port-20261210/HANDOFF-20261212-FULL.md`；`research/AppleAuthStore/scripts/fairplay/probe_export.go` | Y700 已有 `fpdec_y700 r6` + 多账号凭据池 `/private/var/db/elden-fp-creds/` | **`可直接复用`** | 若需为新 Apple ID 提取 16B `credential.bin`：① `e2e` 进程必须在生成 `kbsync` 到 `FPImportDiversityBag`/`FPImportKeybag` 全程存活（中途重启必报 `-42052`）；② `probe_export` 必须枚举 `key_id ∈ 1..8`（备用号 SINF 常见 `key_id=8`，仅查 `1..2` 会 `0 hits`） |
+| **12. `vphone-icloud` / `apple-auth` 辅助参考** | `research/apple-auth`；`research/vphone-icloud/docs/FAIRPLAY-DEVICE.md` | Y700 `unixnu-anisetted` 已基于 `apple-auth` + `store-v1-md.patch` 编译通过 | **`暂不需要`（持续作为算法/协议参考）** | `FAIRPLAY-DEVICE.md` 用于对照 ADI/FairPlay 协议细节；`apple-auth` 保持与 `AppleAuthStore` 补丁同步 |
+
+### 5.3 iPadOS 17.7.11（`21H461`）实机 / DSC 必核验 ObjC Selector 与符号清单
+
+> **硬规则（来自 `r25q` `NSCocoaErrorDomain:4097` 血泪教训）**：所有 ObjC hook 必须先检查 `class_getInstanceMethod` / `class_getClassMethod` + `method_getTypeEncoding()` 返回值类型（`@` vs `B`/`c`），严禁盲目按 iOS 26 签名强制挂钩。
+
+| 分组 | 目标进程 | ObjC 类 / 符号 | 需核验的关键 Selector / 签名 | `21H461` 当前核验状态 |
+| --- | --- | --- | --- | --- |
+| **Store / 购买与支付弹窗** | `AppStore` / `appstored` / `storekitd` | `AMSPaymentSheetTask` / `AMSPaymentSheetResult` / `AMSPromise` | `perform`（返回 `@`）、`request`、`presentingSceneIdentifier`、`presentingSceneBundleIdentifier`、`+promiseWithResult:`；注：`*SPKPaymentSheet` 在 `21H461` 已证伪（`spk=0`） | **待 `r25t` 实机核验** |
+| **Store / 下载与 SINF** | `appstored` | `AppInstallDownloadTask` / `AppInstallInstallTask` / `AMSPurchaseRequestEncoder` / `AMSKeybag` / `AMSMescalFairPlay` | `mainWithCompletionHandler:`、`main`、`encodeRequest`、`keybagSyncDataWithAccountID:transactionType:error:`、`signData:error:` | `AMSKeybag`/`AMSMescalFairPlay` **已实机 PASS**；`AppInstall*Task` **待 `r25t` 过支付后核验** |
+| **Installd / Persona** | `installd` / `installcoordinationd` | `MIExecutableBundle` / `MIInstallableBundle` / `MICapabilitiesManager` / `MIUserManagement` / `IXApplicationIdentity` | `validateSinfWithError:`、`finalizeInstallationWithError:`、`checkCapabilities:withOptions:error:`、`resolvePersonaWithError:`（已证实 `21H461` 返回 `B` 非 `@`！） | `MIUserManagement`/`IXApplicationIdentity` **已实机 PASS**；`validateSinf`/`finalizeInstallation` **待 `r25t` 下载阶段核验** |
+| **激活与 Keychain** | `mobileactivationd` / `accountsd` / `securityd` | `DeviceType` / `GestaltHlpr` / `GestaltHlprMobileActivation` / `ACDKeychain` / `ACDKeychainManager` / `SecItemAdd` / `SecItemUpdate` / `MGCopyAnswer` | `should_hactivate`、`addItemWithServiceName:...`、`_keychainLock_addItem:...`（`akpu→cku`）；`MGCopyAnswer` 仅 image 0 GOT 重绑定 | **Switch `21H461` 同版已证实可用**，持续核验 `akpu→cku` |
+| **iCloud / GSA / CDP** | `akd` / `cloudd` / `cdpd` / `appleaccountd` | `AKAnisetteProvisioningController` / `AKAppleIDPushHelperService` / `CDPDClientHandler` / `CDPDStateMachine` / `CKDAccountStore` / `CKPersona` | `_shouldProcessPushMessage:withAccount:`（仅屏蔽 `cmd=100`）、`handleCloudDataProtectionStateWithContext:uiProvider:completion:`、`repairCloudDataProtectionStateWithContext:uiProvider:completion:`、`shouldAllowCDPEnrollment`、`primaryAccountWithPersonaIdentifier:`、`personaWithIdentifier:error:` | `AKAnisetteProvisioningController` **已实机 PASS**；`AKAppleIDPushHelperService` / `CDPD*` / `CK*` **待 Stage C 核验** |
+| **APNs 独立推送** | `apsd` | `APSIdentityUtilities` / `APSKeychainClientIdentityProvider` | `albertIdentitySupported`、`_copyClientIdentityFromKeychain:`、`hasUnderlyingIdentityChanged` | **待 Stage C 在 `21H461` DSC/实机核验** |
+| **PassKit / Passd** | `passd` | `PDCloudStoreContainer` / `PDPassCloudStoreContainer` / `PDPassSyncCloudStoreContainer` / `PDApplePayCloudStoreContainer` / `PDFinanceSyncManager` / `PDMerchantTokenMetadataCache` | `_queue_canInitializeContainer`、`setNeedsSync`、`syncIfNeeded`、`sync`、`startRefreshingMetadata` | **待核验**（先确认 `passd` 在 `21H461` 是否随 XNU 白名单注入） |
+| **XNU 内核符号** | `kernel.macho` (`XNU 10063`) | `bsd/kern/kern_proc.c` (`csops_internal`) | `csblob_os_entitlements_get`、`csblob_get_entitlements`、`amfi->OSEntitlements_get_xml`、`csops_copy_token`、`CS_OPS_ENTITLEMENTS_BLOB`、`CS_OPS_TEAMID` | **今晚离线可直接对照 `XNU 10063` 源码核验并合入** |
+
+### 5.4 后续 Stage 路线图（今晚离线准备 → 明早一口气实机验收）
+1. **今晚离线批次（不碰设备、不碰 `_relay/LOCK.json`）**：
+   - **O1（高优）**：核对并把 `csops-entitlements-teamid.patch` 适配进 Y700 `XNU 10063` `bsd/kern/kern_proc.c`（确保 App Store 下载重签后的 App 拥有完整 Keychain Access Groups / TeamID）。
+   - **O2（高优）**：核对 `org.unixnu.anisetted.plist` 的 Jetsam 红线配置（`EnablePressuredExit=false`、`JetsamPriority=100`、`ThrottleInterval=1`），并在 `AppleAuthStoreCompat_diag.mm` 中为 `AppInstallDownloadTask` / `AppInstallInstallTask` / `MIInstallableBundle` 补齐 `21H461` 诊断日志，方便明早 `r25t`（或整合后的 `r25u`）一把看穿从 `buyProduct` → 下载 → 80% 解密重签 → 桌面启动的全链路。
+   - **O3（中优）**：同步 `AppleAuthStore` 48 进程注入清单中的 `passd` / `apsd` / `cdpd` / `cloudd` 映射与 `akd cmd=100` / `cdpd` 钩子检查，为 Stage C（iCloud + APNs）铺好地基。
+2. **明早实机一口气验收（待主线释放刷机权后）**：
+   - 刷入 `r25t-stageb`（或今晚整合 O1+O2 的 `r25u-stageb`）→ App Store 点 **Get** → 验 `AMSPaymentSheetTask perform` 旁路 → 验 `buyProduct` 返回下载 URL + `.sinf` → 验 `installd` 80% 同步解密重签 → 验桌面启动免费 App → 验重签 App Keychain/TeamID 正常。
+3. **后续合入主线策略**：
+   - 将 `y700-fairplay-pager-spike` 全部未提交工具与 `elden_laninstalld` 全套 `:17777` 路由（保留 `goal14-gb6-perf-sprint` 的 `drivers/EldenLanDiag/elden_laninstalld.c` `/dcim` + 增强版 `/app-data` 底座）完整合入 `goal14-gb6-perf-sprint`，确保清理 worktree 时零工具丢失。
+
+## 6. 2026-12-29 上游最新进展与待吸收清单（红魔哥 / `AppleAuthStore` / `AppleKeyStoreState`）
+
+> **排查基准（2026-12-29 20:55 HKT，只读校验远端 GitHub HEAD）**：
+> - `UniXNU/AppleAuthStore`：本地 `research/AppleAuthStore` 停在 `f10880f`（PR `#3`），远端 `main` 已推进至 **`6721554`**（PR `#5–#10`），并新增重磅 Open PR **`#12`**（2026-12-28，作者 `Allenwdk`）。
+> - `GIT-LINCC/nx789j-hakios-ios26`（红魔哥）：本地 `research/nx789j-hakios-ios26` 停在 `2399474`，远端 `main` 已推进至 **`3eb1d04`**（2026-12-28）。
+> - `UniXNU/AppleKeyStoreState`：本地 `research/AppleKeyStoreState` 停在 `6ff4f11`，远端 `main` 已推进至 **`25b0619`**（2026-12-28，PR `#7–#13`）。
+> - **当前执行纪律**：先完成手头 **`r26l-stageb`** 实机抓取 `buyProduct` #1 (`blen=2794`) vs #2 (`blen=2830`, HTTP 500) 差异并打通 Stage B `Get -> Download -> Install -> Launch` 闭环；以下条目按优先级分批吸收，不在单变量排障期混入大改。
+
+### 6.1 `UniXNU/AppleAuthStore` 已合入 `main`（PR `#5` → `#10`，`6721554`）
+
+| ID | 上游 PR / Commit | 核心内容 | 对 Y700 (`21H461`) 价值与动作 | 优先级 |
+| --- | --- | --- | --- | --- |
+| **U29-1** | `AppleAuthStore#5` | 修复 App Store `0x8BADF00D` 卡死、fake media token、Anisette `EPERM` fallback、Fake-IP DNS | 核对 `AppleAuthStoreCompat_diag.mm` 是否已含相关守卫；若 `r26l` 后续遇到商店卡死或代理/DNS 异常直接合入 | **P1（Stage B 必核对）** |
+| **U29-2** | `AppleAuthStore#6` + `#7` (`0331a48`) | 修复 `hook_fp_xpc_create_mach` 主线程自 IPC 死锁；匿名 `NSXPCListener` 改到私有 dead queue 销毁 | 防 App Store / FairPlay XPC 清理期主线程死锁，Stage B 稳定化合入 | **P1** |
+| **U29-3** | `AppleAuthStore#8` (`f3639ac`) | `sapd` 修复 `pthread_once` 返回值、新增 fallback lib 目录、支持从 Apple CDN 拉取 `fp-engines` | 检查咱们 `unixnu-sapd-s2` 的 `pthread_once` 路径，避免偶发初始化竞态 | **P1** |
+| **U29-4** | `AppleAuthStore#9` (`ceacc01`) + `#10` (`6721554`) | `akd` Autobox 环回 socket 用阻塞 `SO_SNDTIMEO`/`SO_RCVTIMEO` 替代 `poll()`；修复 `AKAppleIDServerResourceLoadDelegate` completion block 签名与 GSA webview keys | 提升 Apple ID / GSA WebView 登录稳定性（需按 `21H461` 核对 block 签名） | **P2（Stage B2/C）** |
+
+### 6.2 `UniXNU/AppleAuthStore` Open PR `#12`（2026-12-28，重磅）
+
+- **标题**：`feat: add zero-VM iCloud NAC/APNs, self-2FA, and App Store FairPlay authorization`（20 files，已在 Xiaomi 13 SM8550 iOS 27.0.1 实机通过 Apple ID 登录、App Store 下载启动、APNs 注册与 2FA）。
+
+| ID | 模块 | 核心能力 | 对 Y700 (`21H461`) 价值与动作 | 优先级 |
+| --- | --- | --- | --- | --- |
+| **U29-5** | `anisetted/redwood_fp_enroll.{h,cpp,_assets.h}` | **App Store FairPlay 机器自动授权**（按 DSID 在未 armed 时自动触发一次 auto-enroll） | **高价值**：若 `r26l` 过 `buyProduct` 后进入下载/授权环节或需要脱离手工导 `.cred`，直接评估移植；注意检查与 Y700 4KB/arm64 内核分页器契合度 | **P0（紧盯合并/按需速吸）** |
+| **U29-6** | `apple-auth v0.1.6`（对齐红魔哥 `0bebe78`） | 原生 iOS ADI `platform=3`、Mac profile 自动检测、`/login_code` 自签 2FA 端点 | **高价值**：比当前 `v0.1.3` 原生度更高；若 `r26l` 证实 `buyProduct` #2 HTTP 500 与 ADI/Anisette 形态有关，立即优先升级验证 | **P0/P1** |
+| **U29-7** | `nacd/` (`unixnu-nacd`) + `test_apns_zero_vm_host.cpp` | 零 VM、零 SEP 铸造 NAC 证书与 APNs 身份（运行 pinned macOS 27.0.1 `AppleAccount`/`apsd` slice） | 替代 Stage C 原计划的 macOS VM 手工铸造 `apns_identity.p12`（需确认 Y700 arm64 非 arm64e 兼容性） | **P2（Stage C）** |
+| **U29-8** | `patches/xnu/apple-auth-store-inject.patch` 增量 | 补充 `syncdefaultsd` / `gamed` / `icloudmailagent` 进程名与 `com.apple.*` CSID | Stage C 推进 iCloud / Game Center 时同步补齐 XNU 注入白名单 | **P2（Stage C）** |
+
+### 6.3 红魔哥 `GIT-LINCC/nx789j-hakios-ios26`（2026-12-28 `3eb1d04`）
+
+| ID | Commit | 核心内容 | 对 Y700 (`21H461`) 价值与动作 | 优先级 |
+| --- | --- | --- | --- | --- |
+| **U29-9** | `0bebe78` | 升级 `apple-auth v0.1.6` 原生 iOS ADI + 抑制 SpringBoard 运营商 OTA 激活弹窗 | 与 `U29-6` 联动，纳入 `unixnu-anisetted` 升级计划 | **P1** |
+| **U29-10** | `3f05fa1` | 将 iCloud 身份对齐与 BAA 豁免扩展到全部 sync/CDP 守护进程，收紧 `cdpd` FollowUp 守卫 | Stage C iCloud 联调时对照吸收（注意校验 `21H461` ObjC selector） | **P2（Stage C）** |
+
+### 6.4 `UniXNU/AppleKeyStoreState`（2026-12-28 `25b0619`，PR `#7–#13`）
+
+| ID | PR / Commit | 核心内容 | 对 Y700 (`21H461`) 价值与动作 | 优先级 |
+| --- | --- | --- | --- | --- |
+| **U29-11** | `#7–#9` + `#12` (`1c71b83`) + `#13` (`2405e49`, `25b0619`) | macOS 27.3 软件 keybag (`aks-keybag=1`)、DER SEQUENCE 修复、iOS 26/27 sel 105/57、per-user/BioUnlock/sel 42 与弱符号链接修复 | **暂缓跟进**：上游 `aks-keybag=1` 目前仅在 macOS 27.3 启用且仍在修 `-25308` 锁态问题，iPadOS 保持无密码 `aks-sls=3` 最稳；待 Stage B 端到端通关后再评估是否按需挑拣 sel 57/105/42 | **P3（暂缓）** |
+
+## 7. 2026-12-31 群分享包评审：`fairplay-fix-delivery.zip`（只读，不吸收代码）
+
+> **样本**：`D:\Downloads\fairplay-fix-delivery.zip`，94,216 B，SHA-256 `3f815ec7bb51bf4479de452b6981352757a1ed0eba0fdc5bde099f0af1bc0d06`。
+> **评审方式**：解压至 D 盘临时目录，只读核对 README、脚本、kext 源码、shim 与构建产物；未执行包内任何脚本/二进制，未将任何代码、目标文件或脚本并入 Y700 工作树、镜像或配置。
+> **包适用环境**：Apple Silicon arm64e、macOS 27.3（26C62）/ XNU 25.5.0、预链接内核集合（KC）、Erhai 移植环境；与 Y700（SM8750P / arm64 / iPadOS 17.7.11 `21H461` / XNU 10063）不是同一平台。
+
+### 7.1 包实际内容
+
+| 部分 | 内容 | 性质 |
+| --- | --- | --- |
+| `kernel-fix/hakios/src/HakiosFairPlay.c`、`HakiosFairPlayCore.h` | 上游 `GIT-LINCC/nx789j-hakios-ios26 @ 3eb1d04` 的 `HakiosFairPlay` kext（XNU-12377 arm64e），实现缺页透明解密与 `/dev/hakios_fp` 控制面 | macOS 外部 kext 适配 |
+| `kernel-fix/hakios/{kc_append.py,lib,shim,build}` | 将 kext 静态预链接进 macOS `BOOT.BIN` 内嵌 KC 的构建/链接工具与 arm64e `.o` | 仅适用于该 macOS 预链接 KC 布局 |
+| `scripts/fp-patch-image.sh`、`fp-install-userland.sh`、`fp-register.sh`、`fp-verify.sh`、`files/elden-fairplay-register.sh` | 主机侧生成 `BOOT.BIN`；设备侧安装 `redwood_fpdec`、Root LaunchDaemon、`--kernel-register` 注册 `/Applications/*.app/Wrapper/*.app` | macOS 路径、`elden-ota` 与 macOS launchd 语义 |
+| 凭据/工具 | 包内**不含** `redwood_fpdec` 可执行文件与 FairPlay 凭据；README 要求接收方自备 `*.fpsenr2`（由本机 `fpsd`/`unfairplay` 恢复） | 与 Y700 的 `.cred`/auto-enroll 管线不同 |
+
+### 7.2 与 Y700 FairPlay 支线对照结论
+
+| 维度 | 分享包 | Y700 现有实现 | 判定 |
+| --- | --- | --- | --- |
+| **内核透明解密 pager** | `HakiosFairPlay` XNU-12377 kext，从上游 `3eb1d04` 派生，面向 macOS 外部 kext | `patches/xnu/elden-fairplay/EldenFairPlayCore.h` + `EldenFairPlayKernel.c` 同源，已适配 XNU 10063、4K 页、arm64 非 SEP，并增加 **EFP-C1/C2/C3/G2**（typed entry/raw 分离、live/retired 记账、checked attach、锁外热路径、绑定释放） | **Y700 版本更先进；不替换、不回退** |
+| **镜像/刷写链** | 修改 macOS `BOOT.BIN` 内嵌 KC（`kc_append.py`），经 `elden-ota` 写入 ESP | Y700 使用 `boot_a` AVB 镜像与 `flash_verified_boot.py` 受控刷写；内核为独立 `kernel.macho` + `/dev/unixnu_fp` | **平台不同，无移植入口** |
+| **用户态注册/凭据** | macOS `redwood_fpdec --kernel-register` + `*.fpsenr2` + launchd WatchPaths 扫描 `/Applications/*.app/Wrapper/*.app` | `unixnu-anisetted` 零 VM auto-enroll 写 `/private/var/db/unixnu-auth/fairplay/*.cred`，由 `UnixnuFpdecWatcher` / `elden-fairplayd sync-apps` 注册 `fpdec_y700` | **格式/ABI/流程均不同；不得混用凭据与守护脚本** |
+| **当前 r29 Store 阻塞** | 包内只有文本解密 pager 与注册工具，**没有** `AMSEncodedBuy`、Stage6a/6b、`AMSURLRequestEncoder`、Anisette、Store MD 或购买相关代码 | 当前阻塞在 `AppStore/appstored` 的 Store companion 显式初始化与购买/下载链（r29d 已补 UDP 日志镜像，待实机抓取 `redwood_store` 日志） | **对 `buyProduct`/Store 购买无直接帮助；不改变 r29d 下一步** |
+
+### 7.3 可保留的经验与排雷项
+
+1. **设计理念一致**：保留磁盘上原始加密的 App 二进制、仅在缺页时 RAM 解密、由内核注册表按二进制授权；Y700 已是这一路线，无需再引入一套 macOS kext。
+2. **验收思路可借鉴**：其 `fp-verify.sh` 用「目标进程存活 + 解密页数持续增长 + `err=0`」作为 pager 生效判据，和 Y700 `fpdec_y700`/pager 的验收方向一致；仅在后续回归 pager 时可作对照，不是当前高优项。
+3. **shim 排雷**：包内 `shim/kern/kalloc.h` 的 `Z_WAITOK=0x0000`（旧版误写 `0x0001=Z_NOWAIT` 会导致 >32KB 记录表分配失败 `out_of_memory`）；该注意点仅适用于包内 macOS 外部 kext 构建，**不得把该 shim 或 arm64e `.o` 用于 Y700**。
+4. **结论**：本包是 macOS 预链接 KC 文本解密缺口的成熟修复交付，不是 Y700 Store 授权/购买缺口的新增上游；本次仅入账 SSOT 评审结论，VCS 中不新增该包文件。后续重复遇到此包时直接引用本节，不再重复拆包审计。
