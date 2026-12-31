@@ -56,7 +56,7 @@ GB_VERSION_DELTA = "Android 16 baseline GB 6.7.1 vs iPadOS GB 6.7.2"
 BASELINE_ANDROID = {
     "sc": 3105,
     "mc": 9823,
-    "gpu_vulkan": 24443,
+    "gpu_vulkan": 24439,  # 2026-12-25 screenshot 03-gpu-vulkan-result.png; 2026-12-26 history.db recorded 24443
     "gpu_workloads": {
         "302": 10940,
         "303": 6791,
@@ -84,12 +84,13 @@ COORDS: dict[str, dict[str, Any]] = {
     "landscape": {
         "swipe": ("swipe-landscape", {}),
         "back": (1638, 31457),
-        "cpu": (16520, 16384),
-        "gpu": (18173, 20000),
-        # SplashBoard-measured dead-center of blue "Run CPU/GPU Benchmark" label (x_img=0.094, y_img=0.365)
-        "run": (11963, 29701),
-        # Full-width row center fallback (x_img=0.500, y_img=0.365)
-        "run_alt": (11963, 16384),
+        # Calibrated for 1668x2388 GB6 6.7.2 layout (H37e live coordinates)
+        "cpu": (11471, 16384),
+        "gpu": (12679, 16384),
+        "run": (8356, 16384),
+        "run_cpu": (8356, 16384),
+        "run_gpu": (8960, 16384),
+        "run_alt": (8356, 16384),
         "keepalive": (30000, 16384),
     },
 }
@@ -548,7 +549,8 @@ def run_gb6_mode(
         send_ctrl(ctrl, session, "tap", x=cfg[mode][0], y=cfg[mode][1])
         time.sleep(3.0)
         run_offsets = snapshot_log_offsets(run_dir)
-        send_ctrl(ctrl, session, "tap", x=cfg["run"][0], y=cfg["run"][1])
+        run_xy = cfg.get(f"run_{mode}", cfg["run"])
+        send_ctrl(ctrl, session, "tap", x=run_xy[0], y=run_xy[1])
 
         t1 = time.monotonic()
         last_ka = t1

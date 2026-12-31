@@ -1220,8 +1220,9 @@ done:
         extern volatile uint32_t native_data_persist_state;
         unsigned mg_clean = 0;
         (void)PE_parse_boot_argn("elden-mg-clean", &mg_clean, sizeof(mg_clean));
-        /* G14-UX: Detect elden-model transitions (default <-> ipad8,9 <-> ipad13,4) via /private/var/db/.elden_model_state
-         * and auto-invalidate com.apple.MobileGestalt.plist ONLY on actual state transitions. */
+        /* G14-UX / G15: Detect elden-model + non-default elden-screen-class transitions
+         * via /private/var/db/.elden_model_state and auto-invalidate com.apple.MobileGestalt.plist
+         * ONLY on actual state transitions. */
         char want_model[32] = "default";
         {
             char marg[32] = {};
@@ -1232,6 +1233,19 @@ done:
                     memcpy(want_model, "ipad13,4-v6", 12);
                 }
             }
+            unsigned sc_arg = 1u;
+            (void)PE_parse_boot_argn("elden-screen-class", &sc_arg, sizeof(sc_arg));
+            if (sc_arg > 1u && sc_arg != 11u && sc_arg <= 31u) {
+                size_t mlen = strlen(want_model);
+                snprintf(want_model + mlen, sizeof(want_model) - mlen, ":sc%u", sc_arg);
+            }
+        }
+        {
+            /* G15-B6: Read-only ID_AA64MMFR0_EL1.TGran16 probe (bits [23:20]; 0 = unsupported). */
+            uint64_t mmfr0 = 0;
+            __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+            printf("ELDEN_CPU_MMFR0 raw=0x%llx tgran16=%u\n",
+                (unsigned long long)mmfr0, (unsigned)((mmfr0 >> 20) & 0xfu));
         }
         int model_changed = 0;
         static const char model_state_path[] = "/private/var/db/.elden_model_state";

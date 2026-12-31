@@ -1161,7 +1161,12 @@ static void handle_gpu_diag(int cfd, const char *query) {
         pthread_mutex_unlock(&g_diag_mu);
         return;
     }
-    /* G14-E12: Wrap buffered telemetry lines into Chrome/Perfetto Trace Event JSON. */
+    /* G14-E12 + G15-OBS-01: Emit Perfetto Trace Event JSON with:
+     *   - CB_SPAN ts_us=<u64> dur_us=<u64> tid=<u32> tag=<str> enc=<u32> -> ph:"X"
+     *   - GOV_CTR ts_us=<u64> name=<str> val=<i64>                        -> ph:"C"
+     *   - Live sysctl counter snapshot (swapin_iotier_boost/grants)       -> ph:"C"
+     *   - All other buffered lines                                        -> ph:"i"
+     */
     size_t cap = 131072;
     char *json = (char *)calloc(1, cap);
     size_t pos = 0;
@@ -1170,7 +1175,8 @@ static void handle_gpu_diag(int cfd, const char *query) {
         int first = 1;
         size_t start = 0;
         uint64_t idx = 0;
-        while (start < g_diag_len && pos + 512 < cap) {
+        uint64_t last_ts = 0;
+        while (start < g_diag_len && pos + 1024 < cap) {
             char *nl = (char *)memchr(g_diag_buf + start, '\n', g_diag_len - start);
             size_t end = nl ? (size_t)(nl - g_diag_buf) : g_diag_len;
             size_t len = end - start;
@@ -1179,13 +1185,55 @@ static void handle_gpu_diag(int cfd, const char *query) {
                 if (len >= sizeof(line)) len = sizeof(line) - 1;
                 memcpy(line, g_diag_buf + start, len);
                 line[len] = '\0';
-                json_escape(line, esc, sizeof(esc));
-                append_fmt(json, cap, &pos,
-                    "%s{\"name\":\"gpu_diag\",\"cat\":\"metal\",\"ph\":\"i\",\"ts\":%llu,\"pid\":1,\"tid\":1,\"args\":{\"msg\":\"%s\"}}",
-                    first ? "" : ",", (unsigned long long)(idx++ * 1000ULL), esc);
+                unsigned long long ts_us = 0, dur_us = 0;
+                unsigned tid = 1, enc = 0;
+                char tag[96] = {0};
+                long long cval = 0;
+                if (sscanf(line, "CB_SPAN ts_us=%llu dur_us=%llu tid=%u tag=%95s enc=%u",
+                           &ts_us, &dur_us, &tid, tag, &enc) >= 4) {
+                    json_escape(tag, esc, sizeof(esc));
+                    uint64_t end_ts = (UINT64_MAX - ts_us < dur_us) ? UINT64_MAX : (uint64_t)(ts_us + dur_us);
+                    if (end_ts > last_ts) last_ts = end_ts;
+                    append_fmt(json, cap, &pos,
+                        "%s{\"name\":\"%s\",\"cat\":\"metal_cb\",\"ph\":\"X\",\"ts\":%llu,\"dur\":%llu,\"pid\":1,\"tid\":%u,\"args\":{\"encoder_count\":%u}}",
+                        first ? "" : ",", esc, ts_us, dur_us, tid, enc);
+                } else if (sscanf(line, "GOV_CTR ts_us=%llu name=%95s val=%lld",
+                                  &ts_us, tag, &cval) == 3) {
+                    json_escape(tag, esc, sizeof(esc));
+                    if ((uint64_t)ts_us > last_ts) last_ts = (uint64_t)ts_us;
+                    append_fmt(json, cap, &pos,
+                        "%s{\"name\":\"%s\",\"cat\":\"telemetry\",\"ph\":\"C\",\"ts\":%llu,\"pid\":1,\"tid\":0,\"args\":{\"value\":%lld}}",
+                        first ? "" : ",", esc, ts_us, cval);
+                } else {
+                    json_escape(line, esc, sizeof(esc));
+                    uint64_t cur_ts = idx++ * 1000ULL;
+                    if (cur_ts > last_ts) last_ts = cur_ts;
+                    append_fmt(json, cap, &pos,
+                        "%s{\"name\":\"gpu_diag\",\"cat\":\"metal\",\"ph\":\"i\",\"ts\":%llu,\"pid\":1,\"tid\":1,\"args\":{\"msg\":\"%s\"}}",
+                        first ? "" : ",", (unsigned long long)cur_ts, esc);
+                }
                 first = 0;
             }
             start = nl ? (end + 1) : g_diag_len;
+        }
+        /* Append live zero-overhead counter snapshot for Perfetto completeness. */
+        if (pos + 512 < cap) {
+            int boost = -1;
+            size_t blen = sizeof(boost);
+            if (sysctlbyname("vm.swapin_iotier_boost", &boost, &blen, NULL, 0) == 0 && blen == sizeof(boost)) {
+                append_fmt(json, cap, &pos,
+                    "%s{\"name\":\"vm.swapin_iotier_boost\",\"cat\":\"telemetry\",\"ph\":\"C\",\"ts\":%llu,\"pid\":1,\"tid\":0,\"args\":{\"value\":%d}}",
+                    first ? "" : ",", (unsigned long long)last_ts, boost);
+                first = 0;
+            }
+            uint64_t grants = 0;
+            size_t glen = sizeof(grants);
+            if (sysctlbyname("vm.swapin_iotier_grants", &grants, &glen, NULL, 0) == 0 && glen == sizeof(grants)) {
+                append_fmt(json, cap, &pos,
+                    "%s{\"name\":\"vm.swapin_iotier_grants\",\"cat\":\"telemetry\",\"ph\":\"C\",\"ts\":%llu,\"pid\":1,\"tid\":0,\"args\":{\"value\":%llu}}",
+                    first ? "" : ",", (unsigned long long)last_ts, (unsigned long long)grants);
+                first = 0;
+            }
         }
         append_fmt(json, cap, &pos, "]}\n");
     }
