@@ -279,3 +279,28 @@
   - **FairPlay 诊断与审计**：`userland/laninstalld/elden_laninstalld.c` 补齐脱敏 `ELDEN_LANINSTALLD native_sync_fail` 日志与 `/sync` `fails=[...]` 列表（零敏感凭据），在 CiscoMac 重编签名 `elden-laninstalld-h39c-game-arm64`（`159,472 B`，`CDHash=4ef7482880f20d556d9f0f1a90883e5095d491e4`）；确认 `AppleAuthStoreCompat_r29b.mm` 已含 PR `#6/#7/#9/#10`，`unixnu-sapd-s2-ios17-arm64-4k` 仍缺 PR `#8` (`once_lr_stack`/`fallback_lib_dir`，因 CiscoMac `/private/tmp/aas-y700` unicorn 缓存已清理待后续重建)。
   - **诚实保留项（未盲改）**：① **Dock 误回主页**：确认 `h39c` `NativeHidInput.late.o` 含 `PoseHook`/`PressureHook` 笔倾角逻辑，缺 `In Range (0x32)`、物理尺寸 (`190×118 mm`) 与 `ScanTime (0x56)`，且其重编脚本 `NativeHidInputPen80B.py` 在 `antigravity_work/wave38-patches/01-apple-pencil-mode/` 缺失，未强行替换以保笔功能；② **横屏黑边**：`sc=14`/`subtype=2732` 与 `sc=11`/`subtype=2388` 此前均出现 `smoba` 居中黑边，待明天在 v5 后做单变量 A/B。
 
+### 8.3 2027-01-01 明日优化大清单（基于 v4 王者实战 722 秒全量遥测）
+
+- **补充实测基线（`run1` 2.15 MB + `run2` 持续抓取中 + `:17777` `/proc` `/crashes` `/net-diag` `smoba.cpu_resource`）**：
+  - **功耗与温升（`n=209` 局内样本，`cycles=336..596`）**：电池净放电均 `8.45 W`（`fg1=-1072 mA`, `fg2=-889 mA`）+ USB 输入均 `2.77 W` = **整机均 `11.22 W`（`p50=11.13 W`、`p95=12.27 W`、`max=13.54 W`；`run2` 后段均 `12.29 W`）**；电池温度 `24.50°C → 40.10°C`（全程 `+0.58°C/min`，近 5 分钟稳态 `+0.28°C/min`，按线性外推距 `45.0°C` 硬墙约 `17.2 min`）。
+  - **帧率与 DPU（`n=132`，`t=979..1701 s`）**：`flip=22528..65792` → **实测仅 `60.0 fps`**（`latch_us` `p50=4503 µs` / `p95=5732 µs` / `max=6016 µs`，`fb_max=0`，`rel_max=8`），而面板跑在 `165 Hz`（2.75× 冗余刷新）。
+  - **关键反转证据 — `smoba` 本身只用 `0.51` 个核**：拉回的 `smoba.cpu_resource-2027-01-01-010456.ips` 显示 `pid 315` 在 `176 s` 内仅耗 **`90 s` CPU（均值 51% = `0.51` 核）**，而同期 `ELDEN_CPU_GOV` 录得 **`core0..7` 全核均值 `43.5%–69.2%`、`p95=100%`**（`tc_max=71°C`，`lv=(5,3)` 占 `77/115`，`k1=1689 MHz` 占 `114/115`）——证明 `11.2–12.3 W` 大头来自**内核/驱动高频轮询唤醒 + GPU/DDR/165 Hz 显示轨常醒 + 持续触控底频钉死**，而非游戏本体 CPU 计算。
+  - **高频唤醒源量化（`dt=722 s`）**：
+    - **Touch**：`frames/s = 575.4`（SPI DMA 持续 `poll-ms=1` 轮询！）、`reports/s = 93.9`、`edge=1,876,73,0`。
+    - **Wi-Fi**：`rounds/s = 253.0`、`irq/s = 83.3`、**`sw_wakes/s = 189.7`**（软件唤醒是硬中断的 2.3×），`sw_lost=0`，`error=0`（`0` 断连）。
+  - **后台守护进程与异常噪声（`/proc` 340 进程 + `/crashes` 37 份）**：`ExcUserFault_apsd` **`19` 次**、`ExcUserFault_siriactionsd` **`5` 次**、`ExcUserFault_imagent` **`2` 次**（均 `EXC_GUARD / LIBXPC XPC_EXIT_REASON_FAULT`），以及 `SiriSearchFeedback` `7` 份；同时确认 `net-diag` `en0` 默认路由 `0x40010803` 正常，`/stageb-diag` `anisetted` HTTP 200。
+
+| 优先级 | 编号 | 优化项 | 预期收益 / 验收目标 | 状态 |
+| --- | --- | --- | --- | --- |
+| **P0** | **T-01** | 刷测 **v5（`1fbe4a0`）**：`elden-touch-burst-ms=180` + `domain.gpu` 底频 `1.15/1.40 GHz` + `elden-dpu-hz=120` + `elden-gpu-max-opp=8` + `gpu-dcvs-active-min=3` | 与 v4 同局 A/B：验证整机功耗从 `11.2–12.3 W` 明显回落、`lv=(5,3)` 钉死解除、温度上升放缓且触控依旧跟手 | **已编好待刷** |
+| **P0** | **T-02** | **Touch 轮询降频**：实测 `575.4 frames/s` 持续占核；在不改动 SHA 锁定 `TouchSource.py`/`Runtime.cpp` 前提下评估基于 `elden-touch-latch=1` 中断门控或退避，目标仅在有触摸/IRQ 时高频采样 | 消除无手/稳态 575 Hz 空转 SPI 唤醒，压低整机功耗与 `b8` 噪声 | 待查（明日） |
+| **P0** | **T-03** | **Wi-Fi 软件唤醒治理**：排查 `sw_wakes/s=189.7`（vs `irq/s=83.3`），在保持 `elden-wifi-aspm=0` 与 `0` 断连前提下收紧无效周期唤醒 | 降低 Wi-Fi 线程唤醒功耗，同时保持低延迟不丢包 | 待查（明日） |
+| **P0** | **T-04** | **GPU 局内实时遥测 + `120 fps` 解锁排查**：给 `EldenGpu` 加 5 s 周期性精简 `ELDEN_GPU_STAT opp/busy/clk`（当前局内 `0` 条 GPU 日志）；排查为何 `smoba` 锁定 `60.0 fps`（vs `elden-dpu-hz=120`）以及是否因 Metal 呈现/VSync/游戏内画质设置导致 | 实测 Adreno 830 功耗占比，朝 Android `~3–5 W @ 120 fps` 靠拢 | 待查（明日） |
+| **P0** | **T-05** | **Dock 一滑出误回主页（横竖屏同现）**：定位或重建含 `PoseHook`/`PressureHook` 的 `NativeHidInput` 源码，补齐 `In Range (0x32)`、物理尺寸 (`190×118 mm`) 与 `ScanTime (0x56)` 后单变量验证 | 轻滑出 Dock 不误跳回桌面，且保留 Apple Pencil 倾角/压感 | 待查（明日） |
+| **P0** | **T-06** | **横屏左右黑边（王者 / GB6）**：在 v5 后做单变量 A/B（`elden-subtype` / `compatible-app-variant` / `DeviceCornerRadius` / `thin-bezel` 与 `UIRequiresFullScreen`），避免破坏台前调度 | 横屏铺满 `3040×1904` 无左右黑边 | 待查（明日） |
+| **P1** | **T-07** | **FairPlay `native_sync fail=2` 闭环**：直接从 v5 启动日志 `ELDEN_LANINSTALLD native_sync_fail` 与 `/sync` `fails=[...]` 定位失败项并修复（零敏感泄漏） | `native_sync` 0 误报失败 | v5 已埋点待测 |
+| **P1** | **T-08** | **FairPlay `sapd` PR `#8`（`once_lr_stack`/`fallback_lib_dir`）**：在 CiscoMac 重建 unicorn 缓存，重编 `unixnu-sapd`（4K arm64 签名并同步 CDHash） | 消除 `pthread_once` 返回值竞态，稳固 Stage B | 待重建（明日） |
+| **P1** | **T-09** | **采样 `run1`/`run2` 与 `/proc` 核查 `b8` 10ms tick 量化误差 + `100%` 尖峰归属**；必要时给 `elden-laninstalld` `/proc` 增加每进程 CPU 时间（`proc_pidinfo` `PROC_PIDTASKINFO`），定位除 `smoba` (`0.51` 核) 外的后台大户 | 一眼看清 Top CPU 消耗进程，不再盲猜 | 待做（明日） |
+| **P2** | **T-10** | **后台 `EXC_GUARD / LIBXPC` 崩溃循环治理**：定位 `apsd`（19×）、`siriactionsd`（5×）、`imagent`（2×）重复 fault 原因，减少无效重启与唤醒消耗 | 消除后台周期性 fault 风暴与额外功耗 | 待查（明日） |
+| **P2** | **T-11** | **后台常驻内存/功耗裁剪**：`/proc` 显示 `340` 个进程（含 `Books`/`VoiceMemos`/`FindMy`/`Freeform`/`homeenergyd`/`backupd` 等），评估无害停用策略与 `smoba` 期间 `WebKit` 挂起 | 降低后台待机与游戏期内存/功耗底噪 | 待评估 |
+
