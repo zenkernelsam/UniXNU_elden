@@ -695,8 +695,8 @@ void test_phase2_prime_smooth_thermal_ladder() {
     assert(elden_cpufreq::silverSmoothThermalCap(84999, &sSt, 1000ULL, &sStepMs, 240ULL) == 0u && sSt == 0u);
     assert(elden_cpufreq::silverSmoothThermalCap(85000, &sSt, 1020ULL, &sStepMs, 240ULL) == 3321600u && sSt == 1u);
     assert(elden_cpufreq::silverSmoothThermalCap(89000, &sSt, 1040ULL, &sStepMs, 240ULL) == 3072000u && sSt == 2u);
-    assert(elden_cpufreq::silverSmoothThermalCap(102000, &sSt, 1060ULL, &sStepMs, 240ULL) == 1200000u && sSt == 5u);
-    assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1200ULL, &sStepMs, 240ULL) == 1200000u && sSt == 5u);
+    assert(elden_cpufreq::silverSmoothThermalCap(102000, &sSt, 1060ULL, &sStepMs, 240ULL) == 1152000u && sSt == 5u);
+    assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1200ULL, &sStepMs, 240ULL) == 1152000u && sSt == 5u);
     assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1300ULL, &sStepMs, 240ULL) == 2227200u && sSt == 4u);
     printf("PASS Phase2 prime/silver smooth thermal ladders + asymmetric 240ms dwell\n");
 }
@@ -941,9 +941,9 @@ static void test_goal142_perf_policies() {
 
     // 6. Baldur PSCI C4 single-core retention (0xC0 mask, power_state=4, fail-closed, 50ms cap).
     EldenC4State c4 = {};
-    assert(!elden_c4_prepare(&c4, 0x10000, -1, 19200000ULL, 0xC0U, true, true, true, false));
+    assert(!elden_c4_prepare(&c4, 0x10000, -1, 19200000ULL, 0xFFU, true, true, true, false));
     assert(elden_c4_prepare(&c4, 0x10001, 0, 19200000ULL, 0xC0U, true, true, true, false));
-    assert(ELDEN_PSCI_C4_POWER_STATE == 4ULL && ELDEN_C4_DEFAULT_MASK == 0xC0U);
+    assert(ELDEN_PSCI_C4_POWER_STATE == 4ULL && ELDEN_C4_DEFAULT_MASK == 0xFFU);
     assert(!elden_c4_can_enter(&c4, 0U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 500000ULL));
     assert(elden_c4_can_enter(&c4, 6U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 20000ULL));
     assert(!elden_c4_can_enter(&c4, 6U, false, 1ULL, 0x80ULL, 1ULL, 0xF0ULL, 1023ULL, 100ULL, 1000ULL));

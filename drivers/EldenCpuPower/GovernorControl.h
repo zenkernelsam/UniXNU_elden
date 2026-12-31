@@ -17,6 +17,12 @@ struct Input {
     uint32_t screenState;
     uint32_t thermalCapKhz[2]; /* G14-GB2/M6: 0 = uncapped, else live TSENS passive ceiling in kHz */
     cpufreq::CpuWindow cpu[8];
+    uint32_t gpuBusy = 0;      /* Sprint 16B: live GPU submission/busy sequence counter */
+    uint32_t heat = 0;         /* Sprint 16B: kGpuHeat* flags */
+    uint32_t keyEvents = 0;    /* Sprint 16B: physical key event sequence */
+    uint32_t launchProcs = 0;  /* Sprint 16B: app/extension exec sequence */
+    uint32_t launchAsks = 0;   /* Sprint 16B: explicit launch boost request sequence */
+    uint32_t launchScreen = 0; /* Sprint 16B: launch screen state */
 };
 struct Control {
     scmi::Perf perf;
@@ -70,21 +76,21 @@ static inline ThermalProfile thermalProfileFor(uint32_t id) {
          * preventing HW LMh. Daily merge to main uses ThermalProfile 1 (90/105/45 C). */
         return ThermalProfile{
             2u, {98000, 102000, 105000, 108000}, 3000, 45000,
-            {{0u, 3321600u, 3321600u, 2918400u, 1200000u},
+            {{0u, 3321600u, 3321600u, 2918400u, 1152000u},
              {0u, 4089600u, 4089600u, 3513600u, 1401600u}}
         };
     }
     if (id == 1u) {
         return ThermalProfile{
             1u, {90000, 95000, 100000, 105000}, 3000, 45000,
-            {{0u, 3321600u, 2745600u, 2000000u, 1200000u},
+            {{0u, 3321600u, 2745600u, 1996800u, 1152000u},
              {0u, 3801600u, 3513600u, 2649600u, 1401600u}}
         };
     }
     return ThermalProfile{
         0u, {85000, 90000, 95000, 102000}, 3000, 45000,
-        {{0u, 3072000u, 2745600u, 2000000u, 1200000u},
-         {0u, 3532800u, 3072000u, 2400000u, 1500000u}}
+        {{0u, 3072000u, 2745600u, 1996800u, 1152000u},
+         {0u, 3513600u, 3072000u, 2246400u, 1401600u}}
     };
 }
 static inline uint32_t profileThermalCap(const ThermalProfile &p, unsigned d, int32_t domMc, uint8_t *ioStage) {
@@ -190,7 +196,7 @@ static inline uint32_t silverSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
                                               uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
                                               uint64_t upDwellMs=0ULL){
     static const uint32_t kSilverSmoothCap[6]={
-        0u, 3321600u, 3072000u, 2745600u, 2227200u, 1200000u
+        0u, 3321600u, 3072000u, 2745600u, 2227200u, 1152000u
     };
     const uint8_t cur=ioStage?*ioStage:0u;
     const int32_t t1=(cur>=1u)?82000:85000;
@@ -389,12 +395,17 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         c->requested[d]=c->original[d];
     }
     cpufreq::governorInit(&c->governor,c->perf,0,c->original,io.hz,now(c));
-    c->governor.launchMs=0; // No invented app-exec, GPU or screen-state input.
+    /* Sprint 16B C2: Tighten touch boost to 110 ms and enable 250 ms launch boost for real launch inputs. */
+    c->governor.touchMs=110;
+    c->governor.launchMs=250;
     c->governor.screenPolicy=cfg.screenPolicy;
     for(unsigned d=0;d<2;++d){
         cpufreq::Domain &domain=c->governor.domain[d];unsigned cap=c->ceiling[d];
         domain.top=cap;domain.count=cap+1;
-        domain.floor=cpufreq::clip(domain.floor,cap);domain.touch=cpufreq::clip(domain.touch,cap);
+        /* Sprint 16B C1: Lower idle floor from kDefaultFloor=3 (960/1689.6 MHz) to Stock Android 16 floor
+         * (Silver OPP 1 = 556.8 MHz, Prime OPP 0 = 1017.6 MHz). */
+        domain.floor=cpufreq::clip(d==0u?1u:0u,cap);
+        domain.touch=cpufreq::clip(domain.touch,cap);
         domain.gpu=cpufreq::clip(domain.gpu,cap);domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
         if(c->perfMode){
@@ -593,7 +604,9 @@ static inline void step(Control *c,const Input &input){
         }
     }
     uint32_t target[2]={};
-    cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,0,0,target,cpufreq::ScreenInput{input.screenState,0});
+    cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,input.gpuBusy,input.heat,target,
+                          cpufreq::ScreenInput{input.screenState,input.keyEvents},
+                          cpufreq::LaunchInput{input.launchProcs,input.launchAsks,input.launchScreen});
     if(c->perfMode&&!c->governor.lowered){
         const uint64_t holdTicks=cpufreq::ticks(c->perf.channel.io.hz,80);
         for(unsigned d=0;d<2;++d){

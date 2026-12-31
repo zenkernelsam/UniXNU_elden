@@ -763,6 +763,7 @@ static void worker(void *,wait_result_t){
 extern "C" int elden_touch_hid_ready(void){
     return __atomic_load_n(&activeTouch,__ATOMIC_ACQUIRE)&&__atomic_load_n(&touchReady,__ATOMIC_ACQUIRE);
 }
+extern "C" void elden_cpu_governor_wake_touch(void) __attribute__((weak_import));
 extern "C" int elden_touch_hid_publish(const struct elden_nvt_frame *frame){
     if(!frame||frame->count>10)return -1001;
     if(!sinkLock)return -1002;
@@ -795,6 +796,7 @@ extern "C" int elden_touch_hid_publish(const struct elden_nvt_frame *frame){
     for(unsigned i=0;i<frame->count;++i){native_touch_ids[i]=frame->contacts[i].id+idBase;native_touch_xs[i]=frame->contacts[i].x;native_touch_ys[i]=frame->contacts[i].y;}
     native_touch_count=frame->count;__atomic_add_fetch(&native_touch_seq,1u,__ATOMIC_RELEASE);
     IOLockUnlock(sinkLock);
+    if(elden_cpu_governor_wake_touch)elden_cpu_governor_wake_touch();
     fn(context);object->release();return 0;
 }
 // One explicitly gated UI diagnostic per boot, replaying the owner's recorded

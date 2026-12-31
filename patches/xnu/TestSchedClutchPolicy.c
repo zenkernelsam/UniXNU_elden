@@ -12,7 +12,9 @@ int main(void) {
     assert(elden_sched_clutch_capped_load(64u, ELDEN_SM8750_CPU_COUNT) == 16u);
     /* Fallback when cpu_count == 0 -> cap = 2 */
     assert(elden_sched_clutch_capped_load(10u, 0u) == 2u);
-    /* Critical interactivity floors */
+    /* Critical interactivity floors (aligned with XNU TH_BUCKET_* / EldenBaldurEdge.h) */
+    assert(EldenBucketFixpri == 0 && EldenBucketFG == 1 && EldenBucketIN == 2 &&
+           EldenBucketDF == 3 && EldenBucketUT == 4 && EldenBucketBG == 5);
     assert(elden_sched_clutch_apply_critical_floor(EldenBucketFG, true, 3u) == 12u);
     assert(elden_sched_clutch_apply_critical_floor(EldenBucketIN, true, 3u) == 10u);
     assert(elden_sched_clutch_apply_critical_floor(EldenBucketDF, true, 3u) == 8u);

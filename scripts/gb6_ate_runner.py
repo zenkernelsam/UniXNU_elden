@@ -91,7 +91,8 @@ LAYOUT_COORDS: dict[str, dict[str, dict[str, Any]]] = {
             "gpu": (12679, 16384),
             "run": (8356, 16384),
             "run_cpu": (8356, 16384),
-            "run_gpu": (8960, 16384),
+            # Verified in h37e/full165-gpu2 (x=16712/2=8356): GPU description wraps to fewer lines in landscape.
+            "run_gpu": (8356, 16384),
             "run_alt": (8356, 22000),
             "keepalive": (30000, 16384),
         },
@@ -595,10 +596,24 @@ def run_gb6_mode(
             log(f"LAUNCH_AUTO {ori} st={st} {body.decode('utf-8', 'replace').strip()}")
         time.sleep(7.0)
         if reset_to_home and "back" in cfg:
-            bk = orient_xy(cfg["back"], oc)
-            log(f"RESET_TO_HOME {mode}/{ori} tapping back {bk}")
-            send_ctrl(ctrl, session, "tap", x=bk[0], y=bk[1])
-            time.sleep(1.5)
+            # GB6 after CPU/GPU sits 2 nav levels deep (Home -> Bench -> Results).
+            # In landscape with :sc14, GB6 may be full-screen, 4:3 letterboxed (~8% bar), or portrait-in-landscape (~28% bar).
+            if ori == "landscape" and layout == "sc14_2732":
+                bks = [
+                    orient_xy((1450, 31200), oc),
+                    orient_xy((1450, 29000), oc),
+                    orient_xy((1450, 22200), oc),
+                    orient_xy((1450, 22200), oc),
+                    orient_xy((1450, 31200), oc),
+                    orient_xy((1450, 29000), oc),
+                ]
+            else:
+                bks = [orient_xy(cfg["back"], oc), orient_xy(cfg["back"], oc)]
+            log(f"RESET_TO_HOME {mode}/{ori} tapping back sequence: {bks}")
+            for bx, by in bks:
+                send_ctrl(ctrl, session, "tap", x=bx, y=by)
+                time.sleep(1.0)
+            time.sleep(0.5)
         tab_xy = orient_xy(cfg[mode], oc)
         send_ctrl(ctrl, session, "tap", x=tab_xy[0], y=tab_xy[1])
         time.sleep(3.0)
@@ -617,15 +632,27 @@ def run_gb6_mode(
             time.sleep(10.0)
             el = time.monotonic() - t1
             if time.monotonic() - last_ka >= 45.0:
-                send_ctrl(ctrl, session, "tap", x=cfg["keepalive"][0], y=cfg["keepalive"][1])
+                ka_xy = orient_xy(cfg["keepalive"], oc)
+                send_ctrl(ctrl, session, "tap", x=ka_xy[0], y=ka_xy[1])
                 last_ka = time.monotonic()
             # SplashBoard-calibrated retry: only tap full row center if NO new high CPU load since Run tap
             if mode == "cpu" and not retried_alt and el >= 25.0:
                 if not has_high_cpu_load(run_dir, run_offsets):
-                    log(f"RETRY_ALT el={int(el)}s no high CPU load -> tapping row center {cfg['run_alt']}")
-                    send_ctrl(ctrl, session, "tap", x=cfg["run_alt"][0], y=cfg["run_alt"][1])
+                    alt_xy = orient_xy(cfg["run_alt"], oc)
+                    log(f"RETRY_ALT el={int(el)}s no high CPU load -> tapping row center {alt_xy}")
+                    send_ctrl(ctrl, session, "tap", x=alt_xy[0], y=alt_xy[1])
                 else:
                     log(f"RUN_ACTIVE el={int(el)}s high CPU load confirmed; skipping RETRY_ALT")
+                retried_alt = True
+            if mode == "gpu" and not retried_alt and el >= 35.0:
+                cur_m = get_hist_meta(ip) or {}
+                if cur_m == pre_meta and not has_high_cpu_load(run_dir, run_offsets):
+                    fb_xy = orient_xy((8960, 16384) if ori == "landscape" and layout == "sc14_2732" else cfg["run_alt"], oc)
+                    log(f"GPU_RETRY el={int(el)}s no GPU activity -> re-tapping {run_xy} then fallback {fb_xy}")
+                    send_ctrl(ctrl, session, "tap", x=run_xy[0], y=run_xy[1])
+                    time.sleep(2.0)
+                    if not has_high_cpu_load(run_dir, run_offsets):
+                        send_ctrl(ctrl, session, "tap", x=fb_xy[0], y=fb_xy[1])
                 retried_alt = True
             if el < min_wait:
                 if time.monotonic() - last_ping >= 15.0:
@@ -676,6 +703,7 @@ def pull_diagnostics_and_safari_smoke(ip: str, run_dir: pathlib.Path, pull_gpu_d
     endpoints = [
         ("health.json", f"http://{ip}:17777/health"),
         ("diag.json", f"http://{ip}:17777/diag"),
+        ("ux-diag.json", f"http://{ip}:17777/ux-diag"),
         ("net-diag.json", f"http://{ip}:17777/net-diag"),
         ("crashes.json", f"http://{ip}:17777/crashes"),
     ]
@@ -766,6 +794,7 @@ def main() -> int:
     ap.add_argument("--gpu-timeout", type=float, default=170.0)
     ap.add_argument("--cpu-timeout", type=float, default=400.0)
     ap.add_argument("--pull-gpu-diag", action="store_true", help="Also pull /gpu-diag & /gpu-diag?format=perfetto")
+    ap.add_argument("--gpu-first", action="store_true", help="In --mode both, run GPU before CPU so GPU starts from fresh Home")
     ap.add_argument("--layout", choices=["auto", "sc14_2732", "1668x2388"], default="auto", help="GB6 UI coordinate layout profile")
     ap.add_argument("--no-restore", action="store_true", help="Skip automatic Stock green-lock restore (debug only)")
     ap.add_argument("--dry-run", action="store_true", help="Validate args/manifest and print plan without touching device")
@@ -914,7 +943,7 @@ def main() -> int:
                 layout = detect_layout(run_dir, args.layout)
                 log(f"LAYOUT selected={layout} (requested={args.layout})")
                 order = ["landscape", "portrait"] if ori0 == "landscape" else ["portrait", "landscape"]
-                modes_to_run = ["cpu", "gpu"] if args.mode == "both" else [args.mode]
+                modes_to_run = (["gpu", "cpu"] if args.gpu_first else ["cpu", "gpu"]) if args.mode == "both" else [args.mode]
                 all_ok = True
                 bench_docs: dict[str, Any] = {}
                 for m in modes_to_run:

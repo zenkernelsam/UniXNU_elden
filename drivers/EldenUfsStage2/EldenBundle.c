@@ -76,16 +76,19 @@ int elden_bundle_verify(const struct elden_bundle *bundle,const void *buffer,siz
 int elden_bundle_load(const struct elden_bundle_reader *r,uint64_t partition_bytes,
                       int previous,struct elden_bundle *selected,void **buffer)
 {
-    uint8_t header[4096];struct elden_bundle bundle[2];int valid[2];
+    uint8_t *header=NULL;struct elden_bundle bundle[2];int valid[2];
     if(!r||!r->read||!r->allocate||!r->free||!selected||!buffer||(previous!=0&&previous!=1))
         return ELDEN_BUNDLE_ARGUMENT;
     *buffer=NULL;memset(selected,0,sizeof(*selected));
     uint64_t span=(partition_bytes/2)&~(ELDEN_SLOT_DATA_OFFSET-1);
     if(span<64*ELDEN_SLOT_DATA_OFFSET)return ELDEN_BUNDLE_NOT_FOUND;
+    header=(uint8_t *)r->allocate(r->context,4096);
+    if(!header)return ELDEN_BUNDLE_MEMORY;
     for(unsigned i=0;i<2;++i){
-        if(r->read(r->context,i*span,sizeof(header),header))return ELDEN_BUNDLE_IO;
+        if(r->read(r->context,i*span,4096,header)){r->free(r->context,header);return ELDEN_BUNDLE_IO;}
         valid[i]=elden_bundle_header(header,partition_bytes,i,&bundle[i])==0;
     }
+    r->free(r->context,header);header=NULL;
     if(!valid[0]&&!valid[1])return ELDEN_BUNDLE_NOT_FOUND;
     unsigned newest=valid[0]?0:1;
     if(valid[0]&&valid[1]){

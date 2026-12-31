@@ -4,7 +4,8 @@
  * Hard redlines:
  *   - Must verify PSCI_VERSION >= 1.0 and PSCI_FEATURES(0xc4000001) >= 0 first.
  *   - Strictly power_state=4ULL (single-core retention). NEVER CL5 / SS3 / cluster off.
- *   - Default mask 0xC0U (Prime CPU 6..7 only). Fail-closed permanently on any error.
+ *   - Default mask 0xFFU (all 8 cores single-core retention; matches active libArmCpu.a kModeCore).
+ *     Fail-closed permanently on any error.
  *   - Screen-off spindump sync cap: 50 ms max hold so sleep/quiesce never panics. */
 #ifndef ELDEN_C4_RETENTION_H
 #define ELDEN_C4_RETENTION_H
@@ -20,7 +21,7 @@ extern "C" {
 #define ELDEN_PSCI_FEATURES_FN      0x8400000AU
 #define ELDEN_PSCI_CPU_SUSPEND_FN   0xC4000001ULL
 #define ELDEN_PSCI_C4_POWER_STATE   4ULL        /* Single-core retention ONLY */
-#define ELDEN_C4_DEFAULT_MASK       0xC0U       /* Prime CPU 6..7 */
+#define ELDEN_C4_DEFAULT_MASK       0xFFU       /* All 8 cores (Silver 0..5 + Prime 6..7) */
 #define ELDEN_C4_MIN_RES_SILVER_US  560ULL
 #define ELDEN_C4_MIN_RES_PRIME_US   686ULL
 #define ELDEN_C4_SPINDUMP_CAP_MS    50ULL

@@ -1,0 +1,20 @@
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -345,12 +345,18 @@
+ 			return ENOMEM;
+ 		}
+ 		auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			kfree_data(bufptr, bufsize);
++			vnode_put(lvp);
++			return ENOMEM;
++		}
+ 		uio_addiov(auio, (uintptr_t)bufptr, bufsize);
+ 		uio_setoffset(auio, uio_offset(uio));
+ 		error = VNOP_READDIR(lvp, auio, ap->a_flags, ap->a_eofflag, ap->a_numdirent, ap->a_context);
+ 		vnode_put(lvp);
+ 		if (error != 0) {
++			uio_free(auio);
++			kfree_data(bufptr, bufsize);
+ 			goto lb_end;
+ 		}

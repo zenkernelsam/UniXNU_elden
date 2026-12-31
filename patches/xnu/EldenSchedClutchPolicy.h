@@ -22,12 +22,14 @@ extern "C" {
 #define ELDEN_CLUTCH_CRITICAL_FLOOR_IN      10U
 #define ELDEN_CLUTCH_CRITICAL_FLOOR_DF      8U
 
+/* Aligned with 21H461 XNU TH_BUCKET_* and EldenBaldurEdge.h (single source of truth). */
 typedef enum {
-    EldenBucketFG = 0,
-    EldenBucketIN = 1,
-    EldenBucketDF = 2,
-    EldenBucketUT = 3,
-    EldenBucketBG = 4,
+    EldenBucketFixpri = 0,
+    EldenBucketFG = 1,
+    EldenBucketIN = 2,
+    EldenBucketDF = 3,
+    EldenBucketUT = 4,
+    EldenBucketBG = 5,
 } EldenClutchBucket;
 
 /*

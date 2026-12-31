@@ -28,6 +28,7 @@
 #include <kern/task.h>
 struct proc;
 typedef struct proc *proc_t;
+extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
 extern "C" void *get_bsdtask_info(task_t);
 extern "C" int csproc_get_platform_binary(proc_t);
 extern "C" int proc_pid(proc_t);
@@ -252,7 +253,8 @@ static void worker(void *,wait_result_t){
     while(!rc&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
         if(!process(c))break;
         bool work=elden_broker_work(&c->broker)!=0||__atomic_load_n(&c->actuator,__ATOMIC_ACQUIRE)!=nullptr;
-        IOSleep(work?1:10);
+        const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
+        IOSleep(work?1:(screenOff?250:10));
     }
     IOLockLock(c->lock);__atomic_store_n(&c->phase,3u,__ATOMIC_RELEASE);IOLockUnlock(c->lock);
     int stopped=stop(c);

@@ -1681,7 +1681,9 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
 }
 void inventory(Client *c,const Header &h) {
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[4]={};
+  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}
+  uint8_t *b=static_cast<uint8_t *>(IOMalloc(4096));if(!b){delete p;status(c,h,kNoMemory);return;}
+  int entries[4]={};
   const bool ready=piano_video_native_ready();
   // A narrow HEVC entry makes WebKit reject 2160p at its codec probe.
   const bool wideHevc=wideHevcForDecode();
@@ -1697,7 +1699,7 @@ void inventory(Client *c,const Header &h) {
   if(h.type==cc("decs")&&ready&&(mask&1u))entries[n++]=stubInventoryEntry(*p,cc("vp09"));
   if(h.type==cc("decs")&&ready&&(mask&2u))entries[n++]=stubInventoryEntry(*p,cc("av01"));
   const int list=p->array(entries,n);
-  Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+  Writer w(b,4096);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);IOFree(b,4096);delete p;
   if(!frameLogging())return;
   IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d) avc-level %u\n",offerHevc?" hvc1":"",unsigned(ready),c->pid,
     pianovideo::codec::avcMaxLevel(wideAvcFor(c)));
@@ -1711,14 +1713,15 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
     paramS32(m,n,cc(",ver"),version)&&version==6&&piano_video_native_ready()&&
     (uint32_t(codec)!=cc("hvc1") || c->identity.offersHevc(wideHevc));
   if(!supported){status(c,h,kUnsupported);return;}
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
+  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}
+  uint8_t *b=static_cast<uint8_t *>(IOMalloc(2048));if(!b){delete p;status(c,h,kNoMemory);return;}
   const uint32_t fourcc=uint32_t(codec);
   const bool stub=(fourcc==cc("av01")&&!av1NativeOn())||(fourcc==cc("vp09")&&!vp9NativeOn());   // piano-video-codecs: the stub lane's fourccs
   const bool hevc=fourcc==cc("hvc1");
   const bool wide=fourcc==cc("avc1")?wideAvcFor(c):wideHevc;
   const bool hevcL61=hevcL61Enabled();
-  const int root=stub?stubCapabilities(*p):fourcc==cc("vp09")?vp9Capabilities(*p):fourcc==cc("av01")?av1Capabilities(*p):contract::capabilities(*p,hevc,wide,hevcL61);Writer w(b,sizeof b);
-  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
+  const int root=stub?stubCapabilities(*p):fourcc==cc("vp09")?vp9Capabilities(*p):fourcc==cc("av01")?av1Capabilities(*p):contract::capabilities(*p,hevc,wide,hevcL61);Writer w(b,2048);
+  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);IOFree(b,2048);delete p;
   if(!frameLogging())return;
   if(fourcc==cc("vp09")&&!stub){IOLog("vid-vp9: dcap codec vp09 version6 native vp9-native-switch 1 profile0 (pid %d)\n",c->pid);return;}
   if(fourcc==cc("av01")&&!stub){IOLog("vid-vp9: dcap codec av01 version6 native av1-native-switch 1 profile0 Main8 (pid %d)\n",c->pid);return;}

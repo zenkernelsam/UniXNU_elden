@@ -5,6 +5,12 @@
  * guarded by live TSENS 85 C passive thermal ceiling (with 3 C hysteresis)
  * and <= 45.0 C battery thermal cutoff. */
 extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+extern "C" volatile uint32_t elden_gpu_dcvs_last_busy __attribute__((weak_import));
+volatile uint32_t elden_key_event_seq = 0u;
+volatile uint32_t elden_exec_launch_seq = 0u;
+extern "C" void elden_cpu_governor_wake_touch(void) {
+    thread_wakeup((event_t)&native_touch_seq);
+}
 extern "C" int32_t arm64_icache_pipt_state __attribute__((weak_import));
 extern "C" void elden_psci_inhibit_cl5(int delta) __attribute__((weak_import));
 #define ELDEN_TSENS_SYM_ATTR __attribute__((weak_import))
@@ -494,23 +500,25 @@ static void governorFull8ProbeFastChannels(scmi::Perf *perf, const uint32_t orig
         }
     }
 }
-static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
-    outCapKhz[0] = 0u; outCapKhz[1] = 0u;
+static uint32_t govLastThermalCapKhz[2] = { 0u, 0u };
+static inline bool governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
+    outCapKhz[0] = govLastThermalCapKhz[0]; outCapKhz[1] = govLastThermalCapKhz[1];
     int32_t groups[ELDEN_TSENS_THERMAL_GROUPS] = {};
     int32_t lastMax = govLastCpuMc[0];
     if (govLastCpuMc[1] > lastMax) lastMax = govLastCpuMc[1];
     if (govLastCpuMc[2] > lastMax) lastMax = govLastCpuMc[2];
     /* Refresh TSENS every 20 ms when approaching 85 C (>=78 C), else 60 ms. */
     const uint64_t maxAgeUs = (lastMax >= 78000) ? 20000ULL : 60000ULL;
-    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs, maxAgeUs)) return;
+    if (!elden_tsens_read_groups_seqlock(groups, true, nowMs * 1000ULL, &govLastTsensSampleUs, maxAgeUs)) return false;
+    outCapKhz[0] = 0u; outCapKhz[1] = 0u;
     for (unsigned g = 0; g < 3u; ++g) govLastCpuMc[g] = groups[g];
     const int32_t cpussMc = (groups[2] != ELDEN_TSENS_THERMAL_NONE && groups[2] >= -40000 && groups[2] <= 150000)
         ? groups[2] : ELDEN_TSENS_THERMAL_NONE;
     /* Per-domain passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling).
      * NCC0 (Silver) tracks max(CPU_D0, CPUSS); NCC1 (Prime) tracks max(CPU_D1, CPUSS). */
     static const uint32_t kStageCap[2][5] = {
-        { 0u, 3072000u, 2745600u, 2000000u, 1200000u },
-        { 0u, 3532800u, 3072000u, 2400000u, 1500000u },
+        { 0u, 3072000u, 2745600u, 1996800u, 1152000u },
+        { 0u, 3513600u, 3072000u, 2246400u, 1401600u },
     };
     const elden_cpufreq::ThermalProfile tprof = elden_cpufreq::thermalProfileFor(govThermalProfileId);
     for (unsigned d = 0u; d < 2u; ++d) {
@@ -558,6 +566,9 @@ static inline void governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
         govThermalStage[d] = next;
         outCapKhz[d] = kStageCap[d][next];
     }
+    govLastThermalCapKhz[0] = outCapKhz[0];
+    govLastThermalCapKhz[1] = outCapKhz[1];
+    return true;
 }
 static bool governorFull8Ready(uint32_t expectedEpoch, uint32_t *epoch = nullptr) {
     /* G14-GB2: Never block Daily Mode on USB RPC host DTR; elden_recovery_deadline_remaining()
@@ -817,7 +828,75 @@ static void governorFull8Worker(void) {
                     }
                     IOSleep(20u);
                 } else {
-                    IOSleep(sleepMs);
+                    /* Sprint 16B: Interruptible touch-event sleep (< 2 ms boost) with strict
+                     * >= tick / minimumWindow guard so early wake can NEVER trip InvalidWindow (e=9). */
+                    const uint64_t waitStart = counter(nullptr);
+                    uint64_t remainMs = sleepMs;
+                    while (!__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
+                        const uint32_t scrNow = (&elden_screen_off_state != nullptr)
+                            ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
+                        const bool canTouchWake = (!scrNow && governorControl.phase == elden_cpufreq::Running);
+                        if (!canTouchWake) {
+                            IOSleep((uint32_t)remainMs);
+                        } else {
+                            uint64_t dl = 0;
+                            clock_interval_to_deadline((uint32_t)remainMs, kMillisecondScale, &dl);
+                            assert_wait_deadline((event_t)&native_touch_seq, THREAD_UNINT, dl);
+                            const uint32_t seqNow = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
+                            if (!(seqNow & 1u) && seqNow != touch) {
+                                clear_wait(current_thread(), THREAD_AWAKENED);
+                            } else {
+                                thread_block(THREAD_CONTINUE_NULL);
+                            }
+                        }
+                        const uint64_t wakeAt = counter(nullptr);
+                        const uint32_t seqAfter = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
+                        if (!(seqAfter & 1u) && seqAfter != touch) {
+                            touch = seqAfter;
+                            if (canTouchWake && !__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
+                                uint32_t tcapEarly[2] = { govLastThermalCapKhz[0], govLastThermalCapKhz[1] };
+                                (void)governorThermalCap(tcapEarly, (wakeAt - started) / (hz / 1000ULL));
+                                if ((govFcReady[0] || govFcReady[1]) && governorControl.fcSet) {
+                                    ScmiCl5Guard scmiGuard;
+                                    for (unsigned d = 0u; d < 2u; ++d) {
+                                        if (!govFcReady[d] || wakeAt < governorControl.nextSet[d]) continue;
+                                        uint32_t tgt = governorControl.governor.domain[d].touch;
+                                        if (tcapEarly[d] > 0u) {
+                                            const uint32_t tc = cpufreq::capIndex(governorControl.perf.domain[d], tcapEarly[d]);
+                                            if (tgt > tc) tgt = tc;
+                                        }
+                                        if (tgt > governorControl.governor.domain[d].level &&
+                                            tgt < governorControl.perf.domain[d].count) {
+                                            governorControl.fcSet(governorControl.fcCtx, d,
+                                                                  governorControl.perf.domain[d].levels[tgt].value);
+                                            governorControl.governor.domain[d].level = tgt;
+                                            governorControl.nextSet[d] = wakeAt +
+                                                ((uint64_t)governorControl.perf.domain[d].rateLimitUs * hz / 1000000ULL);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const uint64_t elapsedTicks = (wakeAt >= waitStart) ? (wakeAt - waitStart) : 0ULL;
+                        const uint64_t minTicks = (tick > governorControl.minimumWindow)
+                            ? tick : governorControl.minimumWindow;
+                        if (elapsedTicks >= minTicks &&
+                            elapsedTicks >= cpufreq::ticks(hz, sleepMs)) {
+                            break;
+                        }
+                        const uint64_t targetTicks = cpufreq::ticks(hz, sleepMs);
+                        const uint64_t leftTicks = (targetTicks > elapsedTicks) ? (targetTicks - elapsedTicks) : minTicks;
+                        remainMs = (leftTicks * 1000ULL + hz - 1ULL) / hz;
+                        if (remainMs < 1u) remainMs = 1u;
+                    }
+                    if (__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
+                        const uint64_t stopAt = counter(nullptr);
+                        const uint64_t minTicks = (tick > governorControl.minimumWindow)
+                            ? tick : governorControl.minimumWindow;
+                        if (stopAt >= waitStart && (stopAt - waitStart) < minTicks) {
+                            IOSleep((uint32_t)(((minTicks - (stopAt - waitStart)) * 1000ULL + hz - 1ULL) / hz) + 1u);
+                        }
+                    }
                 }
                 uint64_t at = counter(nullptr);
                 elden_cpufreq::Input input = {};
@@ -828,6 +907,11 @@ static void governorFull8Worker(void) {
                 input.touches = touch;
                 input.screenState = (&elden_screen_off_state != nullptr)
                     ? __atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) : 0u;
+                input.gpuBusy = (&elden_gpu_dcvs_last_busy != nullptr)
+                    ? __atomic_load_n(&elden_gpu_dcvs_last_busy, __ATOMIC_ACQUIRE) : 0u;
+                input.keyEvents = __atomic_load_n(&elden_key_event_seq, __ATOMIC_ACQUIRE);
+                input.launchProcs = __atomic_load_n(&elden_exec_launch_seq, __ATOMIC_ACQUIRE);
+                input.launchScreen = input.screenState;
                 const uint64_t nowMs = (at - started) / (hz / 1000ULL);
                 governorThermalCap(input.thermalCapKhz, nowMs);
                 if (!sampleLoads(current)) {

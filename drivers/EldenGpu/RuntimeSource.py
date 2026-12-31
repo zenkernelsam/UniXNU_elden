@@ -92,6 +92,7 @@ static volatile uint32_t dcvsTuneEnabled=0,dcvsTuneBlocked=0;
 static volatile uint32_t dcvsDisplayTop=0,dcvsActiveMin=kEldenGpuDcvsActiveMinDefault,dcvsTopBusyPct=kEldenGpuDcvsTopBusyPctDefault;
 static volatile uint32_t dcvsLeaseMs=kEldenGpuRenderLeaseMsDefault,dcvsCurrentOpp=0,dcvsVotes=0,dcvsDownStreak=0;
 static volatile uint32_t dcvsWindowSubmits=0,dcvsLeaseNotes=0,dcvsLastThermalCap=0,dcvsWaitEvent=0;
+extern "C" volatile uint32_t elden_gpu_dcvs_last_busy=0;
 static volatile uint64_t dcvsLastSubmitUs=0,dcvsColdFloorUntilUs=0;
 static volatile uint64_t dcvsWindowStartUs=0,dcvsWindowActiveUs=0;
 static volatile uint64_t dcvsDisplayWaitUs=0,dcvsDisplayWaitWakes=0;
@@ -899,6 +900,7 @@ extern "C" void elden_gpu_note_render_lease(uint64_t tid,uint64_t tg_id) {
     __atomic_fetch_add(&dcvsWindowActiveUs,spanUs,__ATOMIC_RELAXED);
     __atomic_fetch_add(&dcvsWindowSubmits,1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&dcvsLeaseNotes,1u,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&elden_gpu_dcvs_last_busy,1u,__ATOMIC_RELEASE);
 }
 extern "C" uint32_t elden_gpu_render_lease_active(uint64_t tid) {
     if(!__atomic_load_n(&dcvsTuneEnabled,__ATOMIC_ACQUIRE) || !tid)return 0u;
@@ -1250,7 +1252,10 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
                       (g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);
             }''')
     s=once(s,'        IOSleep(1);\n        if(!gMailboxOwner',
-        '        IOSleep(1);\n        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n        if(!gMailboxOwner')
+        '        const uint32_t mbScreenOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
+        '        const unsigned mbSleepMs=mbScreenOff?100u:((!gMailboxOwner||!gMailboxWords)?20u:1u);\n'
+        '        IOSleep(mbSleepMs);\n'
+        '        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n        if(!gMailboxOwner')
     # Gate complete calls, including sections where existing code drops g.lock.
     for signature,refusal in [('bool AGXDeviceUserClient::mount(', 'false'),
         ('static IOReturn runCore(AGXDeviceUserClient *connection,', 'kIOReturnNotReady'),
@@ -1268,7 +1273,8 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
         '    IOLockUnlock(g.lock);\n    if(core)delete core;\n    if(!ok){IOLog("ELDEN_GPU_UC mount proc=%s ok=0 kernel=%d step=%u rc=0x%x pois=%u/%u\\n",name_,kernel?1:0,(unsigned)native_adreno_mount_fail[0],(unsigned)native_adreno_mount_fail[1],(g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);}else{IOLog("ELDEN_GPU_UC mount proc=%s ok=1 kernel=%d\\n",name_,kernel?1:0);}\n    return ok;\n}')
     s=once(s,'        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n    }',
         '        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;\n'
-        '        IOLog("ELDEN_GPU_PROBE[%s] %s\\n",connection->name_,line);\n'
+        '        static uint32_t elden_probe_logs=0;\n'
+        '        if(elden_probe_logs<40){elden_probe_logs++;IOLog("ELDEN_GPU_PROBE[%s] %s\\n",connection->name_,line);}\n'
         '        static uint32_t elden_meta_logs=0;\n'
         '        if(elden_meta_logs<40){elden_meta_logs++;IOLog("ELDEN_GPU_META n=%u proc=%s handle=0x%llx bytes=%u text=%s\\n",elden_meta_logs,connection->name_,(unsigned long long)meta->handle,(unsigned)meta->bytes,line);}\n'
         '    }')

@@ -103,8 +103,15 @@ elden_vfs_ino_cache_put(EldenVfsInoCache *cache, uint64_t ino, uint8_t dp_class)
     if (cache == NULL || ino == 0ULL || dp_class == 0U || dp_class > 7U) {
         return;
     }
+#ifdef KERNEL
+extern void _disable_preemption(void);
+extern void _enable_preemption(void);
+#endif
     const uint32_t idx = elden_vfs_ino_slot_index(ino);
     const uint32_t shard = elden_vfs_ino_shard_index(idx);
+#ifdef KERNEL
+    _disable_preemption();
+#endif
     while (__atomic_exchange_n(&cache->shard_locks[shard], 1U, __ATOMIC_ACQUIRE) != 0U) {
 #if defined(__aarch64__)
         __asm__ volatile("yield");
@@ -118,6 +125,9 @@ elden_vfs_ino_cache_put(EldenVfsInoCache *cache, uint64_t ino, uint8_t dp_class)
     __atomic_store_n(&slot->dp_class, dp_class, __ATOMIC_RELAXED);
     __atomic_store_n(&slot->seq, seq + 2U, __ATOMIC_RELEASE);
     __atomic_store_n(&cache->shard_locks[shard], 0U, __ATOMIC_RELEASE);
+#ifdef KERNEL
+    _enable_preemption();
+#endif
 }
 
 void

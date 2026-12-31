@@ -227,55 +227,89 @@ _Static_assert(sizeof(struct elden_lat1_row) == 72, "LAT1 row");
 
 enum { kLat1Slots = 65536u }; /* 4.5 MiB default-off ring */
 static struct elden_lat1_row *g_lat1_ring;
+static volatile uint32_t *g_lat1_seq;
 static volatile uint32_t g_lat1_total, g_lat1_dropped;
-static int g_lat1_enabled = -1;
+static volatile int g_lat1_enabled = -1;
 
 void elden_lat1_start(void)
 {
-    if (g_lat1_enabled >= 0) return;
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&g_lat1_enabled, &expected, -2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     uint32_t v = 0;
     if (!PE_parse_boot_argn("elat1", &v, sizeof(v)) || v != 1u) {
-        g_lat1_enabled = 0;
+        __atomic_store_n(&g_lat1_enabled, 0, __ATOMIC_RELEASE);
         return;
     }
-    g_lat1_ring = (struct elden_lat1_row *)IOMallocAligned(
+    struct elden_lat1_row *ring = (struct elden_lat1_row *)IOMallocAligned(
         sizeof(struct elden_lat1_row) * kLat1Slots, PAGE_SIZE);
-    if (g_lat1_ring) {
-        memset(g_lat1_ring, 0, sizeof(struct elden_lat1_row) * kLat1Slots);
-        g_lat1_enabled = 1;
+    volatile uint32_t *seq = (volatile uint32_t *)IOMallocAligned(
+        sizeof(uint32_t) * kLat1Slots, PAGE_SIZE);
+    if (ring && seq) {
+        memset(ring, 0, sizeof(struct elden_lat1_row) * kLat1Slots);
+        memset((void *)seq, 0, sizeof(uint32_t) * kLat1Slots);
+        g_lat1_ring = ring;
+        g_lat1_seq = seq;
+        __atomic_store_n(&g_lat1_enabled, 1, __ATOMIC_RELEASE);
     } else {
-        g_lat1_enabled = 0;
+        if (ring) IOFreeAligned(ring, sizeof(struct elden_lat1_row) * kLat1Slots);
+        if (seq) IOFreeAligned((void *)seq, sizeof(uint32_t) * kLat1Slots);
+        __atomic_store_n(&g_lat1_enabled, 0, __ATOMIC_RELEASE);
     }
 }
 
 void elden_lat1_record(uint32_t kind, int pid, uint64_t tid,
                        uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
-    if (g_lat1_enabled != 1 || !g_lat1_ring) return;
+    if (__atomic_load_n(&g_lat1_enabled, __ATOMIC_ACQUIRE) != 1 || !g_lat1_ring || !g_lat1_seq) return;
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     uint32_t idx = __atomic_fetch_add(&g_lat1_total, 1u, __ATOMIC_RELAXED);
-    struct elden_lat1_row *row = &g_lat1_ring[idx & (kLat1Slots - 1u)];
+    const uint32_t slot = idx & (kLat1Slots - 1u);
+    struct elden_lat1_row *row = &g_lat1_ring[slot];
+    uint32_t s = __atomic_load_n(&g_lat1_seq[slot], __ATOMIC_ACQUIRE);
+    if ((s & 1u) || !__atomic_compare_exchange_n(&g_lat1_seq[slot], &s, s + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&g_lat1_dropped, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     row->us = ns / 1000u;
     row->tid = tid;
     row->kind = kind;
     row->pid = (uint32_t)pid;
     row->a = a; row->b = b; row->c = c; row->d = d; row->e = e; row->f = f;
+    __atomic_store_n(&g_lat1_seq[slot], s + 2u, __ATOMIC_RELEASE);
 }
 
 uint32_t elden_lat1_snapshot(void *out, uint32_t max_bytes)
 {
-    if (g_lat1_enabled != 1 || !g_lat1_ring || !out || max_bytes < 16u) return 0;
+    if (__atomic_load_n(&g_lat1_enabled, __ATOMIC_ACQUIRE) != 1 || !g_lat1_ring || !g_lat1_seq || !out || max_bytes < 16u) return 0;
     uint32_t total = __atomic_load_n(&g_lat1_total, __ATOMIC_ACQUIRE);
     uint32_t count = total > kLat1Slots ? kLat1Slots : total;
     uint32_t max_rows = (max_bytes - 16u) / (uint32_t)sizeof(struct elden_lat1_row);
     if (count > max_rows) count = max_rows;
-    struct elden_lat1_header hdr = { {'L','A','T','1'}, total, count, g_lat1_dropped };
+    struct elden_lat1_header hdr = { {'L','A','T','1'}, total, count, __atomic_load_n(&g_lat1_dropped, __ATOMIC_RELAXED) };
     memcpy(out, &hdr, sizeof(hdr));
     struct elden_lat1_row *dst = (struct elden_lat1_row *)((uint8_t *)out + sizeof(hdr));
     uint32_t start = total - count;
+    uint32_t emitted = 0u;
     for (uint32_t i = 0; i < count; ++i) {
-        dst[i] = g_lat1_ring[(start + i) & (kLat1Slots - 1u)];
+        const uint32_t slot = (start + i) & (kLat1Slots - 1u);
+        uint32_t s1, s2;
+        struct elden_lat1_row tmp = {0};
+        int ok = 0;
+        for (unsigned tries = 0; tries < 4u; ++tries) {
+            s1 = __atomic_load_n(&g_lat1_seq[slot], __ATOMIC_ACQUIRE);
+            if (s1 & 1u) continue;
+            tmp = g_lat1_ring[slot];
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            s2 = __atomic_load_n(&g_lat1_seq[slot], __ATOMIC_RELAXED);
+            if (s1 == s2) { ok = 1; break; }
+        }
+        if (ok) dst[emitted++] = tmp;
+        else __atomic_fetch_add(&g_lat1_dropped, 1u, __ATOMIC_RELAXED);
     }
-    return (uint32_t)sizeof(hdr) + count * (uint32_t)sizeof(struct elden_lat1_row);
+    hdr.count = emitted;
+    hdr.dropped = __atomic_load_n(&g_lat1_dropped, __ATOMIC_RELAXED);
+    memcpy(out, &hdr, sizeof(hdr));
+    return (uint32_t)sizeof(hdr) + emitted * (uint32_t)sizeof(struct elden_lat1_row);
 }
