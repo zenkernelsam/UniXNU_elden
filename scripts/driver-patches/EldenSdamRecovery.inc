@@ -17,6 +17,10 @@ extern "C" int elden_dc_native_request_stop(void) __attribute__((weak_import));
 extern "C" int elden_ulog_filter_request_stop(void) __attribute__((weak_import));
 extern "C" int elden_backlight_request_stop(void) __attribute__((weak_import));
 extern "C" int elden_wcn_request_stop(void) __attribute__((weak_import));
+extern "C" int elden_camera_stop_for_reboot(void) __attribute__((weak_import));
+extern "C" int elden_wake_stop_for_reboot(void) __attribute__((weak_import));
+extern "C" int elden_video_stop_for_reboot(void) __attribute__((weak_import));
+extern "C" int elden_audio_stop_for_reboot(void) __attribute__((weak_import));
 #if defined(ELDEN_TOUCH_RUNTIME) && ELDEN_TOUCH_RUNTIME
 extern "C" int elden_touch_request_stop(void);
 #endif
@@ -159,6 +163,7 @@ static void eldenShutdownPersistentData(void){
     "/System/Library/xpc",
     "/usr/libexec",
     "/usr/sbin",
+    "/usr/lib",
     "/System/Library/CoreServices"
   };
   for(unsigned i=0;i<sizeof(overlays)/sizeof(overlays[0]);i++)(void)eldenUnmountMountPath(overlays[i],"bindfs",false);
@@ -182,55 +187,109 @@ static void eldenQuiesceUserspace(void){
     }
   }
 }
+struct EldenStopTask {
+  const char *name;
+  int (*fn)(void);
+  uint32_t bit;
+  volatile int result;
+};
+static volatile uint32_t gEldenStopDoneMask;
+static volatile uint32_t gEldenStopTargetMask;
+static int eldenStopTouchShim(void){
+#if defined(ELDEN_TOUCH_RUNTIME) && ELDEN_TOUCH_RUNTIME
+  return elden_touch_request_stop();
+#else
+  return 1;
+#endif
+}
+static int eldenStopThermalShim(void){
+#if defined(ELDEN_THERMAL_RUNTIME) && ELDEN_THERMAL_RUNTIME
+  return elden_thermal_request_stop();
+#else
+  return 1;
+#endif
+}
+static struct EldenStopTask gEldenStopTasks[]={
+  {"ELDEN_WCN",         nullptr, 1u<<0, 0},
+  {"ELDEN_ULOG_FILTER", nullptr, 1u<<1, 0},
+  {"ELDEN_DC_NOOP",     nullptr, 1u<<2, 0},
+  {"ELDEN_DC_NATIVE",   nullptr, 1u<<3, 0},
+  {"ELDEN_BACKLIGHT",   nullptr, 1u<<4, 0},
+  {"ELDEN_PD_BOOT",     nullptr, 1u<<5, 0},
+  {"ELDEN_TOUCH",       eldenStopTouchShim,   1u<<6, 0},
+  {"ELDEN_THERMAL",     eldenStopThermalShim, 1u<<7, 0},
+  {"ELDEN_CAMERA",      nullptr, 1u<<8, 0},
+  {"ELDEN_WAKE",        nullptr, 1u<<9, 0},
+  {"ELDEN_VIDEO",       nullptr, 1u<<10, 0},
+  {"ELDEN_AUDIO",       nullptr, 1u<<11, 0},
+};
+static void eldenStopWorker(void *arg,wait_result_t){
+  struct EldenStopTask *task=static_cast<struct EldenStopTask *>(arg);
+  if(task && task->fn){
+    task->result=task->fn();
+    __atomic_fetch_or(&gEldenStopDoneMask,task->bit,__ATOMIC_RELEASE);
+  }
+  thread_terminate(current_thread());
+}
+static uint64_t eldenShutdownNowTicks(void){
+  uint64_t t=0;__asm__ volatile("mrs %0,cntpct_el0":"=r"(t));return t;
+}
 static void eldenRecoveryShutdown(void){
+  static constexpr uint64_t kGlobalDeadlineSec=12ULL;
+  const uint64_t startTicks=eldenShutdownNowTicks();
+  const uint64_t deadlineTicks=startTicks+19200000ULL*kGlobalDeadlineSec;
   __atomic_store_n(&gEldenRpcHoldLogs,0,__ATOMIC_RELEASE);
+  /* Phase 1: Quiesce userspace and drain/fence GPU strictly BEFORE UFS/APFS shutdown. */
   eldenQuiesceUserspace();
-  /* R8-PWR-02: Drain & fence GPU strictly BEFORE UFS/APFS shutdown and reboot. */
   if(elden_gpu_quiesce_for_reboot){
     int grc=elden_gpu_quiesce_for_reboot(2000000u);
     char gline[128];snprintf(gline,sizeof(gline),"\nELDEN_GPU RPC quiesce rc=%d\n",grc);eldenSdamLog(gline);
   }
-  if(elden_wcn_request_stop){
-    int stopped=elden_wcn_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_WCN RPC stop=1; radio/UART stopped, boot-shared votes retained\n":
-        "\nELDEN_WCN RPC stop=0; held or bounded wait expired, continuing reset\n");
-  }
-  if(elden_ulog_filter_request_stop){
-    int stopped=elden_ulog_filter_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_ULOG_FILTER stop=1; cold log defaults acknowledged\n":
-        "\nELDEN_ULOG_FILTER stop=0; diagnostics restoration unconfirmed, continuing reset\n");
-  }
-  if(elden_dc_noop_request_stop){
-    int stopped=elden_dc_noop_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_DC_NOOP stop=1; no write pending or same value verified\n":
-        "\nELDEN_DC_NOOP stop=0; same-value write unconfirmed, continuing reset\n");
-  }
-  if(elden_dc_native_request_stop){
-    int stopped=elden_dc_native_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_DC_NATIVE stop=1; restored or no write issued\n":
-        "\nELDEN_DC_NATIVE stop=0; restoration unconfirmed, further writes fenced\n");
-  }
-  if(elden_backlight_request_stop){
-    int stopped=elden_backlight_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_BACKLIGHT RPC stop=1; original brightness confirmed\n":
-        "\nELDEN_BACKLIGHT RPC stop=0; restore/owner unconfirmed, continuing reset\n");
-  }
-  if(elden_pd_bootstrap_request_stop){
-    int stopped=elden_pd_bootstrap_request_stop();
-    eldenSdamLog(stopped?"\nELDEN_PD_BOOT stop=1; no pulse or paused input pending\n":
-        "\nELDEN_PD_BOOT stop=0; restore unconfirmed, bounded wait expired\n");
-  }
-#if defined(ELDEN_TOUCH_RUNTIME) && ELDEN_TOUCH_RUNTIME
-  int touchStopped=elden_touch_request_stop();
-  eldenSdamLog(touchStopped?"\nELDEN_TOUCH RPC stop=1; SPI/route/memory released\n":
-      "\nELDEN_TOUCH RPC stop=0; held or bounded wait expired, continuing reset\n");
+  /* Phase 2: Parallel fan-out of peripheral stoppers under shared 12 s global deadline. */
+  gEldenStopTasks[0].fn=elden_wcn_request_stop;
+  gEldenStopTasks[1].fn=elden_ulog_filter_request_stop;
+  gEldenStopTasks[2].fn=elden_dc_noop_request_stop;
+  gEldenStopTasks[3].fn=elden_dc_native_request_stop;
+  gEldenStopTasks[4].fn=elden_backlight_request_stop;
+  gEldenStopTasks[5].fn=elden_pd_bootstrap_request_stop;
+  gEldenStopTasks[8].fn=elden_camera_stop_for_reboot;
+  gEldenStopTasks[9].fn=elden_wake_stop_for_reboot;
+  gEldenStopTasks[10].fn=elden_video_stop_for_reboot;
+  gEldenStopTasks[11].fn=elden_audio_stop_for_reboot;
+  __atomic_store_n(&gEldenStopDoneMask,0u,__ATOMIC_RELEASE);
+  uint32_t targetMask=0u;
+  const unsigned taskCount=(unsigned)(sizeof(gEldenStopTasks)/sizeof(gEldenStopTasks[0]));
+  for(unsigned i=0;i<taskCount;++i){
+    if(!gEldenStopTasks[i].fn)continue;
+#if !(defined(ELDEN_TOUCH_RUNTIME) && ELDEN_TOUCH_RUNTIME)
+    if(gEldenStopTasks[i].bit==(1u<<6))continue;
 #endif
-#if defined(ELDEN_THERMAL_RUNTIME) && ELDEN_THERMAL_RUNTIME
-  int thermalStopped=elden_thermal_request_stop();
-  eldenSdamLog(thermalStopped?"\nELDEN_THERMAL RPC stop=1; GPIO levels retained\n":
-      "\nELDEN_THERMAL RPC stop=0; bounded wait expired, continuing reset\n");
+#if !(defined(ELDEN_THERMAL_RUNTIME) && ELDEN_THERMAL_RUNTIME)
+    if(gEldenStopTasks[i].bit==(1u<<7))continue;
 #endif
-  IOSleep(500);
+    gEldenStopTasks[i].result=0;
+    thread_t t=nullptr;
+    if(kernel_thread_start(eldenStopWorker,&gEldenStopTasks[i],&t)==KERN_SUCCESS){
+      targetMask|=gEldenStopTasks[i].bit;
+      thread_deallocate(t);
+    }else{
+      char eline[128];snprintf(eline,sizeof(eline),"\n%s RPC stop_spawn_fail=1\n",gEldenStopTasks[i].name);eldenSdamLog(eline);
+    }
+  }
+  __atomic_store_n(&gEldenStopTargetMask,targetMask,__ATOMIC_RELEASE);
+  while((__atomic_load_n(&gEldenStopDoneMask,__ATOMIC_ACQUIRE)&targetMask)!=targetMask &&
+        eldenShutdownNowTicks()<deadlineTicks){
+    IOSleep(20);
+  }
+  const uint32_t doneMask=__atomic_load_n(&gEldenStopDoneMask,__ATOMIC_ACQUIRE);
+  if((doneMask&targetMask)!=targetMask){
+    char dline[140];snprintf(dline,sizeof(dline),"\nELDEN_RPC SHUTDOWN_DEADLINE_EXPIRED done=0x%x target=0x%x limit_s=%llu\n",doneMask,targetMask,(unsigned long long)kGlobalDeadlineSec);eldenSdamLog(dline);
+  }
+  for(unsigned i=0;i<taskCount;++i){
+    if(!(targetMask&gEldenStopTasks[i].bit))continue;
+    char sline[128];snprintf(sline,sizeof(sline),"\n%s RPC stop=%d done=%u\n",gEldenStopTasks[i].name,gEldenStopTasks[i].result,(doneMask&gEldenStopTasks[i].bit)?1u:0u);eldenSdamLog(sline);
+  }
+  if(eldenShutdownNowTicks()<deadlineTicks)IOSleep(200);
   // The only writable filesystem is a volatile, size-checked RAM Data volume.
   // RB_QUICK still syncs it and executes the normal kernel reboot sequence.
   int rebootFlags=RB_QUICK;
@@ -350,8 +409,11 @@ extern "C" void elden_panic_return_to_fastboot(void){
   }
 #endif
   uint64_t hz,start,now;__asm__ volatile("mrs %0,cntfrq_el0\n\tmrs %1,cntpct_el0":"=r"(hz),"=r"(start));if(hz!=19200000)return;
-  char line[160];snprintf(line,sizeof(line),"\nELDEN_RECOVERY PANIC_WAIT session=%s seconds=180 route=sdam-v7\n",gEldenSdam.session);eldenSdamLog(line);
-  do{elden_usb_panic_drain();__asm__ volatile("mrs %0,cntpct_el0":"=r"(now));IODelay(1000);}while(now-start<hz*180ULL);
+  unsigned earlyWdt=1u;
+  PE_parse_boot_argn("elden-early-wdt",&earlyWdt,sizeof(earlyWdt));
+  const uint64_t waitSec=(earlyWdt!=0u)?15ULL:180ULL;
+  char line[160];snprintf(line,sizeof(line),"\nELDEN_RECOVERY PANIC_WAIT session=%s seconds=%llu early_wdt=%u route=sdam-v7\n",gEldenSdam.session,(unsigned long long)waitSec,earlyWdt?1u:0u);eldenSdamLog(line);
+  do{elden_usb_panic_drain();__asm__ volatile("mrs %0,cntpct_el0":"=r"(now));IODelay(1000);}while(now-start<hz*waitSec);
   eldenSdamLog("\nELDEN_RECOVERY PSCI_RESET route=sdam-v7\n");
   for(unsigned i=0;i<100;i++){elden_usb_panic_drain();IODelay(1000);}
   eldenSdamResetNow();

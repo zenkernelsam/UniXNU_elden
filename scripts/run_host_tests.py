@@ -53,6 +53,7 @@ def main() -> int:
     run([sys.executable, "tools/elden_apfs_checkpoint_guard.py"], "elden_apfs_checkpoint_guard-unittest")
     run([sys.executable, "tests/test_ci_fat16_gate.py"], "test_ci_fat16_gate")
     run([sys.executable, "tests/test_h36b_launchd_policy.py"], "test_h36b_launchd_policy")
+    run([sys.executable, "tests/test_goal162a_batch2.py"], "test_goal162a_batch2")
 
     with tempfile.TemporaryDirectory(prefix="elden-host-tests-") as td:
         tdir = pathlib.Path(td)

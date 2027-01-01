@@ -278,7 +278,8 @@ int vote(uint32_t lcx, uint32_t lmx) {
     if (!done) {
         gTcsUncertain = true;
         native_adsp_stats[15] |= 1u << 15;
-        return -60;  // retain this TCS; do not clean up/retry an uncertain request
+        __atomic_store_n(&sm8750_rpmh_drv2_owner, 0u, __ATOMIC_RELEASE);
+        return -60;  // retain gTcsUncertain to block TCS retry, release shared DRV2 owner lock
     }
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
@@ -609,10 +610,14 @@ bool start() {
     for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase)
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
-    if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;}
+    if (gQmp.state != QcomQmpOpen) {
+        __atomic_store_n(&sm8750_aoss_qmp_owner,0u,__ATOMIC_RELEASE);
+        fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;
+    }
     qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
     if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
         qcom_qmp_abandon(&gQmp);
+        __atomic_store_n(&sm8750_aoss_qmp_owner,0u,__ATOMIC_RELEASE);
         fail(StLoadState, -60); release(dtb); release(adsp); return false;
     }
     stage(StLoadState);
