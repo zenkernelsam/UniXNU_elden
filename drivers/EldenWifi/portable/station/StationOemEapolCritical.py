@@ -352,7 +352,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
         'const uint32_t rv[]={rlen,(uint32_t)rrc,rgen,(uint32_t)dp.txReady};diag_line("EAPOL_M1_REPLAY len/rc/gen/ready",rv,4);'
         '}else if(!rsess||rgen!=m1_pend_gen){m1_pend_len=0;}}'
         '}else{tx_ready_ms=0;aged_snap_logged=false;}'
-        '{static unsigned short txAge[80];for(unsigned bi=0;bi<kDpTxBuffers&&bi<80;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){'
+        '{static unsigned short txAge[kDpTxBuffers];for(unsigned bi=0;bi<kDpTxBuffers;++bi){if(dp.tx[bi].busy){if(txAge[bi]<65535u&&++txAge[bi]==120u){'
         'const uint32_t av[]={bi,txAge[bi],dp.st.txFrames,dp.st.txCompletions};diag_line("TX_SLOT_AGED bi/age/txF/txC",av,4);'
         'if(bi==0u&&!aged_snap_logged){aged_snap_logged=true;'
         'const uint32_t ts[]={dp.tcl.ours,dp.tcl.theirs?*dp.tcl.theirs:0xffffffffu,dp.txComp.ours,dp.txComp.theirs?*dp.txComp.theirs:0xffffffffu,'
@@ -379,7 +379,7 @@ def station(data, *, oem_target_pdev=False, oem_tcl_v1=False, shadow_v3=False, c
     rx_new="""        static uint32_t m1_gen=0;
         if(!sta.vdevUp||m1_gen!=generation){if(m1_gen!=generation){m1_gen=generation;m1_pend_len=0;}m1_last_ms=0;m1_tx_seen=0;m3_seen_flag=false;}
         uint32_t eapol_bytes=bytes-14;
-        const uint32_t eapol_len=4u+(((uint32_t)frame[16]<<8)|frame[17]);
+        const uint32_t eapol_len=bytes>=18u?(4u+(((uint32_t)frame[16]<<8)|frame[17])):0u;
         if(eapol_len>=4&&eapol_len<eapol_bytes)eapol_bytes=eapol_len;
         const uint32_t info=bytes>=21?(((uint32_t)frame[19]<<8)|frame[20]):0;
         const bool is_m1=(info&0x0088u)==0x0088u&&!(info&0x0100u);

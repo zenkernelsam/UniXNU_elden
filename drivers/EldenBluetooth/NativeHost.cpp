@@ -207,7 +207,12 @@ static void finish(Host *h){
     if(p!=nullptr){if(proc_pid(p)==pid&&pid>0)psignal(p,SIGKILL);proc_rele(p);}
     if(h->control){
         errno_t error=ctl_deregister(h->control);
-        if(!error)h->control=nullptr;
+        if(!error){
+            h->control=nullptr;
+            /* Goal 16.2B (BT P0-3): Clear gEldenBtHost only after ctl_deregister() succeeds. */
+            Host *expected=h;
+            (void)__atomic_compare_exchange_n(&gEldenBtHost,&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+        }
     }
     // Retain the dead callback context for queued/disconnect callbacks until reboot.
 }
@@ -315,7 +320,7 @@ extern "C" void elden_bt_host_run(void){
                 sleep_ms=PbBridgeIdlePollMs;
             }
         }
-        if(sleep_ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline(sleep_ms),THREAD_UNINT);bool kicked=(h->kick!=0u);h->kick=0;IOLockUnlock(h->lock);if(kicked&&h->clk_gated)bt_clk_gate_exit(h);}
+        if(sleep_ms){IOLockLock(h->lock);if(!h->kick)IOLockSleepDeadline(h->lock,&h->kick,deadline(sleep_ms),THREAD_ABORTSAFE);bool kicked=(h->kick!=0u);h->kick=0;IOLockUnlock(h->lock);if(kicked&&h->clk_gated)bt_clk_gate_exit(h);}
     }
     if(h->clk_gated)bt_clk_gate_exit(h);
     finish(h);

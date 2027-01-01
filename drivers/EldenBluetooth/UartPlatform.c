@@ -198,11 +198,14 @@ static void dma_tx_cancel(EldenWcnUart *u){
     cancel_tx(u);
     wr(u,EldenWcnUartSe,DMA_TX_IRQ_SET,DMA_IRQ_RESET_DONE);
     wr(u,EldenWcnUartSe,DMA_TX_FSM_RST,1u);
+    bool done=false;
     for(unsigned n=0;n<2000;n++){
-        if(rd(u,EldenWcnUartSe,DMA_TX_IRQ_STAT)&DMA_IRQ_RESET_DONE)break;
+        if(rd(u,EldenWcnUartSe,DMA_TX_IRQ_STAT)&DMA_IRQ_RESET_DONE){done=true;break;}
         delay(u,10);
     }
     wr(u,EldenWcnUartSe,DMA_TX_IRQ_CLR,0xffffffffu);
+    /* Goal 16.2B (BT P0-2): Isolate UART and keep DMA pinned on TX FSM reset timeout. */
+    if(!done)(void)fail(u,EldenWcnUartTimeout,true);
 }
 /* stop_rx + DMA helpers defined above */
 int elden_wcn_uart_acquire(EldenWcnUart *u){
@@ -398,11 +401,14 @@ int elden_wcn_uart_read(EldenWcnUart *u,uint8_t *out,size_t capacity,size_t *byt
         }else if(line_err&&u->dma_rx_busy){
             wr(u,EldenWcnUartSe,DMA_RX_IRQ_SET,DMA_IRQ_RESET_DONE);
             wr(u,EldenWcnUartSe,DMA_RX_FSM_RST,1u);
+            bool done=false;
             for(unsigned n=0;n<2000;n++){
-                if(rd(u,EldenWcnUartSe,DMA_RX_IRQ_STAT)&DMA_IRQ_RESET_DONE)break;
+                if(rd(u,EldenWcnUartSe,DMA_RX_IRQ_STAT)&DMA_IRQ_RESET_DONE){done=true;break;}
                 delay(u,10);
             }
             wr(u,EldenWcnUartSe,DMA_RX_IRQ_CLR,0xffffffffu);
+            /* Goal 16.2B (BT P0-2): Never re-arm DMA RX buffer if FSM reset timed out. */
+            if(!done)return fail(u,EldenWcnUartTimeout,true);
             u->dma_rx_busy=false;
             dma_rx_arm(u);
         }

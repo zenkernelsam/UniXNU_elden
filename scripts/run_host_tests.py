@@ -165,6 +165,18 @@ def main() -> int:
         run([cxx, "-std=c++17", *asan, "-Wall", "-Wextra", "-I", ".", "tests/test_goal162a_gap_closure.cpp", "-o", str(bin_162a_gc)], "compile-test_goal162a_gap_closure")
         run([str(bin_162a_gc)], "run-test_goal162a_gap_closure")
 
+        obj_pe = tdir / "EldenPeriodEstimator.o"
+        obj_dp = tdir / "EldenDisplay165HzPacing.o"
+        obj_cp = tdir / "ChargePolicy.o"
+        obj_r159 = tdir / "EldenWifiR159Keepalive.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenFramebuffer", "-c", "drivers/EldenFramebuffer/EldenPeriodEstimator.c", "-o", str(obj_pe)], "compile-EldenPeriodEstimator")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenFramebuffer", "-c", "drivers/EldenFramebuffer/EldenDisplay165HzPacing.c", "-o", str(obj_dp)], "compile-EldenDisplay165HzPacing")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenPmicGlink", "-c", "drivers/EldenPmicGlink/ChargePolicy.c", "-o", str(obj_cp)], "compile-ChargePolicy")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenWifi", "-c", "drivers/EldenWifi/EldenWifiR159Keepalive.c", "-o", str(obj_r159)], "compile-EldenWifiR159Keepalive")
+        bin_162b = tdir / "test_goal162b_offline"
+        run([cxx, "-std=c++17", *asan, "-Wall", "-Wextra", "-I", ".", "tests/test_goal162b_offline.cpp", str(obj_pe), str(obj_dp), str(obj_cp), str(obj_r159), "-o", str(bin_162b)], "compile-test_goal162b_offline")
+        run([str(bin_162b)], "run-test_goal162b_offline")
+
     # 3. Symbol reachability check for libEldenWave142Hw2Guards.a (optional if archive present)
     guards_ar = pathlib.Path("/root/elden-r86-work/stage7-fullstack-h37d-110g/wave142hw2_ar/libEldenWave142Hw2Guards.a")
     llvm_nm = pathlib.Path("/root/llvm-20/bin/llvm-nm")

@@ -343,22 +343,22 @@ static uint32_t transmit(uint64_t now){
         if(!f){unlock();break;}
         if(f->eapol&&live&&!dp.txReady){unlock();break;}
         if(!dp.txReady||(!f->eapol&&!sta.authorized)){netQueuePop(tx_queue,false);unlock();continue;}
-        /* R1-WIFI-06: Copy frame into station-owned staging buffer and release station lock
-         * before dpSend/dpSendQueued so en0 output threads are never blocked on BAR0/TCL I/O. */
+        /* Goal 16.2B (G16.2-WIFI-01): Eliminate extra tx_staging copy; dpSendQueued only copies
+         * into DMA TX buffer (no BAR0/TCL doorbell I/O). Release lock before BAR0 dpTxFlush. */
         const uint32_t len=f->length;
         const uint32_t tail_before=tx_queue.tail;
-        if(len>sizeof(tx_staging)){netQueuePop(tx_queue,false);unlock();continue;}
-        for(uint32_t i=0;i<len;++i)tx_staging[i]=f->bytes[i];
+        if(len>PIANO_WIFI_NET_FRAME_MAX){netQueuePop(tx_queue,false);unlock();continue;}
+        const bool sent=dpSendQueued(dp,f->bytes,len,now);
+        if(sent&&tx_queue.tail==tail_before&&tx_queue.head!=tx_queue.tail)netQueuePop(tx_queue,true);
         unlock();
-        const bool sent=batch?dpSendQueued(dp,tx_staging,len,now)
-                             :(dpSendQueued(dp,tx_staging,len,now) && (dpTxFlush(dp,{owner_io.owner,owner_io.read,owner_io.write}),true));
         if(sent){
-            lock();
-            if(tx_queue.tail==tail_before&&tx_queue.head!=tx_queue.tail)netQueuePop(tx_queue,true);
-            unlock();
+            if(!batch)dpTxFlush(dp,{owner_io.owner,owner_io.read,owner_io.write});
             ++sent_count;
+        }else{
+            /* Reap TX completions mid-burst when TX buffers/ring fill up. */
+            dpPoll(dp,{owner_io.owner,owner_io.read,owner_io.write},receive);
+            break;
         }
-        if(!sent)break;
     }
     if(batch&&sent_count)dpTxFlush(dp,{owner_io.owner,owner_io.read,owner_io.write});
     return sent_count;
@@ -758,8 +758,8 @@ static void elden_wifi_station_apply_ring_msi(void){
         if(p.hasDst)arm_ring(p.status,false,saved_ce_vec,1u,4096u);
     }
     if(dp.programmed){
-        arm_ring(dp.txComp,false,saved_dp_vec,256u,1000u);
-        arm_ring(dp.reo,false,saved_dp_vec,128u,500u);
+        arm_ring(dp.txComp,false,saved_dp_vec,32u,1000u);
+        arm_ring(dp.reo,false,saved_dp_vec,64u,500u);
         arm_ring(dp.reoExc,false,saved_dp_vec,1u,256u);
         arm_ring(dp.rel3,false,saved_dp_vec,1u,256u);
     }

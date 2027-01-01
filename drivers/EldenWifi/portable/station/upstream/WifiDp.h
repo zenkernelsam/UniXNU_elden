@@ -28,9 +28,10 @@
 
 namespace pianowifi {
 
-constexpr uint32_t kDpTclEntries = 256, kDpTxCompEntries = 256, kDpReoEntries = 1024, kDpReoExcEntries = 256,
+#define ELDEN_WIFI_TX_RING_SIZE 512U
+constexpr uint32_t kDpTclEntries = ELDEN_WIFI_TX_RING_SIZE, kDpTxCompEntries = ELDEN_WIFI_TX_RING_SIZE, kDpReoEntries = 1024, kDpReoExcEntries = 256,
                    kDpRelEntries = 512, kDpIdleEntries = 1024;
-constexpr uint32_t kDpTxBuffers = 128, kDpTxBufferBytes = 2048;
+constexpr uint32_t kDpTxBuffers = ELDEN_WIFI_TX_RING_SIZE - 1U, kDpTxBufferBytes = 2048;
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
@@ -94,7 +95,11 @@ struct Dp {
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
+  uint32_t txFree[kDpTxBuffers] = {};
+  uint32_t txFreeTop = 0;
+  bool txFreeInit = false;
   uint32_t txNextHint = 0;
+  uint32_t tclCachedTheirs = 0;    // Goal 16.2B: cached TCL tail slot to skip redundant loads
   uint32_t txEpoch = 1;            // G14-E11: bumped on dpTxStop so stale completions never corrupt new slots
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false, ptkReady = false;
@@ -233,6 +238,12 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx)
     b.va = arenaAlloc(arena, kDpTxBufferBytes, &b.bus);
     if (!b.va) return false;
   }
+  dp.txFreeTop = kDpTxBuffers;
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    dp.txFree[i] = (kDpTxBuffers - 1U) - i;
+  }
+  dp.txFreeInit = true;
+  dp.tclCachedTheirs = 0;
   dp.planned = true;
   return true;
 }
@@ -399,6 +410,33 @@ inline void dpTxStop(Dp &dp)
     b.epoch = 0;
     b.sentMs = 0;
   }
+  dp.txFreeTop = kDpTxBuffers;
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    dp.txFree[i] = (kDpTxBuffers - 1U) - i;
+  }
+  dp.txFreeInit = true;
+  dp.tclCachedTheirs = 0;
+}
+
+inline void dpTxEnsureFreeList(Dp &dp)
+{
+  if (dp.txFreeInit) return;
+  dp.txFreeTop = 0;
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    const uint32_t idx = (kDpTxBuffers - 1U) - i;
+    if (!dp.tx[idx].busy) dp.txFree[dp.txFreeTop++] = idx;
+  }
+  dp.txFreeInit = true;
+}
+
+inline bool dpTclSpaceCached(Dp &dp)
+{
+  using namespace dpdetail;
+  const CeRing &r = dp.tcl;
+  if (!r.entries) return false;
+  if ((r.ours + 1U) % r.entries != dp.tclCachedTheirs) return true;
+  dp.tclCachedTheirs = slotOf(r, load(r.theirs));
+  return (r.ours + 1U) % r.entries != dp.tclCachedTheirs;
 }
 
 inline uint32_t dpTxInFlight(const Dp &dp)
@@ -414,11 +452,13 @@ inline uint32_t dpReclaimStaleTx(Dp &dp, uint64_t nowMs, uint64_t maxAgeMs = 500
 {
   if (!nowMs || !maxAgeMs) return 0;
   uint32_t reclaimed = 0;
-  for (DpTxBuf &b : dp.tx) {
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    DpTxBuf &b = dp.tx[i];
     if (b.busy && b.sentMs != 0ULL && nowMs > b.sentMs && (nowMs - b.sentMs) >= maxAgeMs) {
       b.busy = false;
       b.epoch = 0;
       b.sentMs = 0;
+      if (dp.txFreeTop < kDpTxBuffers) dp.txFree[dp.txFreeTop++] = i;
       ++dp.st.txReclaimed;
       ++reclaimed;
     }
@@ -475,26 +515,21 @@ inline bool dpSendQueued(Dp &dp, const uint8_t *frame, uint32_t length, uint64_t
     ++dp.st.txTooLong;
     return false;
   }
-  int buffer = -1;
-  const uint32_t start = dp.txNextHint % kDpTxBuffers;
-  for (uint32_t step = 0; step < kDpTxBuffers; ++step) {
-    const uint32_t idx = (start + step) % kDpTxBuffers;
-    if (!dp.tx[idx].busy) {
-      buffer = int(idx);
-      dp.txNextHint = (idx + 1u) % kDpTxBuffers;
-      break;
-    }
+  if (!dpTclSpaceCached(dp)) {
+    ++dp.st.txRingFull;
+    return false;
   }
-  if (buffer < 0) {
+  dpTxEnsureFreeList(dp);
+  if (dp.txFreeTop == 0U) {
+    ++dp.st.txNoBuffer;
+    return false;
+  }
+  const uint32_t buffer = dp.txFree[--dp.txFreeTop];
+  if (buffer >= kDpTxBuffers || dp.tx[buffer].busy) {
     ++dp.st.txNoBuffer;
     return false;
   }
   CeRing &r = dp.tcl;
-  const uint32_t theirs = slotOf(r, load(r.theirs));
-  if ((r.ours + 1) % r.entries == theirs) {
-    ++dp.st.txRingFull;
-    return false;
-  }
   DpTxBuf &b = dp.tx[buffer];
   copyFast(b.va, frame, length);
   b.length = length;
@@ -617,6 +652,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
           addrOf(e) == dp.tx[cookie].bus) {
         dp.tx[cookie].busy = false;
         dp.tx[cookie].sentMs = 0;
+        if (dp.txFreeTop < kDpTxBuffers) dp.txFree[dp.txFreeTop++] = cookie;
       } else {
         ++dp.st.txBadCookie;
       }

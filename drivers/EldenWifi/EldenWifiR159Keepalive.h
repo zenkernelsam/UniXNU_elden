@@ -46,6 +46,25 @@ size_t elden_wifi_r159_maybe_build_arp(EldenWifiR159State *st,
                                        uint32_t src_ip4_be,
                                        uint8_t out_frame[ELDEN_WIFI_ARP_FRAME_BYTES]);
 
+/* Clean-room Goal 16.2B (ath12k #12 spec, ZERO GPL-2.0 code):
+ * Tracks 11d regulatory scan state so callers only wait when state == RUNNING
+ * and release immediately on DROP or FALLBACK. */
+typedef enum {
+    EldenWifi11dIdle = 0,
+    EldenWifi11dRunning = 1,
+    EldenWifi11dComplete = 2,
+    EldenWifi11dDropped = 3,
+} EldenWifi11dState;
+
+typedef struct {
+    volatile uint32_t state;
+    volatile uint32_t completed_drops;
+} EldenWifi11dGuard;
+
+void elden_wifi_11d_init(EldenWifi11dGuard *g);
+bool elden_wifi_11d_should_wait(const EldenWifi11dGuard *g);
+void elden_wifi_11d_complete(EldenWifi11dGuard *g, bool dropped_or_fallback);
+
 #ifdef __cplusplus
 }
 #endif

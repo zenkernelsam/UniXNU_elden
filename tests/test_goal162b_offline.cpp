@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Goal 16.2B (Wave 16.2B) pure-offline ASan/UBSan + source-contract test suite:
+//   - WriteBooster.h: runtime-only SET_FLAG {0x0e,0x0f,0x10}, default disabled
+//   - UfsDeliverPool.h: Dekker wake-coalescing + read-only MCQ cap decode
+//   - EldenPeriodEstimator.c: rejects non-monotonic / idle-gap > 2x nominal
+//   - EldenDisplay165HzPacing.c: stale target_ns does not corrupt VSync phase lock
+//   - ChargePolicy.c: zero op=0x61 SET emissions (fails closed)
+//   - EldenWifiR159Keepalive.c: clean-room ath12k #12 11d completion guard
+//   - Source contracts: NativeSource.py, WifiDp.h, Station.cpp, StationOemEapolCritical.py,
+//     MhiRuntime.inc, Net17Source.py, SharedNativeSource.py, BridgeSource.py, UartPlatform.c,
+//     NativeHost.cpp, aw86927.c, NativeLegacyDisplay.cpp.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "drivers/EldenUfsQueue/WriteBooster.h"
+#include "drivers/EldenUfsQueue/UfsDeliverPool.h"
+#include "drivers/EldenFramebuffer/EldenPeriodEstimator.h"
+#include "drivers/EldenFramebuffer/EldenDisplay165HzPacing.h"
+#include "drivers/EldenPmicGlink/ChargePolicy.h"
+#include "drivers/EldenWifi/EldenWifiR159Keepalive.h"
+
+static void test_writebooster_and_deliverpool() {
+    assert(ufsWbFlagAllowed(0x0eU));
+    assert(ufsWbFlagAllowed(0x0fU));
+    assert(ufsWbFlagAllowed(0x10U));
+    assert(!ufsWbFlagAllowed(0x0dU));
+    assert(!ufsWbFlagAllowed(0x11U));
+    UfsWbReport r;
+    ufsWbConfigure(r, UfsWbMode::Disabled,
+                   [](uint8_t *, uint32_t, uint32_t *) { assert(false); return 0; },
+                   [](uint8_t, uint32_t *) { assert(false); return 0; },
+                   [](uint8_t, uint32_t *) { assert(false); return 0; },
+                   [](uint8_t) { assert(false); return 0; });
+    assert(r.state == kUfsWbStateDisabled);
+    assert(r.flagsSetCount == 0U);
+
+    UfsDeliverPool pool;
+    pool.reset(4U);
+    struct FakePort {
+        unsigned wakes = 0;
+        void wakeOne() { ++wakes; }
+        void wakeAll() { ++wakes; }
+    } fp;
+    assert(pool.notify(fp, 2U) == 2U);
+    assert(fp.wakes == 2U);
+    __atomic_store_n(&pool.active, 2U, __ATOMIC_SEQ_CST);
+    assert(pool.notify(fp, 2U) == 0U); // coalesced
+    assert(pool.wakesCoalesced == 1ULL);
+    UfsMcqCapInfo mcq = ufsDecodeMcqCap(0x4180001fU, 0x00100707U, 0U);
+    assert(mcq.mcqs && mcq.lsdbSupported && !mcq.mcqActive && mcq.sdbSlots == 32U && mcq.mcqMaxQueues == 8U);
+    std::printf("PASS WriteBooster.h + UfsDeliverPool.h\n");
+}
+
+static void test_period_estimator_and_pacing() {
+    const uint64_t nom = ELDEN_DISP_PERIOD_NS_165HZ;
+    EldenPeriodEstimator est = {};
+    elden_period_est_init(&est, nom);
+    assert(elden_period_est_push(&est, 100000000ULL) == nom);
+    assert(elden_period_est_push(&est, 100000000ULL + nom) == nom);
+    // Non-monotonic timestamp ignored
+    assert(elden_period_est_push(&est, 100000000ULL) == nom);
+    assert(est.count == 2U);
+    // Long idle gap (> 2x nominal) resets window instead of polluting average
+    const uint32_t beforeClamps = est.outlier_clamps;
+    assert(elden_period_est_push(&est, 100000000ULL + nom * 10ULL) == nom);
+    assert(est.outlier_clamps == beforeClamps + 1U);
+    assert(est.count == 1U);
+
+    EldenDisplayPacer p = {};
+    assert(elden_disp_pacer_init(&p, 165U, 100000000ULL) == 0);
+    // Stale target (> 4 frames old) must NOT trigger bogus latch-up reset
+    (void)elden_disp_pacer_next_deadline(&p, 100000000ULL + nom * 20ULL, 100000000ULL);
+    (void)elden_disp_pacer_next_deadline(&p, 100000000ULL + nom * 21ULL, 100000000ULL);
+    assert(p.latchup_resets == 0U);
+    // Two consecutive genuinely fresh late frames DO reset
+    const uint64_t freshLate = 100000000ULL + nom * 22ULL;
+    (void)elden_disp_pacer_next_deadline(&p, freshLate, freshLate - nom * 2ULL);
+    (void)elden_disp_pacer_next_deadline(&p, freshLate + nom, freshLate - nom);
+    assert(p.latchup_resets == 1U);
+    std::printf("PASS EldenPeriodEstimator + EldenDisplay165HzPacing\n");
+}
+
+static void test_charge_policy_no_0x61() {
+    EldenChargePolicy cp;
+    elden_charge_policy_init(&cp);
+    elden_charge_policy_link(&cp, true);
+    uint8_t msg[24] = {};
+    // Read-only GET 0x60 still works
+    assert(elden_charge_policy_next(&cp, true, msg) == 24);
+    assert(msg[8] == 0x60U);
+    // Force SetWindow / SetEnable phases: MUST fail closed without emitting 0x61
+    cp.pending = false;
+    cp.phase = EldenPolicySetWindow;
+    assert(elden_charge_policy_next(&cp, true, msg) == -1);
+    assert(cp.phase == EldenPolicyFailed);
+    cp.pending = false;
+    cp.phase = EldenPolicySetEnable;
+    assert(elden_charge_policy_next(&cp, true, msg) == -1);
+    assert(cp.phase == EldenPolicyFailed);
+    std::printf("PASS ChargePolicy zero op=0x61 SET emissions\n");
+}
+
+static void test_wifi_11d_guard() {
+    EldenWifi11dGuard g;
+    elden_wifi_11d_init(&g);
+    assert(!elden_wifi_11d_should_wait(&g));
+    __atomic_store_n(&g.state, (uint32_t)EldenWifi11dRunning, __ATOMIC_RELEASE);
+    assert(elden_wifi_11d_should_wait(&g));
+    elden_wifi_11d_complete(&g, true);
+    assert(!elden_wifi_11d_should_wait(&g));
+    assert(g.completed_drops == 1U);
+    assert(g.state == (uint32_t)EldenWifi11dDropped);
+    std::printf("PASS EldenWifi11dGuard (ath12k #12 clean-room)\n");
+}
+
+static std::string read_text(const char *path) {
+    std::ifstream in(path);
+    assert(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+static void test_phase2_source_contracts() {
+    const auto ufs = read_text("drivers/EldenUfsQueue/NativeSource.py");
+    assert(ufs.find("gSlotGeom[slot].bit") != std::string::npos);
+    assert(ufs.find("gUfsCoherentTblDma->release()") != std::string::npos);
+    assert(ufs.find("__atomic_load_n(&gUfsProbing") != std::string::npos);
+
+    const auto dp = read_text("drivers/EldenWifi/portable/station/upstream/WifiDp.h");
+    assert(dp.find("#define ELDEN_WIFI_TX_RING_SIZE 512U") != std::string::npos);
+    assert(dp.find("kDpTxBuffers = ELDEN_WIFI_TX_RING_SIZE - 1U") != std::string::npos);
+    assert(dp.find("dpTclSpaceCached") != std::string::npos);
+    assert(dp.find("dp.txFree[--dp.txFreeTop]") != std::string::npos);
+
+    const auto sta = read_text("drivers/EldenWifi/portable/station/Station.cpp");
+    assert(sta.find("arm_ring(dp.txComp,false,saved_dp_vec,32u,1000u);") != std::string::npos);
+    assert(sta.find("arm_ring(dp.reo,false,saved_dp_vec,64u,500u);") != std::string::npos);
+    assert(sta.find("dpSendQueued(dp,f->bytes,len,now)") != std::string::npos);
+
+    const auto eap = read_text("drivers/EldenWifi/portable/station/StationOemEapolCritical.py");
+    assert(eap.find("txAge[kDpTxBuffers]") != std::string::npos);
+    assert(eap.find("bytes>=18u?") != std::string::npos);
+
+    const auto mhi = read_text("drivers/EldenPcie/MhiRuntime.inc");
+    assert(mhi.find("sw_tx_kicks") != std::string::npos);
+    assert(mhi.find("tx_kicks=%u") != std::string::npos);
+
+    const auto net17 = read_text("drivers/EldenWifi/net/Net17Source.py");
+    assert(net17.find("else if (!wasPower) { nw_wifi_power(1); }") != std::string::npos);
+
+    const auto sh = read_text("drivers/EldenWifi/SharedNativeSource.py");
+    assert(sh.find("uint64_t wlan_deadline=now_us(nullptr)+9000000;") != std::string::npos);
+
+    const auto br = read_text("drivers/EldenBluetooth/BridgeSource.py");
+    assert(br.find("cc2035") == std::string::npos);
+
+    const auto uart = read_text("drivers/EldenBluetooth/UartPlatform.c");
+    assert(uart.find("if(!done)(void)fail(u,EldenWcnUartTimeout,true);") != std::string::npos);
+    assert(uart.find("if(!done)return fail(u,EldenWcnUartTimeout,true);") != std::string::npos);
+
+    const auto nh = read_text("drivers/EldenBluetooth/NativeHost.cpp");
+    assert(nh.find("THREAD_ABORTSAFE") != std::string::npos);
+    assert(nh.find("__atomic_compare_exchange_n(&gEldenBtHost") != std::string::npos);
+
+    const auto aw = read_text("drivers/EldenHaptics/upstream/aw86927.c");
+    assert(aw.find("#define AW8693X_PLAYCFG3_AUTO_BST_MASK\t\tBIT(4)") != std::string::npos);
+
+    const auto disp = read_text("profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp");
+    assert(disp.find("validatedEffSurf[8]") != std::string::npos);
+    assert(disp.find("EffSurfGuard") != std::string::npos);
+    assert(disp.find("elden_dpu_panel_scanout_stopped") != std::string::npos);
+    std::printf("PASS all Goal 16.2B source contracts\n");
+}
+
+int main() {
+    test_writebooster_and_deliverpool();
+    test_period_estimator_and_pacing();
+    test_charge_policy_no_0x61();
+    test_wifi_11d_guard();
+    test_phase2_source_contracts();
+    std::printf("ALL GOAL 16.2B OFFLINE TESTS PASS\n");
+    return 0;
+}

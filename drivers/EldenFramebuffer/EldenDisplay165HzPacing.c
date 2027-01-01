@@ -80,8 +80,11 @@ uint64_t elden_disp_pacer_next_deadline(EldenDisplayPacer *p, uint64_t now_ns, u
         }
     }
 
-    /* 2-frame latch-up protection: if 2 consecutive frames miss deadline, snap anchor to now */
-    if (target_ns > 0ULL && now_ns > target_ns + p->period_ns) {
+    /* Goal 16.2B: 2-frame latch-up protection — guard against stale/idle target_ns (> 4 frames old)
+     * so waking from idle never triggers a bogus anchor reset that breaks VSync phase lock. */
+    const bool target_fresh = (target_ns > 0ULL && now_ns >= target_ns &&
+                               (now_ns - target_ns) <= (p->period_ns * 4ULL));
+    if (target_fresh && now_ns > target_ns + p->period_ns) {
         p->consecutive_late++;
         if (p->consecutive_late >= 2U) {
             p->anchor_vsync_ns = now_ns;

@@ -72,12 +72,14 @@ int elden_charge_policy_next(EldenChargePolicy *s,bool allow_change,uint8_t out[
     switch(s->phase){
     case EldenPolicyReadWindow:break;
     case EldenPolicyReadEu:prop=30;break;
-    case EldenPolicySetWindow:if(!allow_change)return 0;op=0x61;value=s->target_window;break;
+    /* Goal 16.2B (Pitfall #36): never emit Lenovo proprietary op=0x61 SET (prop=28/29);
+     * all bypass/FCC transitions go through EldenChargerEfccFsm standard 0x31 prop=10. */
+    case EldenPolicySetWindow:
+    case EldenPolicySetEnable:
+        return fail(s,UINT32_MAX-7);
     case EldenPolicyVerifyWindow:break;
-    case EldenPolicySetEnable:if(!allow_change)return 0;op=0x61;prop=28;value=s->target_enable;break;
     default:return 0;
     }
-    if(op==0x61&&((prop==28&&value>1)||(prop==29&&!elden_charge_window_valid(value))))return fail(s,UINT32_MAX-2);
     memset(out,0,24);put(out,OWNER);put(out+4,1);put(out+8,op);put(out+16,prop);put(out+20,value);
     s->last_opcode=op;s->last_property=prop;s->last_value=value;s->pending=true;return 24;
 }

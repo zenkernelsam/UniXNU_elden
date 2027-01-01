@@ -107,3 +107,23 @@ size_t elden_wifi_r159_maybe_build_arp(EldenWifiR159State *st,
     st->keepalive_sent++;
     return ELDEN_WIFI_ARP_FRAME_BYTES;
 }
+
+void elden_wifi_11d_init(EldenWifi11dGuard *g) {
+    if (!g) return;
+    __atomic_store_n(&g->state, (uint32_t)EldenWifi11dIdle, __ATOMIC_RELEASE);
+    __atomic_store_n(&g->completed_drops, 0U, __ATOMIC_RELEASE);
+}
+
+bool elden_wifi_11d_should_wait(const EldenWifi11dGuard *g) {
+    return g && (__atomic_load_n(&g->state, __ATOMIC_ACQUIRE) == (uint32_t)EldenWifi11dRunning);
+}
+
+void elden_wifi_11d_complete(EldenWifi11dGuard *g, bool dropped_or_fallback) {
+    if (!g) return;
+    if (dropped_or_fallback) {
+        __atomic_fetch_add(&g->completed_drops, 1U, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->state, (uint32_t)EldenWifi11dDropped, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g->state, (uint32_t)EldenWifi11dComplete, __ATOMIC_RELEASE);
+    }
+}

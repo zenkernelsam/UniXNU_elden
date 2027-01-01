@@ -299,7 +299,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     };
     NativeLegacySourceCache<IOMemoryDescriptor,IOMemoryMap> sources;
     IOMemoryMap *sourceMapping(IOMemoryDescriptor *memory,uint64_t allocation) {SourceOps ops;return sources.lookup(ops,memory,allocation);}
-    void dropSources() {SourceOps ops;sources.drop(ops);}
+    void dropSources() {clearValidated();SourceOps ops;sources.drop(ops);}
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     void *turned=nullptr;uint64_t turnedBytes=0;
     uint64_t rotateCopyCount=0;
@@ -484,20 +484,57 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
-    // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
-    // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
-    // every wait on it busy), so more than one can be pending.
+    // Goal 16.2B (Display P0-1): Per-slot validated request table with retained effTakeoverSurf
+    // so concurrent swaps never UAF or silently evict slot 0.
     const OriginalLegacySwapRequest *validated[8]={};
+    OSObject *validatedEffSurf[8]={};
+    void clearValidated() {
+        for(unsigned i=0;i<8;++i){
+            validated[i]=nullptr;
+            OSSafeReleaseNULL(validatedEffSurf[i]);
+        }
+    }
     bool isValidated(const OriginalLegacySwapRequest *request) const {
         if(!request)return false;
         for(auto entry: validated)if(entry==request)return true;
         return false;
     }
-    void removeValidated(const OriginalLegacySwapRequest *request) {for(auto &entry: validated)if(entry==request)entry=nullptr;}
-    void addValidated(const OriginalLegacySwapRequest *request) {
-        if(isValidated(request))return;
-        for(auto &entry: validated)if(!entry){entry=request;return;}
-        validated[0]=request;
+    OSObject *takeValidatedEffSurf(const OriginalLegacySwapRequest *request) {
+        if(!request)return nullptr;
+        for(unsigned i=0;i<8;++i){
+            if(validated[i]==request){
+                OSObject *s=validatedEffSurf[i];
+                validatedEffSurf[i]=nullptr;
+                return s; /* caller owns retained ref */
+            }
+        }
+        return nullptr;
+    }
+    void setValidatedEffSurf(const OriginalLegacySwapRequest *request,OSObject *surf) {
+        if(!request)return;
+        for(unsigned i=0;i<8;++i){
+            if(validated[i]==request){
+                if(validatedEffSurf[i]!=surf){
+                    OSSafeReleaseNULL(validatedEffSurf[i]);
+                    if(surf){surf->retain();validatedEffSurf[i]=surf;}
+                }
+                return;
+            }
+        }
+    }
+    void removeValidated(const OriginalLegacySwapRequest *request) {
+        for(unsigned i=0;i<8;++i){
+            if(validated[i]==request){
+                validated[i]=nullptr;
+                OSSafeReleaseNULL(validatedEffSurf[i]);
+            }
+        }
+    }
+    bool addValidated(const OriginalLegacySwapRequest *request) {
+        if(!request)return false;
+        if(isValidated(request))return true;
+        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedEffSurf[i]=nullptr;return true;}
+        return false; /* Goal 16.2B: never silently evict validated[0] when full */
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuLength=0;
@@ -1413,7 +1450,9 @@ public:
             elden_dpu_refresh165::onDisplayOff();
             if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
             else elden_dpu_dark_vfp::onDisplayOff();
-            elden_dpu_mm0::onDisplayOff(elden_dpu_panel_sleep::isEnabled() && elden_dpu_direct::isActive());
+            const bool scanoutStopped = elden_dpu_panel_sleep::isEnabled() &&
+                (__atomic_load_n(&elden_dpu_panel_scanout_stopped, __ATOMIC_ACQUIRE) != 0u);
+            elden_dpu_mm0::onDisplayOff(scanoutStopped);
         } else {
             if(&elden_gpu_idle_votes_wake)elden_gpu_idle_votes_wake();
             elden_dpu_mm0::onDisplayOn();
@@ -1556,6 +1595,15 @@ public:
         // synchronous CPU surfaces, with no GPU or display fence fabricated.
         OSObject *surface=nullptr;
         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+        struct EffSurfGuard { OSObject *obj; ~EffSurfGuard() { OSSafeReleaseNULL(obj); } } effGuard = {nullptr};
+        if(!surface) {
+            effGuard.obj=takeValidatedEffSurf(request);
+            if(effGuard.obj && effGuard.obj->metaCast("IOSurface")) {
+                surface=effGuard.obj;
+            } else {
+                OSSafeReleaseNULL(effGuard.obj);
+            }
+        }
         if(!surface && effTakeoverReq==request && effTakeoverSurf && effTakeoverSurf->metaCast("IOSurface")) {
             surface=effTakeoverSurf;
             effTakeoverReq=nullptr;effTakeoverSurf=nullptr;
@@ -2116,8 +2164,8 @@ public:
                nativeBgra(native_legacy_surface_format(effSurf0),native_legacy_surface_planes(effSurf0)) &&
                emem && emem->metaCast("IOMemoryDescriptor") &&
                native_legacy_surface_bounds(dw,dh,native_legacy_surface_stride(effSurf0),native_legacy_surface_allocation(effSurf0),emem->getLength())) {
-                effTakeoverReq=request;effTakeoverSurf=effSurf0;
-                surface=effSurf0;reason=0;accepted=true;
+                if(addValidated(request)){setValidatedEffSurf(request,effSurf0);reason=0;accepted=true;}
+                else{reason=7;accepted=false;}
                 static volatile uint32_t effTakeCount=0u;
                 const uint32_t tc=__atomic_add_fetch(&effTakeCount,1u,__ATOMIC_RELAXED);
                 if(tc<=16u || (tc&127u)==0u) {
@@ -2152,7 +2200,7 @@ public:
                     word(kRequestMasks),word(kRequestMasks+4u),word(kRequestMasks+8u));
             }
         }
-        if(accepted)addValidated(request);else removeValidated(request);
+        if(accepted){if(!addValidated(request)){accepted=false;reason=7;removeValidated(request);}}else removeValidated(request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
     // The original slot-188 caller passes a uint32_t output and consumes an

@@ -137,8 +137,8 @@ static void runtime_run(Context *c){
     c->runtime_start_error=rc;c->runtime_stack_started=!rc;
     log("\nELDEN_WIFI_RUNTIME start=%d linux-stage=%u master=%u command=%x\n",rc,nw_wifi_stats.stage,(unsigned)c->config.master_attempted,c->config.command);
     uint64_t report_at=0,slice=now(nullptr),scan_at=0;bool scan=false;unsigned scan_attempts=0;
-    /* Sprint 13A: DesignWare iMSI-RX SleepWatch state (onepluspad-2pro-macos WifiIrq.h) */
-    uint32_t sw_lost_streak=0,sw_fallback=0,sw_irq_wakes=0,sw_lost_total=0;
+    /* Sprint 13A/16.2B: DesignWare iMSI-RX SleepWatch state with split tx_kicks vs sw_irq_wakes. */
+    uint32_t sw_lost_streak=0,sw_fallback=0,sw_irq_wakes=0,sw_tx_kicks=0,sw_lost_total=0;
     bool sw_last_timed_out=false;uint32_t sw_last_slept_ms=0;
     while(!rc&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)&&elden_recovery_deadline_remaining()>20){
         c->runtime_stage=3;
@@ -168,10 +168,10 @@ static void runtime_run(Context *c){
         }
         if(t>=report_at){
             c->runtime_bss=nw_wifi_bss_count();
-            log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u sw_wakes=%u sw_lost=%u sw_fb=%u\n",
+            log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u sw_wakes=%u tx_kicks=%u sw_lost=%u sw_fb=%u\n",
                 nw_wifi_stats.stage,nw_wifi_stats.last_err,(unsigned long long)c->runtime_rounds,
                 __atomic_load_n(&c->msi.irq_count,__ATOMIC_RELAXED),c->runtime_irq_seen,c->runtime_bss,c->runtime_log_repeats,
-                sw_irq_wakes,sw_lost_total,sw_fallback);
+                sw_irq_wakes,sw_tx_kicks,sw_lost_total,sw_fallback);
             report_at=t+1000000;
         }
         if(!busy){
@@ -185,22 +185,25 @@ static void runtime_run(Context *c){
             }
             const uint64_t sleep_begin=now(nullptr);
             unsigned woken=__atomic_exchange_n(&c->transport_wake,0u,__ATOMIC_ACQ_REL);
-            if(!woken&&!__atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)&&
+            bool irq_woken=(__atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)!=0u);
+            if(!woken&&!irq_woken&&
                !__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
                 if(assert_wait_timeout((event_t)&c->transport_wake,THREAD_UNINT,wait_us,NSEC_PER_USEC)==THREAD_WAITING){
-                    if(__atomic_load_n(&c->transport_wake,__ATOMIC_ACQUIRE)||
-                       __atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)||
+                    irq_woken=(__atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)!=0u);
+                    if(__atomic_load_n(&c->transport_wake,__ATOMIC_ACQUIRE)||irq_woken||
                        __atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
                         clear_wait(current_thread(),THREAD_AWAKENED);
                         woken=1u;
                     } else {
                         wait_result_t wr=thread_block(THREAD_CONTINUE_NULL);
+                        irq_woken=(__atomic_load_n(&c->msi.pending,__ATOMIC_ACQUIRE)!=0u);
                         woken=(wr==THREAD_AWAKENED||__atomic_exchange_n(&c->transport_wake,0u,__ATOMIC_ACQ_REL)!=0u)?1u:0u;
                     }
                 }
             }
-            if(woken){
-                if(msi_sleep){++sw_irq_wakes;sw_lost_streak=0;sw_fallback=0;}
+            if(woken||irq_woken){
+                if(irq_woken){if(msi_sleep){++sw_irq_wakes;sw_lost_streak=0;sw_fallback=0;}}
+                else {++sw_tx_kicks;}
                 sw_last_timed_out=false;
             } else if(msi_sleep){
                 const uint64_t sleep_end=now(nullptr);

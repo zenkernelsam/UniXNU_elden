@@ -31,6 +31,24 @@ void elden_period_est_reset_nominal(EldenPeriodEstimator *est, uint64_t nominal_
 
 uint64_t elden_period_est_push(EldenPeriodEstimator *est, uint64_t vsync_ns) {
     if (est == NULL) return 0ULL;
+    /* Goal 16.2B: Reject non-monotonic timestamps and multi-frame idle gaps (> 2x nominal)
+     * so idle pauses never pollute the rolling VSync period estimate. */
+    if (est->count > 0U) {
+        const uint32_t prev_idx = (est->head + ELDEN_PERIOD_WIN_SIZE - 1U) & (ELDEN_PERIOD_WIN_SIZE - 1U);
+        const uint64_t prev_ns = est->timestamps_ns[prev_idx];
+        if (vsync_ns <= prev_ns) {
+            return est->estimated_period_ns;
+        }
+        const uint64_t dt = vsync_ns - prev_ns;
+        if (est->nominal_period_ns > 0ULL && dt > (est->nominal_period_ns * 2ULL)) {
+            est->outlier_clamps++;
+            est->count = 1U;
+            est->head = 1U;
+            est->timestamps_ns[0] = vsync_ns;
+            est->estimated_period_ns = est->nominal_period_ns;
+            return est->estimated_period_ns;
+        }
+    }
     est->timestamps_ns[est->head] = vsync_ns;
     est->head = (est->head + 1U) & (ELDEN_PERIOD_WIN_SIZE - 1U);
     if (est->count < ELDEN_PERIOD_WIN_SIZE) {

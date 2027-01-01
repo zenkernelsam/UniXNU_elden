@@ -54,7 +54,7 @@ def commands():
   } else {
     if (!gListUncached) cacheCivac (slot.utrd, 32);
     cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-    if (dataBytes && !gUfsProbing) {
+    if (dataBytes && !__atomic_load_n(&gUfsProbing, __ATOMIC_ACQUIRE)) {
       const void *dmaBuf = prds ? buffer : slot.data;
       const uintptr_t dmaVa = reinterpret_cast<uintptr_t>(dmaBuf);
       if (direction == 2U && (dmaVa & 63U) == 0U && (dataBytes & 63U) == 0U)
@@ -70,8 +70,14 @@ def commands():
     __asm__ volatile ("dmb oshld" ::: "memory");
   } else {
     cacheInvalidate (slot.ucd, kPrdtOffset);
-    if (dataBytes && direction != 1 && !gUfsProbing) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
-    else __asm__ volatile ("dmb oshld" ::: "memory");
+    if (dataBytes && direction != 1 && !__atomic_load_n(&gUfsProbing, __ATOMIC_ACQUIRE)) {
+      const void *rxBuf = buffer ? buffer : slot.data;
+      const uintptr_t rxVa = reinterpret_cast<uintptr_t>(rxBuf);
+      if ((rxVa & 63U) == 0U && (dataBytes & 63U) == 0U)
+        cacheInvalidate (rxBuf, dataBytes);
+      else
+        cacheCivac (rxBuf, dataBytes);
+    } else __asm__ volatile ("dmb oshld" ::: "memory");
   }''')
     text=replace(text,'  *ocs = state.ocs;','''  *ocs = state.ocs;
   if(end==UfsTransferEnd::Completed&&!nativeCompleteSlot(slot,port.lastDoorbell,state.ocs,state.interruptSeen)){
@@ -136,6 +142,7 @@ def completion():
 }''')
     text=replace(text,'static bool eldenUfsCompletionWait(uint32_t seen,uint64_t started,uint64_t deadline)',
                  'static bool eldenUfsCompletionWait(unsigned slot,uint32_t seen,uint64_t started,uint64_t deadline)')
+    text=replace(text,'!(read32(gHost.hc,0x58)&1)){','!(read32(gHost.hc,0x58)&gSlotGeom[slot].bit)){')
     text=text.replace('eldenUfsGeneration()','eldenUfsGeneration(slot)').replace('(event_t)&eldenUfsGen','(event_t)&gSlotGen[slot]')
     text+='''
 static void hostWaitCompletion(unsigned slot,uint32_t seen,uint64_t started,uint64_t deadline){
@@ -176,9 +183,9 @@ extern "C" void elden_ufs_queue_halt(){
     __atomic_store_n(&gQueueFinalStop,1u,__ATOMIC_RELEASE);
     thread_wakeup((event_t)&gQueuePool);
     if(gHost.hc){
-        for(unsigned w=0;w<50000u&&read32(gHost.hc,0x58);++w)IODelay(10);
+        for(unsigned w=0;w<50000u&&(read32(gHost.hc,0x58)||__atomic_load_n(&gOutstanding,__ATOMIC_ACQUIRE));++w)IODelay(10);
         hostWrite(0x24,0u); /* IE = 0 */
-        if(!read32(gHost.hc,0x58)){
+        if(!read32(gHost.hc,0x58)&&!__atomic_load_n(&gOutstanding,__ATOMIC_ACQUIRE)){
             hostWrite(0x18,0u); /* AHIT = 0 (disable Auto-H8) */
             hostWrite(0x60,0u); /* UTRLRSR RUN = 0 */
             for(unsigned w=0;w<10000u&&(read32(gHost.hc,0x60)&1u);++w)IODelay(10);
@@ -235,7 +242,8 @@ def source():
         eldenufs::UfsCoherentSmmuResult cres = {};
         int crc = eldenufs::eldenUfsProgramCoherentSmmu(cio, tblPa, &cres);
         if (crc == 0 && cres.active) {
-          gUfsCoherentBank = cres.bank; /* Retains tblDma; snoop-verified after hostStartQueue */
+          gUfsCoherentTblDma = tblDma; /* Retains tblDma until rollback; freed on snoop FAIL */
+          gUfsCoherentBank = cres.bank;
           gUfsCoherentPages = cres.pages;
           IOLog("ELDEN_UFS_COHERENT staged=1 bank=%u asid=%u cbar=%08x sctlr=%08x s2cr=%08x\\n",
                 cres.bank, cres.asid, cres.cbar, cres.sctlr, cres.s2cr);
@@ -261,9 +269,9 @@ def source():
         bool snoopOk = false;
         if (ref && probe && hostRead4k(0, 1, 1, ref) == kIOReturnSuccess && memcmp(ref, "EFI PART", 8) == 0) {
           memset(probe, 0x5a, 4096u); /* dirty CPU cache lines; NOT cleaned under gUfsProbing */
-          gUfsProbing = true;
+          __atomic_store_n(&gUfsProbing, 1u, __ATOMIC_RELEASE);
           const IOReturn prc = hostRead4k(0, 1, 1, probe);
-          gUfsProbing = false;
+          __atomic_store_n(&gUfsProbing, 0u, __ATOMIC_RELEASE);
           const uint32_t cbFsr = read32(gHost.smmu, (gUfsCoherentPages + gUfsCoherentBank) * 4096u + 0x58u);
           snoopOk = (prc == kIOReturnSuccess && cbFsr == 0u && memcmp(probe, ref, 4096u) == 0);
         }
@@ -284,6 +292,10 @@ def source():
             rio.route_set_bank = [](void *, uint32_t b, uint32_t cb, uint32_t c2) -> int { return (&elden_smmu_ufs_route_set_bank) ? elden_smmu_ufs_route_set_bank(b, cb, c2) : 0; };
             rio.route_set_slot = [](void *, uint32_t s, uint32_t smr, uint32_t s2cr) -> int { return (&elden_smmu_ufs_route_set_slot) ? elden_smmu_ufs_route_set_slot(s, smr, s2cr) : 0; };
             eldenufs::eldenUfsRollbackCoherentSmmu(rio, gUfsCoherentPages, gUfsCoherentBank);
+          }
+          if (gUfsCoherentTblDma) {
+            gUfsCoherentTblDma->release();
+            gUfsCoherentTblDma = nullptr;
           }
           gUfsCoherentBank = 0xffffffffu;
           IOLog("ELDEN_UFS_COHERENT active=0 snoop=FAIL fallback=bypass\\n");
