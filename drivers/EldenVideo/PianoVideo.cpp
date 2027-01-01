@@ -30,6 +30,7 @@
 // everything down after that step), piano-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
 // display's NOM_L1). Without piano-video the driver declines in probe() and maps nothing.
 #include "include/PianoDriverDefaults.h"
+#include "include/PianoPollBackoff.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -1666,18 +1667,23 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
 // The waiters' wake word (VideoIrq.h's contract; the VT decode worker and the VT encoder worker): arm before the
 // pump, wait after it. The IRIS A2H handler and the wire paths (piano_video_native_wake) end it early; the bound is
 // the caller's. With the line not live the wait is exactly the old one-millisecond poll.
+static PianoPollBackoff gNoIrqBackoff = {};
 extern "C" uint32_t piano_video_native_arm(void) { return gHw.waiter.now(); }
 extern "C" bool piano_video_native_wait(uint32_t seen,uint32_t ms,bool awaitingHfi)
 {
   if(!gHw.irqLive()){
-    IOSleep(1);
+    uint64_t nowMs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
+    nowMs /= 1000000ULL;
+    const uint32_t sleepMs = gNoIrqBackoff.step(awaitingHfi ? 4u : 16u, false, awaitingHfi, nowMs);
+    IOSleep(sleepMs);
     return false;
   }
   const bool woke = gHw.waiter.wait(seen,ms?ms:1);
   if (!woke && awaitingHfi) gHw.videoIrqMiss();
   return woke;
 }
-extern "C" void piano_video_native_wake(void) { gHw.waiter.kick(); }
+extern "C" void piano_video_native_wake(void) { gNoIrqBackoff.kick(); gHw.waiter.kick(); }
 extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
   if(!frame||!frame->memory||!gNativeOwner||!gNativeState.owns(sid)||frame->index>=stream::Raws)return -22;

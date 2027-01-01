@@ -175,8 +175,10 @@ int elden_pcie_endpoint_identify(EldenPcieEndpoint *e){
         if(pcie_cap&&pcie_cap<=0xf0u){
             uint32_t devctl=0;
             if((rc=rd(e,EldenPcieConfig,pcie_cap+0x08u,&devctl,false)))return fail(e,rc);
-            uint32_t next=(devctl&~(7u<<12))|(2u<<12);
-            if(next!=devctl&&(rc=wr(e,EldenPcieConfig,pcie_cap+0x08u,next)))return fail(e,rc);
+            /* Zero upper 16 bits (DevSta W1C) so RMW never clears pending error status bits. */
+            uint32_t cur_ctl=devctl&0x0000ffffu;
+            uint32_t next=(cur_ctl&~(7u<<12))|(2u<<12);
+            if(next!=cur_ctl&&(rc=wr(e,EldenPcieConfig,pcie_cap+0x08u,next)))return fail(e,rc);
         }
     }
     e->decode_enabled=true;e->stage=EldenEndpointChip;

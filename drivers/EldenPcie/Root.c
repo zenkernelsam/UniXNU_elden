@@ -71,25 +71,25 @@ static int clocks(EldenPcieRoot *r){
     /* gdsc_init: disable HW trigger/SW override, exact per-domain wait fields. */
     if((rc=update(r,EldenPcieGcc,0x6b004,0x00fff006,0x0022f000))||
        (rc=update(r,EldenPcieGcc,0x6c000,0x00fff006,0x00222000))||
-       (rc=update(r,EldenPcieGcc,0x5214c,5,0)))return rc;
+       (rc=update(r,EldenPcieGcc,0x5214c,5,0))){(void)clock_gate(r,false);return rc;}
     /* POLL_CFG_GDSCR is set on BOTH SM8750 domains: use +4/bit16, not bit31. */
     if((rc=wait_bits(r,EldenPcieGcc,0x6b008,1u<<16,1u<<16,2000))||
        (rc=wait_bits(r,EldenPcieGcc,0x6c004,1u<<16,1u<<16,2000))||
        (rc=update(r,EldenPcieGcc,0x6b008,1u<<11,1u<<11))||
-       (rc=update(r,EldenPcieGcc,0x6c004,1u<<11,1u<<11)))return rc;
+       (rc=update(r,EldenPcieGcc,0x6c004,1u<<11,1u<<11))){(void)clock_gate(r,false);return rc;}
     if((rc=rcg(r,0x6b084,1))||(rc=rcg(r,0x6b068,r->max_gen==3?0x605:1))||
        (rc=update(r,EldenPcieGcc,0x6b080,3,2))||
        (rc=update(r,EldenPcieGcc,0x52008,Vote8,Vote8))||
        (rc=update(r,EldenPcieGcc,0x52000,Vote0,Vote0))||
-       (rc=update(r,EldenPcieTcsr,8,1,1)))return rc;
+       (rc=update(r,EldenPcieTcsr,8,1,1))){(void)clock_gate(r,false);return rc;}
     r->io.delay_us(r->io.context,200);
-    if((rc=wait_bits(r,EldenPcieGcc,0x6b084,1,0,1000))||(rc=wait_bits(r,EldenPcieGcc,0x6b068,1,0,1000)))return rc;
+    if((rc=wait_bits(r,EldenPcieGcc,0x6b084,1,0,1000))||(rc=wait_bits(r,EldenPcieGcc,0x6b068,1,0,1000))){(void)clock_gate(r,false);return rc;}
     for(unsigned i=0;i<sizeof(branches)/sizeof(branches[0]);i++){
-        uint32_t v=0;rc=rd(r,EldenPcieGcc,branches[i].halt,&v,false);if(rc)return rc;
+        uint32_t v=0;rc=rd(r,EldenPcieGcc,branches[i].halt,&v,false);if(rc){(void)clock_gate(r,false);return rc;}
         if(branches[i].skip||(branches[i].hwcg&&(v&2u)))continue;
-        if((rc=wait_bits(r,EldenPcieGcc,branches[i].halt,1u<<31,0,1000)))return rc;
+        if((rc=wait_bits(r,EldenPcieGcc,branches[i].halt,1u<<31,0,1000))){(void)clock_gate(r,false);return rc;}
     }
-    if((rc=reset_block(r,0x6b000))||(rc=reset_block(r,0x6c01c)))return rc;
+    if((rc=reset_block(r,0x6b000))||(rc=reset_block(r,0x6c01c))){(void)clock_gate(r,false);return rc;}
     rc=clock_gate(r,false);if(!rc)r->clocks_ready=true;return rc;
 }
 static int parf(EldenPcieRoot *r){
@@ -110,7 +110,9 @@ static uint64_t phy_now(void *p){EldenPcieRoot *r=p;return r->io.now_us(r->io.co
 static void phy_delay(void *p,unsigned n){EldenPcieRoot *r=p;r->io.delay_us(r->io.context,n);}
 static int phy_pipe(void *p){
     EldenPcieRoot *r=p;int rc=clock_gate(r,true);if(rc)return rc;
-    rc=update(r,EldenPcieGcc,0x6b080,3,0);if(rc)return rc;return clock_gate(r,false);
+    rc=update(r,EldenPcieGcc,0x6b080,3,0);
+    int grc=clock_gate(r,false);
+    return rc?rc:grc;
 }
 static uint8_t bdf_hash(uint16_t bdf){
     uint8_t crc=0,bytes[2]={(uint8_t)(bdf>>8),(uint8_t)bdf};

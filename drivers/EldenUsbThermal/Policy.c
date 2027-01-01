@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Policy.h"
 int elden_usb_thermal_decision(unsigned port,bool known,int mc,bool battery_known,int bc){
-    if(port<1||port>2||!known||mc<-40960||mc>130048)return EldenThermalKeep;
+    if(port<1||port>2||!known||mc<-40960)return EldenThermalKeep;
+    if(mc>130048)return EldenThermalHigh;
     int deci=mc/100;
     /* The original kernel uses DIV_ROUND_CLOSEST on centidegrees. */
     bool battery=battery_known&&bc>=-4000&&bc<=9000;

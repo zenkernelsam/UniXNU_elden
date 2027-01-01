@@ -429,7 +429,13 @@ void smmuRestoreForCdc() {
         gSmmu.va[(0x800 + 4 * slot) / 4] = gSavedSmr;
         barrier();
     }
-    if (elden_smmu_usb_route_set_slot) (void)elden_smmu_usb_route_set_slot(slot, 0u, 0x0300006eu);
+    if (elden_smmu_usb_route_set_slot) {
+        (void)elden_smmu_usb_route_set_slot(
+            slot,
+            gHadPriorSidRoute ? gSavedSmr : 0u,
+            gHadPriorSidRoute ? gSavedS2cr : 0x0300006eu);
+    }
+    gHadPriorSidRoute = false;
     if (cb) {
         cb[kCbSctlr / 4] = 0;
         barrier();

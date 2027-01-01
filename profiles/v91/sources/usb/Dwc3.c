@@ -639,6 +639,15 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             d->in_ring_inflight--;
         }
         if (type == DWC3_DEPEVT_XFERCOMPLETE) {
+            for (unsigned si = 0; si < IN_RING_SLOTS; si++) {
+                struct dwc3_trb *rt = in_ring_trb(d, si);
+                rt->ctrl = 0;
+                rt->size = 0;
+                sync(d, rt, 16u, DWC3_TO_DEVICE);
+            }
+            d->in_ring_prod = 0;
+            d->in_ring_cons = 0;
+            d->in_ring_inflight = 0;
             d->active[EP_IN] = 0;
             d->in_ring_started = 0;
         }

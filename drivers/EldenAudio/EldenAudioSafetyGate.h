@@ -91,6 +91,8 @@ typedef struct {
     EldenAudioGateStats  stats;
     int16_t              last_nonzero_sample;
     uint32_t             dc_run_len;
+    int16_t              last_nonzero_ch[2];
+    uint32_t             dc_run_ch[2];
     uint32_t             burst_frames_used;
     bool                 initialized;
 } EldenAudioGate;

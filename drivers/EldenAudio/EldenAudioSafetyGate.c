@@ -167,6 +167,10 @@ void elden_audio_gate_kill_switch(EldenAudioGate *gate,
     gate->stats.kill_switch_trips++;
     gate->dc_run_len = 0U;
     gate->last_nonzero_sample = 0;
+    gate->dc_run_ch[0] = 0U;
+    gate->dc_run_ch[1] = 0U;
+    gate->last_nonzero_ch[0] = 0;
+    gate->last_nonzero_ch[1] = 0;
 }
 
 void elden_audio_gate_reset_faults(EldenAudioGate *gate) {
@@ -177,6 +181,10 @@ void elden_audio_gate_reset_faults(EldenAudioGate *gate) {
     gate->stats.kill_switch_latched = false;
     gate->dc_run_len = 0U;
     gate->last_nonzero_sample = 0;
+    gate->dc_run_ch[0] = 0U;
+    gate->dc_run_ch[1] = 0U;
+    gate->last_nonzero_ch[0] = 0;
+    gate->last_nonzero_ch[1] = 0;
     gate->burst_frames_used = 0U;
 }
 
@@ -214,9 +222,14 @@ int elden_audio_gate_process_frame(EldenAudioGate *gate,
     }
 
     int64_t sum = 0;
+    int64_t sum_ch[2] = {0, 0};
+    size_t count_ch[2] = {0, 0};
     for (size_t i = 0U; i < count; ++i) {
+        const size_t ch = i & 1U;
         int16_t s = in_samples[i];
         sum += (int64_t)s;
+        sum_ch[ch] += (int64_t)s;
+        count_ch[ch]++;
 
         uint16_t abs_in = (s == (int16_t)-32768) ? 32768U
                         : (uint16_t)(s < 0 ? -(int32_t)s : (int32_t)s);
@@ -224,7 +237,7 @@ int elden_audio_gate_process_frame(EldenAudioGate *gate,
             gate->stats.peak_in_abs = abs_in;
         }
 
-        /* Consecutive identical non-zero DC run detector */
+        /* Consecutive identical non-zero DC run detector (mono + per-channel). */
         if (s != 0 && s == gate->last_nonzero_sample) {
             gate->dc_run_len++;
         } else if (s != 0) {
@@ -234,8 +247,23 @@ int elden_audio_gate_process_frame(EldenAudioGate *gate,
             gate->last_nonzero_sample = 0;
             gate->dc_run_len = 0U;
         }
+        /* Per-channel detector catches alternating stereo rails (+32767/-32767) and +-1 LSB jitter. */
+        if (s != 0) {
+            int32_t diff = (int32_t)s - (int32_t)gate->last_nonzero_ch[ch];
+            if (diff < 0) diff = -diff;
+            if (gate->last_nonzero_ch[ch] != 0 && diff <= 1) {
+                gate->dc_run_ch[ch]++;
+            } else {
+                gate->last_nonzero_ch[ch] = s;
+                gate->dc_run_ch[ch] = 1U;
+            }
+        } else {
+            gate->last_nonzero_ch[ch] = 0;
+            gate->dc_run_ch[ch] = 0U;
+        }
 
-        if (gate->dc_run_len >= gate->policy.max_dc_run_samples) {
+        if (gate->dc_run_len >= gate->policy.max_dc_run_samples ||
+            gate->dc_run_ch[ch] >= gate->policy.max_dc_run_samples) {
             gate->stats.dc_fault_latched = true;
             gate->stats.dc_fault_trips++;
             elden_audio_zero_pcm16(out_samples, count);
@@ -266,11 +294,20 @@ int elden_audio_gate_process_frame(EldenAudioGate *gate,
         out_samples[i] = y;
     }
 
-    /* Frame mean-DC offset protection for blocks >= 32 samples */
+    /* Frame mean-DC offset protection (mono + per-channel so +32767/-32767 cannot cancel). */
     if (count >= ELDEN_AUDIO_DC_MEAN_MIN_FRAMES) {
         int64_t abs_sum = (sum < 0) ? -sum : sum;
         int64_t mean_abs = abs_sum / (int64_t)count;
-        if (mean_abs >= (int64_t)ELDEN_AUDIO_DC_MEAN_LIMIT_PCM16) {
+        bool ch_dc = false;
+        for (size_t ch = 0U; ch < 2U; ++ch) {
+            if (count_ch[ch] >= (ELDEN_AUDIO_DC_MEAN_MIN_FRAMES / 2U)) {
+                int64_t cs = (sum_ch[ch] < 0) ? -sum_ch[ch] : sum_ch[ch];
+                if (cs / (int64_t)count_ch[ch] >= (int64_t)ELDEN_AUDIO_DC_MEAN_LIMIT_PCM16) {
+                    ch_dc = true;
+                }
+            }
+        }
+        if (mean_abs >= (int64_t)ELDEN_AUDIO_DC_MEAN_LIMIT_PCM16 || ch_dc) {
             gate->stats.dc_fault_latched = true;
             gate->stats.dc_fault_trips++;
             elden_audio_zero_pcm16(out_samples, count);

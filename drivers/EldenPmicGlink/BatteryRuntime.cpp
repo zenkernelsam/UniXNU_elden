@@ -49,8 +49,8 @@ uint64_t nowMs(void) {
 bool ucsiExplicitlyDisconnected(void) {
     if(!&elden_ucsi_stats[0] || !&elden_ucsi_ports[0][0])return false;
     if(__atomic_load_n(&elden_ucsi_stats[0],__ATOMIC_ACQUIRE)!=2u)return false;
-    return (__atomic_load_n(&elden_ucsi_ports[0][0],__ATOMIC_ACQUIRE)&1u)==0u &&
-           (__atomic_load_n(&elden_ucsi_ports[1][0],__ATOMIC_ACQUIRE)&1u)==0u;
+    return (__atomic_load_n(&elden_ucsi_ports[0][0],__ATOMIC_ACQUIRE)&(1u<<19))==0u &&
+           (__atomic_load_n(&elden_ucsi_ports[1][0],__ATOMIC_ACQUIRE)&(1u<<19))==0u;
 }
 struct EldenAdapterPower {
     bool valid;
@@ -164,7 +164,6 @@ public:
         const bool acPendingDrop=(debounceState==EldenAcDebouncePending);
         if(acPendingDrop) {
             eff.external=(debouncedExternal!=0);
-            if(eff.external) {eff.warn=false;eff.critical=false;}
         }
         setBatteryInstalled(eff.present);setExternalConnected(eff.external);
         /* Match UniXNU-sheng PR #147 (e321195): powerd reads AppleRawExternalConnected

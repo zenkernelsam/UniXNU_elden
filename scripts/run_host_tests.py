@@ -56,6 +56,7 @@ def main() -> int:
     run([sys.executable, "tests/test_goal162a_batch2.py"], "test_goal162a_batch2")
     run([sys.executable, "tests/test_goal162a_batch3_contracts.py"], "test_goal162a_batch3_contracts")
     run([sys.executable, "tests/test_goal162a_batch4.py"], "test_goal162a_batch4")
+    run([sys.executable, "tests/test_goal162bc_contracts.py"], "test_goal162bc_contracts")
 
     with tempfile.TemporaryDirectory(prefix="elden-host-tests-") as td:
         tdir = pathlib.Path(td)
@@ -151,6 +152,14 @@ def main() -> int:
         bin_162b4 = tdir / "test_goal162a_batch4"
         run([cc, "-std=c11", *asan, "-I", ".", "tests/test_goal162a_batch4.c", "-o", str(bin_162b4)], "compile-test_goal162a_batch4")
         run([str(bin_162b4)], "run-test_goal162a_batch4")
+
+        obj_uth = tdir / "UsbThermalPolicy.o"
+        obj_aud = tdir / "EldenAudioSafetyGate.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenUsbThermal", "-c", "drivers/EldenUsbThermal/Policy.c", "-o", str(obj_uth)], "compile-UsbThermalPolicy")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenAudio", "-c", "drivers/EldenAudio/EldenAudioSafetyGate.c", "-o", str(obj_aud)], "compile-EldenAudioSafetyGate")
+        bin_162bc = tdir / "test_goal162bc"
+        run([cc, "-std=c11", *asan, "-I", ".", "tests/test_goal162bc_offline.c", str(obj_uth), str(obj_aud), "-o", str(bin_162bc)], "compile-test_goal162bc")
+        run([str(bin_162bc)], "run-test_goal162bc")
 
     # 3. Symbol reachability check for libEldenWave142Hw2Guards.a (optional if archive present)
     guards_ar = pathlib.Path("/root/elden-r86-work/stage7-fullstack-h37d-110g/wave142hw2_ar/libEldenWave142Hw2Guards.a")
