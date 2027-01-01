@@ -327,19 +327,20 @@
   - **Touch**：`1,399,808` frames / `104,069` reports / `104,069` hid / `edge=1,1318,122,0`。
 - **回切 Stock Android 16 状态**：**已完成并 4/4 ADB 验收通过** — 手动进 fastboot 后经 `flash_verified_boot.py --write`（`9020/9020` sectors 读回校验 OK）刷回 `signing\phase5_resign\boot_signed.img`（`SHA-256: 8b8e72dad85a65d3bf6fc2c6b2a88064d0487e4696ae578e9fd4c46a33565890`）；ADB 实测 `verifiedbootstate=green`、`vbmeta.device_state=locked`、`flash.locked=1`、`sys.boot_completed=1`、`mWakefulness=Dozing`、`level=81%`、`voltage=4229 mV`、`temperature=30.5°C`、`status=2 (USB charging)`；`_relay/LOCK.json = IDLE_STOCK`。*(注：软重启 RPC 此前触发 `ELDEN_DATA UNMOUNT_WARN path=/private/var err=2 → REBOOT_FENCE refused (rc=16)`，已登记为 `G16.1-AUTO-01` P0 首修项。)*
 
-### 8.4 2027-01-01 Goal 16.1 元旦夜无人值守执行结案（`v5b` / `v6` / `v7` / `v7b`）
+### 8.4 2027-01-01 Goal 16.1 元旦夜无人值守执行结案与未完成总账（`v5b` / `v6` / `v7` / `v7b`）
 
+- **总状态**：**Goal 16.1 未全部完成**（`5 PASS / 1 PARTIAL / 1 BLOCKED / 5 DEFERRED` + 辅助项 `G16.1-NET-01`）；完整总账见 `D:\Desktop\Git\Patch\Y700-Elden\doc\GOAL-16.1-SSOT.md §5`。
 - **主线与受保护文件**：`UniXNU_elden main == origin/main == 5614cb4` 保持零改动；全部 12 个受保护/SHA 锁定文件相对 `5614cb4` 保持 `0 diff`。
-- **实机验证通过**：
+- **实机验证通过（5 项）**：
   - `G16.1-AUTO-01`：`libShengUfs.a` 重建 + 幂等 `elden_data_fence_reset_ready()` + halt 期同步，实机 **`6/6` 连续干净回 Fastboot**（`v5b` ×2、`v6→v7`、`v7→v7b`、`v7b→v6`、`v6→Stock`）。
   - `G16.1-PWR-01`：`ELDEN_GPU_STAT`（5 s）+ `/proc` `proc_pidinfo`（`cpu_ms`/`rss_mb`/`thr`/`csw`/`flt`）实机生效。
   - `G16.1-PWR-02`：`v6` 开启 `elden-touch-fast=0 elden-touch-latch=1` → 空载 Touch 帧 `33,024 → 1,536`（`21.5×`）、`kernel_task csw` `-44.0%`、亮屏待机 `~2.92 W @ 23.3°C`、息屏待机 `~1.4 W`；`v7` 夜间连续浸泡 `9+` 小时 **`0 GPU_FAULT / 0 SMMU_FAULT / 0 WATCHDOG / 0 panic`**。
   - `G16.1-FP-01`：`native_sync scanned=14 ok=12 skip=2 fail=0`、`boot_sync rc=0`。
-  - `G16.1-FP-03`：`/health`、`/fp-engine`、`/sapd-health`、`/stageb-diag`、`/net-diag`（`1.1.1.1:443 -> OK`, `dns www.apple.com -> OK`）、`/ux-diag`、`/apps`（唯一 `com.tencent.smoba 12.2.10104`）全部 HTTP 200。
-  - `G16.1-UX-01`：`v7b` 修复 `ScanTime` Push/Pop 单位泄漏缺陷（`0xa4`/`0xb4`），通过 `ci_kernel_check.py 4/4`、`0 FP/SIMD`、`mod_init=824 B` 与实机启动（`ELDEN_PEN report3=82`, `range=1→0`, `0` 故障）；真机手指 Dock 手势待人工复核。
-- **诚实阻塞 / 顺延**：
-  - `G16.1-FP-04`（App Store 自动搜索并点击 `V2Box` 已购云图标）：`BLOCKED_LOCKSCREEN_AUTO_UNLOCK` — `v7`、`v7b` 与回退 `v6`（`sbs_rc=0`, `AppStore pid=296`）均复现 `COM13` 自动解锁后 `frame-hd` 停留在同一锁屏帧（字节 SHA 不变），非 `v7` HID 回归；待人工解锁态实测或排查锁屏 `frame-hd` 刷新。
-  - `G16.1-NET-01`：`/usr/sbin/ipconfig` 缺失（`errno=2`），但 `en0` 可在 ~30–60 s 自动恢复 `0.0.0.0`。
-  - `G16.1-FP-02`（CiscoMac 缺 `/private/tmp/aas-y700/unicorn-cache`）、`G16.1-PWR-03`（`sw_wakes ≈ 1.97× irq`）、`G16.1-PWR-04`、`G16.1-FPS-01`、`G16.1-UX-02` 均标记 `DEFERRED`。
+  - `G16.1-FP-03`：`/health`、`/fp-engine`、`/sapd-health`、`/stageb-diag`、`/net-diag`（`1.1.1.1:443 -> OK`, `dns www.apple.com -> OK`）、`/ux-diag`、`/apps`（唯一 `com.tencent.smoba 12.2.10104`）全部 HTTP 200。*(注：`ELDEN_FPDEC_STATUS err=0` 沿用 `v2`/`v4` 实测，本轮 `v6`/`v7` 未重复拉起 `smoba`。)*
+- **未完成事项（1 PARTIAL + 1 BLOCKED + 5 DEFERRED + 1 辅助缺陷）**：
+  - `G16.1-UX-01` [`PARTIAL`]：`v7b`（`635f5bc`）修复 `ScanTime` Push/Pop 单位泄漏缺陷（`0xa4`/`0xb4`），通过 `ci_kernel_check.py 4/4`、`0 FP/SIMD`、`mod_init=824 B` 与实机启动（`ELDEN_PEN report3=82`, `range=1→0`, `0` 故障）；真机手指慢滑 Dock / 多任务 / Pencil 手感待人工复核。
+  - `G16.1-FP-04`（App Store 自动搜索并点击 `V2Box` 已购云图标）[`BLOCKED`]：复核 `gb6t2-combo-gpu` 与 `v6` 日志证实解锁与拉起流程完全一致（`tap(30000,16384)` → `Home` → `swipe-landscape` → `LAUNCH_SBS sbs_rc=0` → `ELDEN_GPU_UC mount proc=AppStore ok=1`）；真正阻塞视觉自动化的是 **`frame-hd`（`preview2Worker`）读取旧 GOP `vramBase`（stride `7616`）而非 `DPU Direct` 当前扫描缓冲（`iova=0x10000000/0x12000000`, stride `7680`），且 `/screen` 报 `iosurface_create` 500**（`v6`/`v7`/`v7b` 上 `frame-hd` 均停在旧暗屏锁屏帧，非 `v7` HID 回归）。*(未有真屏截图前仍不 100% 排除锁屏未划开/密码情况。)*
+  - `G16.1-NET-01` [`PARTIAL`]：`/usr/sbin/ipconfig` 缺失（`/net-renew` 返 `errno=2`），但 `en0` 可在 ~30–60 s 自动恢复 `0.0.0.0`。
+  - `G16.1-FP-02`（CiscoMac 缺 `/private/tmp/aas-y700/unicorn-cache`）、`G16.1-PWR-03`（`sw_wakes=65,184` vs `irq=33,127`, `1.97×`）、`G16.1-PWR-04`（`EXC_GUARD` / 340 进程）、`G16.1-FPS-01`（`libraries*.data` 冷编译冻屏 / `120 Hz` 功耗比未改冻结 Metal 未复测）、`G16.1-UX-02`（`artwork-device-subtype=2732` vs 16:10 黑边）均为 **`DEFERRED`**。
 - **Stock Android 16 绿锁恢复**：**4/4 ADB PASS** — `boot_signed.img`（`8b8e72dad85a65d3bf6fc2c6b2a88064d0487e4696ae578e9fd4c46a33565890`, `9020/9020` sectors）；`green` / `locked` / `flash.locked=1` / `sys.boot_completed=1` / `mWakefulness=Dozing` / `52%` / `3931 mV` / `22.3°C` / `USB charging`；`_relay/LOCK.json = IDLE_STOCK`。
 
