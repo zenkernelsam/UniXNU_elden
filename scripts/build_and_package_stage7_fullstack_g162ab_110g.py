@@ -94,17 +94,19 @@ EXPECTED_LAN_SHA = 'a15f26a71129c48cf00c2a8458b86dab0974e3edb9061dc0c41c3923994c
 PAYLOAD_SECTORS = 172032  # 84 MiB FAT16
 
 PENDING_OPT_IN_GATES = [
-    'elden-gpu-llcc=1',
-    'elden-dpu-ubwc=1',
-    'elden-dpu-multilayer=1',
+    'elden-gpu-llcc=1 (default =0)',
+    'elden-dpu-ubwc=1 (default =0)',
+    'elden-dpu-multilayer=1 (default =0)',
     'elden-video=4 (CI only; daily=1)',
-    'elden-prime-first=1 (promoted in H39b; kill-switch =0)',
-    'elden-thermal-profile=1 (promoted in H39b; kill-switch =0)',
     'elden-sc-turbo=1 (A/B rejected in Sprint 16B; kept =0)',
-    'native-ufs-wb=1 (WriteBooster opt-in; default =0)',
     'elden-idle-flush=1 (Oryon WFI set/way flush opt-in; default =0)',
-    'elden-gpu-idle-filter=0 (default =1; kill-switch =0)',
-    'efcc=1 (PENDING_PHASE4A)',
+    'efcc=1 (PENDING_PHASE4A; default =0)',
+]
+
+PROMOTED_KILL_SWITCHES = [
+    'elden-prime-first=0 (default =1, promoted in H39b)',
+    'elden-thermal-profile=0 (default =1, promoted in H39b)',
+    'elden-gpu-idle-filter=0 (default =1, G16.2-PWR-01)',
 ]
 
 
@@ -588,6 +590,17 @@ def build_all() -> None:
         '  int derr=eldenUnmountMountPath("/private/var","apfs",true);',
         'EldenSdamRecovery.inc unmount /usr/lib overlay before /private/var',
     )
+    _sd_t = rep_once(
+        _sd_t,
+        '  char line[160];snprintf(line,sizeof(line),"\\nELDEN_RECOVERY PANIC_WAIT session=%s seconds=180 route=sdam-v7\\n",gEldenSdam.session);eldenSdamLog(line);\n'
+        '  do{eldenSmpPanicPet();elden_usb_panic_drain();__asm__ volatile("mrs %0,cntpct_el0":"=r"(now));IODelay(1000);}while(now-start<hz*180ULL);',
+        '  unsigned earlyWdt=1u;\n'
+        '  PE_parse_boot_argn("elden-early-wdt",&earlyWdt,sizeof(earlyWdt));\n'
+        '  const uint64_t waitSec=(earlyWdt!=0u)?15ULL:180ULL;\n'
+        '  char line[160];snprintf(line,sizeof(line),"\\nELDEN_RECOVERY PANIC_WAIT session=%s seconds=%llu early_wdt=%u route=sdam-v7\\n",gEldenSdam.session,(unsigned long long)waitSec,earlyWdt?1u:0u);eldenSdamLog(line);\n'
+        '  do{eldenSmpPanicPet();elden_usb_panic_drain();__asm__ volatile("mrs %0,cntpct_el0":"=r"(now));IODelay(1000);}while(now-start<hz*waitSec);',
+        'EldenSdamRecovery.inc 15s panic-wait cap when elden-early-wdt=1',
+    )
     _sd_p.write_text(_sd_t, 'utf-8')
     shutil.copy2(MAIN / 'profiles/v91/sources/usb/Dwc3.c', ufs_src_dir / 'Dwc3.c')
     shutil.copy2(MAIN / 'profiles/v91/sources/usb/Dwc3.h', ufs_src_dir / 'Dwc3.h')
@@ -622,12 +635,10 @@ def build_all() -> None:
     _require(mod_init_size(new_ufs_o) == mod_init_size(ufs_ar_dir / 'ShengUfs.o'), 'ShengUfs mod_init changed')
     assert_sym_parity(ufs_ar_dir / 'ShengUfs.o', new_ufs_o, 'ShengUfs.o')
     record('ShengUfs.o', 'libShengUfs.a', new_ufs_o, [
-        'drivers/EldenUfsQueue/NativeSource.py',
-        'drivers/EldenUfsQueue/NativePrelude.inc',
-        'drivers/EldenUfsWait/EldenUfsCompletion.inc',
-        'scripts/driver-patches/EldenSdamRecovery.inc',
-        'drivers/EldenUfsQueue/WriteBooster.h',
-        'drivers/EldenUfsQueue/UfsDeliverPool.h',
+        'H39B ufs_src/NativeUfs.cpp (ELDEN_DATA_STORE production base)',
+        'H39B ufs_src/RootCommands.h + surgical 64B aligned dc ivac delta',
+        'H39B ufs_src/EldenUfsCompletion.inc (gSlotGeom[slot].bit already present) + surgical gOutstanding halt drain delta',
+        'H39B ufs_src/EldenSdamRecovery.inc + surgical /usr/lib unmount & 15s elden-early-wdt panic-wait cap deltas',
     ])
 
     # EldenDwc3.o (job 583)
@@ -1653,7 +1664,7 @@ def build_all() -> None:
     print('[PASS] 10. libEldenVideo.a rebuilt (PianoVideo lock-free atomics, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
-    # 11. libEldenWave142Hw2Guards.a: EldenWifiR159Keepalive.o + EldenAudioSafetyGate.o
+    # 11. libEldenWave142Hw2Guards.a: EldenWifiR159Keepalive.o + AudioPcm.o + AudioReachTopology.o
     # ==================================================================
     w142_ar_dir = WORK / 'wave142hw2_ar'
     w142_ar_dir.mkdir()
@@ -1668,7 +1679,10 @@ def build_all() -> None:
     assert_zero_fp(new_r159_o, 'EldenWifiR159Keepalive.o')
     _require(mod_init_size(new_r159_o) == 0, 'EldenWifiR159Keepalive mod_init != 0')
     assert_sym_parity(w142_ar_dir / 'EldenWifiR159Keepalive.o', new_r159_o, 'EldenWifiR159Keepalive.o')
-    record('EldenWifiR159Keepalive.o', 'libEldenWave142Hw2Guards.a', new_r159_o, ['drivers/EldenWifi/EldenWifiR159Keepalive.c'])
+    record('EldenWifiR159Keepalive.o', 'libEldenWave142Hw2Guards.a', new_r159_o, [
+        'drivers/EldenWifi/EldenWifiR159Keepalive.c',
+        'drivers/EldenWifi/EldenWifiR159Keepalive.h',
+    ])
 
     new_aud_o = WORK / 'AudioPcm.o'
     aud_dir = MAIN / 'drivers/EldenAudio'
@@ -2001,6 +2015,8 @@ def build_all() -> None:
         make_img('boot-signed-g162ab-110g-165hz-ux-optA-sc14-st2388.img', args_ux_optA, tc_prod, gpu_prod, h39c_m['images'][1]['args_len'], max_args=1023, require_nonpos_delta=False),
         make_img('boot-signed-g162ab-110g-165hz-ux-optB-sc11-st2388.img', args_ux_optB, tc_prod, gpu_prod, h39c_m['images'][1]['args_len'], max_args=800, require_nonpos_delta=True),
     ]
+    images[2]['note'] = 'Explicit G16.1-UX-02 A/B Option A: adds elden-subtype=2388 elden-mg-clean=1 (+36 B vs H39c baseline; 806/1023 B)'
+    images[3]['note'] = 'Explicit G16.1-UX-02 A/B Option B: elden-screen-class=11; relies on ArmDTPlatform.cpp default subtype 2388u (0 B delta)'
 
     git_head = os.environ.get('G162AB_GIT_HEAD', '').strip()
     if not git_head:
@@ -2025,8 +2041,15 @@ def build_all() -> None:
         'non_xnu_reference_only_notes': [
             'drivers/EldenHaptics/upstream/aw86927.c (BIT(4) fix): upstream Linux reference only, not linked into XNU libEldenHaptics.a',
         ],
+        'staged_not_linked_in_h39_base_notes': [
+            'drivers/EldenUfsQueue/WriteBooster.h (default off) & UfsDeliverPool.h: host-tested standalone headers, NOT #included or wired into H39B NativeUfs.cpp yet',
+            'drivers/EldenUfsQueue/NativePrelude.inc & NativeSource.py (atomic gUfsProbing + gUfsCoherentTblDma snoop-FAIL free): repo coherent-SMMU generator only; H39B production NativeUfs.cpp does not use gUfsProbing/gUfsCoherentTblDma',
+            'scripts/driver-patches/EldenSdamRecovery.inc (gEldenStopTasks parallel shutdown fan-out): staged in repo; H39B ufs_src lacks elden_{video,audio}_stop_for_reboot hooks, only /usr/lib unmount + 15s elden-early-wdt panic-wait cap are patched into ShengUfs.o',
+            'Station.o (G16.2-WIFI-01 tx_staging removal): H39A production wifi_station/Station.cpp already sends f->bytes directly with zero tx_staging copy; dead static buffer also removed from repo Station.cpp',
+        ],
         'vm_fault_double_unlock_avoided': 'patches/xnu/06-w52s18-work-interval-cs-skip-vmtc.patch left unchanged because vm_fault.c done: already unlocks object on kr != KERN_SUCCESS && object != NULL',
         'pending_opt_in_gates': PENDING_OPT_IN_GATES,
+        'promoted_kill_switches': PROMOTED_KILL_SWITCHES,
         'images': images,
     }
     mp = OUT_WIN / 'manifest-g162ab-110g.json'

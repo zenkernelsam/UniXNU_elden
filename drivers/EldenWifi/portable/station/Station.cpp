@@ -333,7 +333,6 @@ static void ps_turn(uint64_t now){
     ps_step=0;ps_applied=want;++ps_changes;ps_fail_streak=0;ps_backoff_until_ms=0;
     notice(804,want?"station power save BMPS enabled":"station power save CAM active");
 }
-static uint8_t tx_staging[PIANO_WIFI_NET_FRAME_MAX];
 static uint32_t transmit(uint64_t now){
     const bool batch=(wifi_perf_flags&kWifiPerfTxBatch)!=0u;
     const unsigned max_budget=batch?64u:16u;
