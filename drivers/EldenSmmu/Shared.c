@@ -409,7 +409,7 @@ int elden_smmu_shared_commit(EldenSmmuShared *storage,uint64_t owner,uint64_t ep
                     else if(observed[idx].smr!=(0x80000000u|bt_sid)||observed[idx].s2cr!=0u)diag=0x8100u;
                 }
                 if(brc||observed[idx].smr!=(0x80000000u|bt_sid)||observed[idx].s2cr!=0u){
-                    s->status.writes++;
+                    s->status.writes+=2u;
                     (void)s->ops.io.write32(s->ops.io.cookie,0x800+4*slot,0u);
                     (void)s->ops.io.write32(s->ops.io.cookie,0xc00+4*slot,InvalidS2cr);
                     (void)s->ops.io.barrier(s->ops.io.cookie);

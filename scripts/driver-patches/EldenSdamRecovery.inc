@@ -226,7 +226,7 @@ static struct EldenStopTask gEldenStopTasks[]={
 static void eldenStopWorker(void *arg,wait_result_t){
   struct EldenStopTask *task=static_cast<struct EldenStopTask *>(arg);
   if(task && task->fn){
-    task->result=task->fn();
+    __atomic_store_n(&task->result,task->fn(),__ATOMIC_RELEASE);
     __atomic_fetch_or(&gEldenStopDoneMask,task->bit,__ATOMIC_RELEASE);
   }
   thread_terminate(current_thread());
@@ -287,7 +287,7 @@ static void eldenRecoveryShutdown(void){
   }
   for(unsigned i=0;i<taskCount;++i){
     if(!(targetMask&gEldenStopTasks[i].bit))continue;
-    char sline[128];snprintf(sline,sizeof(sline),"\n%s RPC stop=%d done=%u\n",gEldenStopTasks[i].name,gEldenStopTasks[i].result,(doneMask&gEldenStopTasks[i].bit)?1u:0u);eldenSdamLog(sline);
+    char sline[128];snprintf(sline,sizeof(sline),"\n%s RPC stop=%d done=%u\n",gEldenStopTasks[i].name,__atomic_load_n(&gEldenStopTasks[i].result,__ATOMIC_ACQUIRE),(doneMask&gEldenStopTasks[i].bit)?1u:0u);eldenSdamLog(sline);
   }
   if(eldenShutdownNowTicks()<deadlineTicks)IOSleep(200);
   // The only writable filesystem is a volatile, size-checked RAM Data volume.

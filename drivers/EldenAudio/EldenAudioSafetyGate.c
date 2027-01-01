@@ -171,6 +171,7 @@ void elden_audio_gate_kill_switch(EldenAudioGate *gate,
     gate->dc_run_ch[1] = 0U;
     gate->last_nonzero_ch[0] = 0;
     gate->last_nonzero_ch[1] = 0;
+    gate->dc_phase = 0U;
 }
 
 void elden_audio_gate_reset_faults(EldenAudioGate *gate) {
@@ -185,6 +186,7 @@ void elden_audio_gate_reset_faults(EldenAudioGate *gate) {
     gate->dc_run_ch[1] = 0U;
     gate->last_nonzero_ch[0] = 0;
     gate->last_nonzero_ch[1] = 0;
+    gate->dc_phase = 0U;
     gate->burst_frames_used = 0U;
 }
 
@@ -225,7 +227,8 @@ int elden_audio_gate_process_frame(EldenAudioGate *gate,
     int64_t sum_ch[2] = {0, 0};
     size_t count_ch[2] = {0, 0};
     for (size_t i = 0U; i < count; ++i) {
-        const size_t ch = i & 1U;
+        const size_t ch = (size_t)(gate->dc_phase & 1U);
+        gate->dc_phase = (uint8_t)(ch ^ 1U);
         int16_t s = in_samples[i];
         sum += (int64_t)s;
         sum_ch[ch] += (int64_t)s;

@@ -895,13 +895,22 @@ extern "C" void elden_gpu_note_render_lease(uint64_t tid,uint64_t tg_id) {
     const uint32_t idx=uint32_t((tid^(tid>>6))&(kEldenGpuRenderLeaseSlots-1u));
     EldenGpuRenderLeaseSlot *slot=&dcvsRenderLeaseSlots[idx];
     uint32_t seq=__atomic_load_n(&slot->seq,__ATOMIC_RELAXED);
-    for(;;) {
-        if(seq&1u) {seq=__atomic_load_n(&slot->seq,__ATOMIC_RELAXED);continue;}
-        if(__atomic_compare_exchange_n(&slot->seq,&seq,seq+1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))break;
+    bool claimed=false;
+    for(unsigned spin=0;spin<64u;++spin) {
+        if(seq&1u) {
+            __asm__ volatile("yield":::"memory");
+            seq=__atomic_load_n(&slot->seq,__ATOMIC_RELAXED);
+            continue;
+        }
+        if(__atomic_compare_exchange_n(&slot->seq,&seq,seq+1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+            claimed=true;break;
+        }
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    slot->tid=tid;slot->tg_id=tg_id;slot->expire_us=nowUs+leaseUs;
-    __atomic_store_n(&slot->seq,seq+2u,__ATOMIC_RELEASE);
+    if(claimed) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        slot->tid=tid;slot->tg_id=tg_id;slot->expire_us=nowUs+leaseUs;
+        __atomic_store_n(&slot->seq,seq+2u,__ATOMIC_RELEASE);
+    }
     /* Cap per-submit wall-gap credit to 2.5ms so steady 60-120fps light games do not falsely
      * pin busyPct=100% / OPP 14; true GPU backlog still ramps via outstanding>0. */
     const uint64_t prevUs=__atomic_exchange_n(&dcvsLastSubmitUs,nowUs,__ATOMIC_ACQ_REL);
@@ -922,6 +931,7 @@ extern "C" uint32_t elden_gpu_render_lease_active(uint64_t tid) {
         if(s0&1u)continue;
         const uint64_t slotTid=slot->tid;
         const uint64_t expireUs=slot->expire_us;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint32_t s1=__atomic_load_n(&slot->seq,__ATOMIC_ACQUIRE);
         if(s0==s1)return (slotTid==tid && nowUs<=expireUs)?1u:0u;
     }

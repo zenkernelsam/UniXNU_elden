@@ -30,7 +30,6 @@
 // everything down after that step), piano-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
 // display's NOM_L1). Without piano-video the driver declines in probe() and maps nothing.
 #include "include/PianoDriverDefaults.h"
-#include "include/PianoPollBackoff.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -1667,23 +1666,38 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
 // The waiters' wake word (VideoIrq.h's contract; the VT decode worker and the VT encoder worker): arm before the
 // pump, wait after it. The IRIS A2H handler and the wire paths (piano_video_native_wake) end it early; the bound is
 // the caller's. With the line not live the wait is exactly the old one-millisecond poll.
-static PianoPollBackoff gNoIrqBackoff = {};
+/* Lock-free multi-thread idle backoff for !gHw.irqLive() (safe across concurrent decode/encode workers). */
+static volatile uint32_t gNoIrqQuiet = 0u;
+static volatile uint32_t gNoIrqKick = 0u;
 extern "C" uint32_t piano_video_native_arm(void) { return gHw.waiter.now(); }
 extern "C" bool piano_video_native_wait(uint32_t seen,uint32_t ms,bool awaitingHfi)
 {
   if(!gHw.irqLive()){
-    uint64_t nowMs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowMs);
-    nowMs /= 1000000ULL;
-    const uint32_t sleepMs = gNoIrqBackoff.step(awaitingHfi ? 4u : 16u, false, awaitingHfi, nowMs);
-    IOSleep(sleepMs);
+    const uint32_t k0 = __atomic_load_n(&gNoIrqKick, __ATOMIC_ACQUIRE);
+    if (awaitingHfi) {
+      __atomic_store_n(&gNoIrqQuiet, 0u, __ATOMIC_RELEASE);
+      IOSleep(1u);
+    } else {
+      const uint32_t q = __atomic_add_fetch(&gNoIrqQuiet, 1u, __ATOMIC_RELAXED);
+      const uint32_t sleepMs = (q >= 200u) ? 16u : ((q >= 100u) ? 8u : ((q >= 50u) ? 4u : ((q >= 25u) ? 2u : 1u)));
+      if (__atomic_load_n(&gNoIrqKick, __ATOMIC_ACQUIRE) != k0) {
+        __atomic_store_n(&gNoIrqQuiet, 0u, __ATOMIC_RELEASE);
+        IOSleep(1u);
+      } else {
+        IOSleep(sleepMs);
+      }
+    }
     return false;
   }
   const bool woke = gHw.waiter.wait(seen,ms?ms:1);
   if (!woke && awaitingHfi) gHw.videoIrqMiss();
   return woke;
 }
-extern "C" void piano_video_native_wake(void) { gNoIrqBackoff.kick(); gHw.waiter.kick(); }
+extern "C" void piano_video_native_wake(void) {
+  __atomic_store_n(&gNoIrqQuiet, 0u, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&gNoIrqKick, 1u, __ATOMIC_RELEASE);
+  gHw.waiter.kick();
+}
 extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
   if(!frame||!frame->memory||!gNativeOwner||!gNativeState.owns(sid)||frame->index>=stream::Raws)return -22;

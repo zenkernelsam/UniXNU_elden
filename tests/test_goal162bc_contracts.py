@@ -32,15 +32,22 @@ class Goal162BCContracts(unittest.TestCase):
 
     def test_xdci_shadow_smmu_restore(self) -> None:
         text = (REPO / "drivers/EldenUsbXdci/EldenAppleUsbXdci.cpp").read_text(encoding="utf-8")
+        self.assertIn("gSmmu.va[(0xc00 + 4 * slot) / 4] = 0x0300006eu;", text)
         self.assertIn("gHadPriorSidRoute ? gSavedSmr : 0u", text)
         self.assertIn("gHadPriorSidRoute ? gSavedS2cr : 0x0300006eu", text)
         self.assertIn("gHadPriorSidRoute = false;", text)
 
     def test_piano_video_poll_backoff(self) -> None:
         text = (REPO / "drivers/EldenVideo/PianoVideo.cpp").read_text(encoding="utf-8")
-        self.assertIn('#include "include/PianoPollBackoff.h"', text)
-        self.assertIn("gNoIrqBackoff.step(awaitingHfi ? 4u : 16u", text)
-        self.assertIn("gNoIrqBackoff.kick();", text)
+        self.assertIn("static volatile uint32_t gNoIrqQuiet = 0u;", text)
+        self.assertIn("static volatile uint32_t gNoIrqKick = 0u;", text)
+        self.assertIn("__atomic_fetch_add(&gNoIrqKick, 1u, __ATOMIC_RELEASE);", text)
+        self.assertIn("const uint32_t sleepMs = (q >= 200u) ? 16u", text)
+
+    def test_gpu_seqlock_acquire_fence(self) -> None:
+        text = (REPO / "drivers/EldenGpu/RuntimeSource.py").read_text(encoding="utf-8")
+        self.assertIn("for(unsigned spin=0;spin<64u;++spin)", text)
+        self.assertIn("__atomic_thread_fence(__ATOMIC_ACQUIRE);", text)
 
     def test_smmu_shared_rollback_and_bt_route_flag(self) -> None:
         text = (REPO / "drivers/EldenSmmu/Shared.c").read_text(encoding="utf-8")

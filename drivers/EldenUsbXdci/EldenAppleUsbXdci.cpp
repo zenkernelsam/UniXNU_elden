@@ -428,6 +428,9 @@ void smmuRestoreForCdc() {
         barrier();
         gSmmu.va[(0x800 + 4 * slot) / 4] = gSavedSmr;
         barrier();
+    } else {
+        gSmmu.va[(0xc00 + 4 * slot) / 4] = 0x0300006eu;
+        barrier();
     }
     if (elden_smmu_usb_route_set_slot) {
         (void)elden_smmu_usb_route_set_slot(

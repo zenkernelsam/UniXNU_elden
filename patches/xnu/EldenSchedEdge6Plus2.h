@@ -110,7 +110,8 @@ static inline void elden_edge_note_gpu_render_slot(struct elden_gpu_render_slot 
     const uint32_t idx = (uint32_t)((tid ^ (tid >> 6)) & (ELDEN_EDGE_GPU_LEASE_SLOTS - 1U));
     struct elden_gpu_render_slot *s = &slots[idx];
     uint32_t seq = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
-    for (;;) {
+    bool claimed = false;
+    for (unsigned spin = 0; spin < 64U; ++spin) {
         if (seq & 1U) {
 #if defined(__aarch64__)
             __asm__ volatile("yield" ::: "memory");
@@ -120,8 +121,12 @@ static inline void elden_edge_note_gpu_render_slot(struct elden_gpu_render_slot 
         }
         if (__atomic_compare_exchange_n(&s->seq, &seq, seq + 1U, false,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            claimed = true;
             break;
         }
+    }
+    if (!claimed) {
+        return;
     }
     /* R2-CPU-06: Full fence prevents payload stores from hoisting ahead of odd seq on ARM64. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
