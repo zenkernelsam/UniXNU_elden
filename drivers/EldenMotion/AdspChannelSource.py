@@ -7,7 +7,7 @@ from pathlib import Path
 import hashlib,json
 ROOT=Path(__file__).resolve().parents[2];HERE=Path(__file__).resolve().parent
 PINS={
- 'drivers/EldenPmicGlink/AdspProbe.cpp':'b7982488455d6c2528a0a9d9db88a99cc4327c6136f8f945641e46bb4638912e',
+ 'drivers/EldenPmicGlink/AdspProbe.cpp':'204e54e04cb94d001131b236554a5e1f074450ad3b70eb19a8f8d8fd812ed024',
  'drivers/EldenPmicGlink/ShengAdsp.h':'cd8ace83a55e99503c24691b6ddef294d9dbf2d416e18f85a51e8f4a30440dfe',
  'drivers/EldenPmicGlink/QcomGlink.h':'7e617c764e11ba7ca08e9976e39c35710515a16613ea66f3e845da538ad2df07',
  'profiles/v91/native-build/extra/3d7e18c2cae2/QcomGlink.c':'3d7e18c2cae2c6136b1b7bf43f8d69e49c99ed8e60d3ee7cd98c37891df9b1ba'}

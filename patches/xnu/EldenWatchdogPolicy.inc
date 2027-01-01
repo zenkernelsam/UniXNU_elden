@@ -1255,14 +1255,14 @@ done:
         /* G14-UX / G15: Detect elden-model + non-default elden-screen-class transitions
          * via /private/var/db/.elden_model_state and auto-invalidate com.apple.MobileGestalt.plist
          * ONLY on actual state transitions. */
-        char want_model[32] = "default";
+        char want_model[64] = "default";
         {
             char marg[32] = {};
             if (PE_parse_boot_argn("elden-model", marg, sizeof(marg))) {
                 if (strcmp(marg, "ipad8,9") == 0) {
                     memcpy(want_model, "ipad8,9", 8);
                 } else if (strcmp(marg, "ipad13,4") == 0) {
-                    memcpy(want_model, "ipad13,4-v7", 12);
+                    memcpy(want_model, "ipad13,4-v8", 12);
                 }
             }
             unsigned sc_arg = 1u;
@@ -1270,6 +1270,11 @@ done:
             if (sc_arg > 1u && sc_arg != 11u && sc_arg <= 31u) {
                 size_t mlen = strlen(want_model);
                 snprintf(want_model + mlen, sizeof(want_model) - mlen, ":sc%u", sc_arg);
+            }
+            unsigned st_arg = 0u;
+            if (PE_parse_boot_argn("elden-subtype", &st_arg, sizeof(st_arg)) && st_arg > 0u && st_arg <= 99999u) {
+                size_t mlen = strlen(want_model);
+                snprintf(want_model + mlen, sizeof(want_model) - mlen, ":st%u", st_arg);
             }
         }
         {
@@ -1282,7 +1287,7 @@ done:
         int model_changed = 0;
         static const char model_state_path[] = "/private/var/db/.elden_model_state";
         if (native_data_persist_state == 2u) {
-            char prev_model[32] = "default";
+            char prev_model[64] = "default";
             if (copyout(model_state_path, scratch, sizeof(model_state_path)) == 0) {
                 int32_t msfd = -1, mscr = 0;
                 struct open_args msop = {.path = scratch, .flags = O_RDONLY | O_NOFOLLOW, .mode = 0};

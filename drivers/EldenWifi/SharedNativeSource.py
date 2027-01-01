@@ -45,7 +45,7 @@ def source():
     if text.count('if(!active||epoch!=')!=2:raise ValueError('Lease readers changed')
     text=text.replace('if(!active||epoch!=','if(!c||epoch!=')
     replace('if(parents(active,&main,&even))','if(parents(c,&main,&even))')
-    replace('extern "C" int elden_wcn_request_stop(void){','extern "C" int elden_wcn_request_stop(void){\n    uint64_t deadline=now_us(nullptr)+9000000;\n    __atomic_store_n(&platform_stopping,1,__ATOMIC_RELEASE);')
+    replace('extern "C" int elden_wcn_request_stop(void){','extern "C" int elden_wcn_request_stop(void){\n    __atomic_store_n(&platform_stopping,1,__ATOMIC_RELEASE);')
     replace('    return state==EldenWcnStopped;','    uint64_t wlan_deadline=now_us(nullptr)+9000000;\n    int wlan_result=wlan_shutdown(wlan_deadline);\n    return state==EldenWcnStopped&&!wlan_result;')
     text+='\n'+(ROOT/'drivers/EldenWifi/WlanPowerExports.inc').read_text(encoding='utf-8')
     return text.encode()

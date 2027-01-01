@@ -400,10 +400,8 @@ bool ArmDTPlatform::configure (IOService *provider)
           if (PE_parse_boot_argn ("elden-subtype", &subTypeArg, sizeof (subTypeArg)) && subTypeArg > 0) {
             stVal = (uint32_t)subTypeArg;
           } else if (strcmp (modelArg, "ipad13,4") == 0) {
-            unsigned scArg = 1u;
-            (void)PE_parse_boot_argn ("elden-screen-class", &scArg, sizeof (scArg));
-            /* Align subtype to 12.9-inch (2732) when elden-screen-class=14 is requested; else J517AP 2388. */
-            stVal = (scArg == 14u) ? 2732u : 2388u;
+            /* G16.1-UX-02: Decouple elden-screen-class=14 from 2732; default J517AP 11-inch subtype 2388. */
+            stVal = 2388u;
           }
           if (stVal > 0) {
             if (OSData *stData = OSData::withBytes (&stVal, sizeof (stVal))) {
@@ -413,19 +411,31 @@ bool ArmDTPlatform::configure (IOService *provider)
           }
           if (strcmp (modelArg, "ipad13,4") == 0) {
             uint32_t memClass = 3u;
-            static const char kDispMode[] = "0";
-            static const char kAppVar[] = "0";
+            char dispModeBuf[16] = "0";
+            char appVarBuf[16] = "0";
+            (void)PE_parse_boot_argn ("elden-dyn-dispmode", dispModeBuf, sizeof (dispModeBuf));
+            (void)PE_parse_boot_argn ("elden-app-variant", appVarBuf, sizeof (appVarBuf));
+            dispModeBuf[sizeof (dispModeBuf) - 1] = '\0';
+            appVarBuf[sizeof (appVarBuf) - 1] = '\0';
             if (OSData *mcData = OSData::withBytes (&memClass, sizeof (memClass))) {
               product->setProperty ("device-perf-memory-class", mcData);
               mcData->release ();
             }
-            if (OSData *dmData = OSData::withBytes (kDispMode, sizeof (kDispMode))) {
+            if (OSData *dmData = OSData::withBytes (dispModeBuf, (unsigned int)(strlen (dispModeBuf) + 1))) {
               product->setProperty ("artwork-dynamic-displaymode", dmData);
               dmData->release ();
             }
-            if (OSData *avData = OSData::withBytes (kAppVar, sizeof (kAppVar))) {
+            if (OSData *avData = OSData::withBytes (appVarBuf, (unsigned int)(strlen (appVarBuf) + 1))) {
               product->setProperty ("compatible-app-variant", avData);
               avData->release ();
+            }
+            unsigned thinBezelArg = 0;
+            if (PE_parse_boot_argn ("elden-thin-bezel", &thinBezelArg, sizeof (thinBezelArg))) {
+              uint32_t tbVal = thinBezelArg ? 1u : 0u;
+              if (OSData *tbData = OSData::withBytes (&tbVal, sizeof (tbVal))) {
+                product->setProperty ("thin-bezel", tbData);
+                tbData->release ();
+              }
             }
           }
           product->release ();
@@ -451,8 +461,12 @@ bool ArmDTPlatform::configure (IOService *provider)
             armIo->release ();
           }
         }
-        IOLog ("ELDEN_UX model_override=%s board=%s chip_id=0x%x board_id=0x%x soc_gen=%s (opt-in elden-model=%s)\n",
-               mStr, boardStr, setIds ? chipId : 0u, setIds ? boardId : 0u,
+        unsigned logSubType = 0;
+        if (!PE_parse_boot_argn ("elden-subtype", &logSubType, sizeof (logSubType)) || logSubType == 0) {
+          logSubType = (strcmp (modelArg, "ipad13,4") == 0) ? 2388u : 0u;
+        }
+        IOLog ("ELDEN_UX model_override=%s board=%s chip_id=0x%x board_id=0x%x subtype=%u soc_gen=%s (opt-in elden-model=%s)\n",
+               mStr, boardStr, setIds ? chipId : 0u, setIds ? boardId : 0u, logSubType,
                setSocGen ? "H14G" : "stock", modelArg);
       }
     }

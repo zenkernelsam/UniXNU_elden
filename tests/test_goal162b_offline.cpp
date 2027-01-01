@@ -175,7 +175,23 @@ static void test_phase2_source_contracts() {
     assert(disp.find("validatedEffSurf[8]") != std::string::npos);
     assert(disp.find("EffSurfGuard") != std::string::npos);
     assert(disp.find("elden_dpu_panel_scanout_stopped") != std::string::npos);
-    std::printf("PASS all Goal 16.2B source contracts\n");
+
+    /* G16.1-UX-02 source contracts */
+    const auto armdt = read_text("drivers/EldenRtc/upstream/ArmDTPlatform.cpp");
+    assert(armdt.find("scArg == 14u") == std::string::npos);
+    assert(armdt.find("stVal = 2388u;") != std::string::npos);
+    assert(armdt.find("elden-dyn-dispmode") != std::string::npos);
+    assert(armdt.find("elden-app-variant") != std::string::npos);
+    assert(armdt.find("elden-thin-bezel") != std::string::npos);
+    assert(armdt.find("subtype=%u") != std::string::npos);
+    assert(armdt.find("\"H14G\"") != std::string::npos);
+
+    const auto wdp = read_text("patches/xnu/EldenWatchdogPolicy.inc");
+    assert(wdp.find("ipad13,4-v8") != std::string::npos);
+    assert(wdp.find(":st%u") != std::string::npos);
+    assert(wdp.find("char want_model[64]") != std::string::npos);
+    assert(wdp.find("char prev_model[64]") != std::string::npos);
+    std::printf("PASS all Goal 16.2B + G16.1-UX-02 source contracts\n");
 }
 
 int main() {

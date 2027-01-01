@@ -23,7 +23,8 @@ extern volatile uint32_t elden_thermal_info[11] __attribute__((weak_import));
 extern volatile int32_t elden_thermal_now[ELDEN_THERMAL_GROUPS] __attribute__((weak_import));
 extern volatile uint32_t elden_thermal_seq __attribute__((weak_import));
 extern volatile int32_t elden_battery_stats[10] __attribute__((weak_import));
-extern volatile int32_t elden_charger_thermal_level __attribute__((weak_import));
+/* R8-PWR-05: Weak default (-1 = unset) so static Mach-O links cleanly until a charger producer overrides it. */
+extern "C" volatile int32_t elden_charger_thermal_level __attribute__((weak)) = -1;
 void elden_tsens_sample(void) __attribute__((weak_import));
 volatile int32_t elden_thermal_level_stats[6];
 void elden_tsens_level_probe(void);

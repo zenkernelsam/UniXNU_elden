@@ -438,6 +438,8 @@ extern "C" int elden_wifi_station_port_install(const EldenStationPort *value){
     if(!value||!value->context||!value->lock||!value->unlock||!value->send)return -22;
     port=*value;return 0;
 }
+static bool saved_msi_valid;
+static void elden_wifi_station_apply_ring_msi(void);
 extern "C" int elden_wifi_portable_prepare(const EldenPortableIo *io,void *cpu,uint64_t bus,uint32_t bytes,const uint8_t *mac,uint64_t now){
     if(prepared)return -16;
     if(!port.context||!io||!io->owner||!io->read||!io->write||!cpu||!mac||(bytes!=(4u<<20)&&bytes!=(16u<<20))||((uintptr_t)cpu&4095)||

@@ -20,7 +20,8 @@ def board():
                  'extern "C" int boot_log_export_put(uint32_t,uint32_t,uint32_t,const void *,uint32_t) {return -1;}',
                  'extern "C" void pagani_gpu_trace_start();']:
         s=once(s,line,'')
-    s=once(s,'namespace {','''extern "C" int elden_recovery_armed(void);
+    s=once(s,'namespace {','''static void eldenGpuLlccInit(bool applyGbif=true);
+extern "C" int elden_recovery_armed(void);
 extern "C" int elden_recovery_rpc_ready(void);
 extern "C" IOReturn native_adreno_quiesce_for_reboot(uint32_t);
 extern "C" void native_adreno_close_gate(void);
@@ -826,7 +827,7 @@ static bool eldenGpuApplyGbifScache(State *st) {
     }
     return ok;
 }
-static void eldenGpuLlccInit(bool applyGbif=true) {
+static void eldenGpuLlccInit(bool applyGbif) {
     uint32_t want=0u; /* G13-02/G14-P3: opt-in (1=RW+HTW, 2=RO+HTW, 3=HTW11 only, 4=SCID9 RW only) */
     PE_parse_boot_argn("elden-gpu-llcc",&want,sizeof(want));
     if(want!=1u && want!=2u && want!=3u && want!=4u)return;
