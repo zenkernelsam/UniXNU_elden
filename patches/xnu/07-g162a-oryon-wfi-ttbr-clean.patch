@@ -1,0 +1,43 @@
+Subject: [PATCH] g162a: gate set/way L1D flush on Oryon WFI (elden-idle-flush=0) and note cpu_ttep PoC clean
+
+Adapted from UniXNU-baldur 0003-baldur-oryon-wfi-and-ttbr-clean.patch (APSL-2.0)
+for Y700 Elden (SM8750P Oryon, /root/xnu-tree/osfmk/arm64/cpu.c).
+Note: under #if defined(SWEET), cpu_start() already executes
+CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
+the #if !defined(SWEET) && !CONFIG_SPTM block covers non-SWEET builds.
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -122,6 +122,10 @@
+ //  1 : normal
+ //  2 : overhead simulation (delay & flags)
+ TUNABLE(unsigned int, wfi, "wfi", 1);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/* SM8750P Oryon stays hardware-coherent across WFI; opt-in elden-idle-flush=1 restores set/way L1D flush. */
++static TUNABLE(unsigned int, elden_idle_cache_flush, "elden-idle-flush", 0);
++#endif
+ #if DEVELOPMENT || DEBUG
+ 
+ // wfi_flags
+@@ -570,7 +574,9 @@
+ 
+ 	if (wfi) {
+ #if !defined(APPLE_ARM64_ARCH_FAMILY)
+-		platform_cache_idle_enter();
++		if (elden_idle_cache_flush) {
++			platform_cache_idle_enter();
++		}
+ #endif
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -934,6 +940,10 @@
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
+ 		CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
+ 		__builtin_arm_dsb(DSB_SY);
++#elif !CONFIG_SPTM
++		/* Secondary CPUs wake from PSCI CPU_ON with MMU/D-cache off and load cpu_ttep from DRAM. */
++		extern pmap_paddr_t cpu_ttep;
++		flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
+ #endif
+ #if defined(KERNEL_INTEGRITY_CTRR)

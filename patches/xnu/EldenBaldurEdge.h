@@ -50,6 +50,21 @@ static inline bool elden_baldur_edge_df_live(uint64_t packed_until,
            ((packed_until & ~3ULL) > now_abs);
 }
 
+/* Goal 16.2A (0022-baldur-edge-default-prime.patch): atomically extend or clear
+ * the expiring 96 ms DEFAULT-QoS Prime promotion deadline for the current mode. */
+static inline void elden_baldur_edge_df_refresh(uint64_t *slot,
+                                                uint64_t now_abs,
+                                                uint64_t ttl_abs,
+                                                uint32_t mode,
+                                                uint32_t edge_df_mask)
+{
+    if (!slot) return;
+    const bool allow = (mode == ELDEN_BALDUR_EDGE_MODE_AC && (edge_df_mask & 1U) != 0U) ||
+                       (mode == ELDEN_BALDUR_EDGE_MODE_BATT && (edge_df_mask & 2U) != 0U);
+    const uint64_t next = allow ? elden_baldur_edge_pack_ttl(now_abs, ttl_abs, mode) : 0ULL;
+    __atomic_store_n(slot, next, __ATOMIC_RELEASE);
+}
+
 /* Returns true if a non-kernel thread may prefer Prime CPU 6..7.
  * Strictly keeps EFFICIENT/BACKGROUND/VM/IO_STORAGE/non-critical SYSTEM on 6x Silver. */
 static inline bool elden_baldur_edge_want_prime(bool is_kernel_task,

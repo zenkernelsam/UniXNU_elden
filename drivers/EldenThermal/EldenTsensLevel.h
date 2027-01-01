@@ -267,4 +267,74 @@ static inline unsigned elden_level_step_ext(struct elden_thermal_level_state *s,
     s->changes = prev_changes + (level != prev_level ? 1u : 0u);
     return level;
 }
+
+/* Goal 16.2A (G16.2-CPU-01): Pure-scalar PressureFilter (3s fair enter / 1s deep-fair / 5s exit).
+ * Hardware throttling remains 0-ms immediate at 85 C; TRAPPING/SLEEPING escalate immediately (0 ms). */
+#define ELDEN_PRESSURE_FAIR_ENTER_MS      3000ULL
+#define ELDEN_PRESSURE_DEEP_FAIR_ENTER_MS 1000ULL
+#define ELDEN_PRESSURE_STAGE_EXIT_MS      5000ULL
+#define ELDEN_PRESSURE_DEEP_FAIR_PCT      85U
+
+struct elden_pressure_filter {
+    uint8_t published;
+    uint8_t pending;
+    uint8_t pending_stage;
+    uint64_t pending_since_ms;
+};
+
+static inline void elden_pressure_filter_init(struct elden_pressure_filter *f) {
+    if (!f) return;
+    f->published = ELDEN_LEVEL_NOMINAL;
+    f->pending = 0u;
+    f->pending_stage = ELDEN_LEVEL_NOMINAL;
+    f->pending_since_ms = 0ULL;
+}
+
+static inline uint8_t elden_pressure_filter_update(struct elden_pressure_filter *f,
+                                                   uint8_t raw_stage,
+                                                   uint32_t raw_speed_limit_pct,
+                                                   int xo_passive,
+                                                   uint64_t now_ms,
+                                                   uint32_t *out_speed_limit_pct) {
+    if (!f) {
+        if (out_speed_limit_pct) *out_speed_limit_pct = raw_speed_limit_pct;
+        return raw_stage;
+    }
+    if (raw_stage >= ELDEN_LEVEL_TRAPPING && raw_stage > f->published) {
+        f->published = raw_stage;
+        f->pending = 0u;
+        if (out_speed_limit_pct) *out_speed_limit_pct = raw_speed_limit_pct;
+        return f->published;
+    }
+    if (raw_stage == f->published) {
+        f->pending = 0u;
+    } else if (raw_stage > f->published) {
+        const uint64_t dwell_ms = (xo_passive || raw_speed_limit_pct <= ELDEN_PRESSURE_DEEP_FAIR_PCT)
+            ? ELDEN_PRESSURE_DEEP_FAIR_ENTER_MS : ELDEN_PRESSURE_FAIR_ENTER_MS;
+        if (!f->pending || f->pending_stage != raw_stage || now_ms < f->pending_since_ms) {
+            f->pending = 1u;
+            f->pending_stage = raw_stage;
+            f->pending_since_ms = now_ms;
+        } else if (now_ms - f->pending_since_ms >= dwell_ms) {
+            f->published = raw_stage;
+            f->pending = 0u;
+        }
+    } else {
+        if (!f->pending || f->pending_stage >= f->published || now_ms < f->pending_since_ms) {
+            f->pending = 1u;
+            f->pending_stage = raw_stage;
+            f->pending_since_ms = now_ms;
+        } else {
+            f->pending_stage = raw_stage;
+            if (now_ms - f->pending_since_ms >= ELDEN_PRESSURE_STAGE_EXIT_MS) {
+                f->published = raw_stage;
+                f->pending = 0u;
+            }
+        }
+    }
+    if (out_speed_limit_pct) {
+        *out_speed_limit_pct = (f->published == ELDEN_LEVEL_NOMINAL) ? 100u : raw_speed_limit_pct;
+    }
+    return f->published;
+}
 #endif

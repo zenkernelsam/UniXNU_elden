@@ -22,6 +22,12 @@
 #define ELDEN_ADC_USB2_SETTLE 2u
 #define ELDEN_ADC_USB1_FULL_SCALE 65535u
 #define ELDEN_ADC_USB2_FULL_SCALE 16384u
+/* Goal 16.2A (G16.2-CPU-01): TB322FC read-only PMK8550/PM8550 VADC telemetry channels
+ * (from stock dtbo_51; telemetry only, zero PMIC writes). */
+#define ELDEN_ADC_QUIET_THERM_SID 0u
+#define ELDEN_ADC_QUIET_THERM_AMUX 0x14bu /* pmk8550_quiet_therm (skin-therm) */
+#define ELDEN_ADC_AP_THERM_SID 1u
+#define ELDEN_ADC_AP_THERM_AMUX 0x144u    /* pm8550_ap_therm (telemetry) */
 #define ELDEN_THERMAL_TLMM_GPIO3 0x0f103000ULL
 #define ELDEN_THERMAL_GPIO2_SID 1u
 #define ELDEN_THERMAL_GPIO2_BASE 0x8800u

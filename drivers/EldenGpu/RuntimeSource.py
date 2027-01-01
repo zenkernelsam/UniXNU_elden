@@ -88,7 +88,8 @@ static constexpr uint64_t kEldenGpuOobGraceUs=5000ULL;          /* H22/G12: 5 ms
 static constexpr uint32_t kEldenGpuMaxRestarts=3u;              /* G12-DISP-SMMU: bounded GPU fault restart budget */
 struct EldenGpuRenderLeaseSlot {uint64_t tid,tg_id,expire_us;uint32_t seq;};
 static EldenGpuRenderLeaseSlot dcvsRenderLeaseSlots[kEldenGpuRenderLeaseSlots];
-static volatile uint32_t dcvsTuneEnabled=0,dcvsTuneBlocked=0;
+static volatile uint32_t dcvsTuneEnabled=0,dcvsTuneBlocked=0,dcvsIdleFilter=ELDEN_GPU_IDLE_FILTER_DEFAULT;
+static volatile uint64_t dcvsLastIsolatedDispUs=0ULL,dcvsIsolatedSkips=0ULL;
 static volatile uint32_t dcvsDisplayTop=0,dcvsActiveMin=kEldenGpuDcvsActiveMinDefault,dcvsTopBusyPct=kEldenGpuDcvsTopBusyPctDefault;
 static volatile uint32_t dcvsLeaseMs=kEldenGpuRenderLeaseMsDefault,dcvsCurrentOpp=0,dcvsVotes=0,dcvsDownStreak=0,dcvsMaxOpp=0;
 static volatile uint32_t dcvsWindowSubmits=0,dcvsLeaseNotes=0,dcvsLastThermalCap=0,dcvsWaitEvent=0;
@@ -789,10 +790,15 @@ static void eldenGpuDcvsTuneInit() {
     __atomic_store_n(&dcvsWindowActiveUs,0ULL,__ATOMIC_RELEASE);
     dcvsThermalState.stage=0u;
     elden_gpu_r3b_init(&dcvsR3bState,static_cast<uint8_t>(topOpp));
+    uint32_t idleFilt=ELDEN_GPU_IDLE_FILTER_DEFAULT;
+    PE_parse_boot_argn("elden-gpu-idle-filter",&idleFilt,sizeof(idleFilt));
+    __atomic_store_n(&dcvsIdleFilter,idleFilt?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&dcvsLastIsolatedDispUs,0ULL,__ATOMIC_RELEASE);
+    __atomic_store_n(&dcvsIsolatedSkips,0ULL,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsTuneBlocked,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&dcvsTuneEnabled,1u,__ATOMIC_RELEASE);
-    IOLog("ELDEN_GPU_DCVS_TUNE enabled=1 display_top=%u active_min=%u top_pct=%u lease_ms=%u init_opp=%u top_opp=%u max_opp=%u\n",
-        dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp,__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE));
+    IOLog("ELDEN_GPU_DCVS_TUNE enabled=1 display_top=%u active_min=%u top_pct=%u lease_ms=%u init_opp=%u top_opp=%u max_opp=%u idle_filter=%u\n",
+        dispTop,actMin,topPct,leaseMs,st?st->initial:0u,topOpp,__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE),idleFilt?1u:0u);
 }
 static int llcc_read(void *cookie,unsigned block,uint32_t offset,uint32_t *value) {
     State *st=static_cast<State *>(cookie);
@@ -986,6 +992,13 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
             if(r3bCap>=1u && r3bCap<thermalCap)thermalCap=r3bCap;
         }
         __atomic_store_n(&dcvsLastThermalCap,thermalCap,__ATOMIC_RELEASE);
+        const bool dispWakeIso=(__atomic_load_n(&dcvsIdleFilter,__ATOMIC_ACQUIRE)!=0u) &&
+            !outstanding &&
+            elden_gpu_isolated_frame((uint64_t *)&dcvsLastIsolatedDispUs,nowUs,0u,outstanding,0);
+        if(dispWakeIso) {
+            __atomic_fetch_add(&dcvsIsolatedSkips,1ULL,__ATOMIC_RELAXED);
+            return;
+        }
         const uint32_t wakeTarget=(topOpp>=ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP)?ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP:effMin;
         if(thermalCap>=1u && thermalCap<cur) {
             want=thermalCap;reason=3u;
@@ -1040,13 +1053,16 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
     const uint32_t maxOpp=__atomic_load_n(&dcvsMaxOpp,__ATOMIC_ACQUIRE);
     if(maxOpp>=1u && maxOpp<topOpp && want>maxOpp)want=maxOpp;
     if(thermalCap>=1u && want>thermalCap) {want=thermalCap;reason=3u;}
+    const int isoIdle=(__atomic_load_n(&dcvsIdleFilter,__ATOMIC_ACQUIRE)!=0u) &&
+        !outstanding && submits<=1u && busyPct<25u;
     if(!earlyWake) {
         static uint64_t dcvsLastStatUs=0ULL;
         if(nowUs>=dcvsLastStatUs && (nowUs-dcvsLastStatUs)>=5000000ULL) {
             dcvsLastStatUs=nowUs;
-            const unsigned statBw=elden_gpu_dcvs_select_bw(cur,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1);
-            IOLog("ELDEN_GPU_STAT opp=%u bw=%u busy=%u submits=%u cap=%u votes=%u\n",
-                cur,statBw,busyPct,submits,thermalCap,__atomic_load_n(&dcvsVotes,__ATOMIC_RELAXED));
+            const unsigned statBw=elden_gpu_dcvs_select_bw_ex(cur,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1,isoIdle);
+            IOLog("ELDEN_GPU_STAT opp=%u bw=%u busy=%u submits=%u cap=%u votes=%u iso_skips=%llu\n",
+                cur,statBw,busyPct,submits,thermalCap,__atomic_load_n(&dcvsVotes,__ATOMIC_RELAXED),
+                (unsigned long long)__atomic_load_n(&dcvsIsolatedSkips,__ATOMIC_RELAXED));
         }
     }
     if(earlyWake && want<=cur && reason!=3u)return;
@@ -1066,8 +1082,8 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
         /* G12-DCVS Fix 2: Do NOT block GMU HFI perf vote while oobGpuRefCount > 0 (active 3D)! */
         if(!st->gmu.poisoned) {
             /* G12-DCVS Fix 3: Scale DDR BW up to top_bw on high OPP with >= 2.78 GB/s scanout floor. */
-            const unsigned wantBw=elden_gpu_dcvs_select_bw(
-                want,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1);
+            const unsigned wantBw=elden_gpu_dcvs_select_bw_ex(
+                want,effMin,topOpp,st->bandwidth,st->startup.bandwidth_count,1,isoIdle);
             const Sm8750GmuStatus gs=Sm8750GmuSetPerformance(&st->gmu,want,wantBw,&st->runtime);
             if(gs==Sm8750GmuSuccess) {
                 __atomic_store_n(&dcvsCurrentOpp,want,__ATOMIC_RELEASE);

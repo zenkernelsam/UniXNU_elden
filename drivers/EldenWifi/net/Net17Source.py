@@ -32,7 +32,8 @@ def source():
     text=replace(text,'#include "nw_abi.h"',
         '#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <kern/clock.h>\n#include <sys/errno.h>\n'
         'extern "C" void elden_wifi_station_set_powersave(int) __attribute__((weak_import));\n'
-        'extern "C" int elden_wifi_station_get_powersave(void) __attribute__((weak_import));')
+        'extern "C" int elden_wifi_station_get_powersave(void) __attribute__((weak_import));\n'
+        'extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));')
     text=replace(text,'kEvAssocDone = 9, kEvScanDone = 10 };',
         'kEvAssocDone = 9, kEvScanDone = 10, kEvRssiChanged = 39 };')
     # Wave 40 #04: WPA3-SAE / PMF Apple80211 IOCTL constants & 21H461 assoc_request layout
@@ -537,8 +538,10 @@ extern "C" void elden_wifi_net_rx_flush(void) {
 '''+text[end:]
     start=text.index('// en0\'s IPv4 addresses');end=text.index('}  // namespace',start)
     text=text[:start]+'''// Counts only; pump runs on the retained Wi-Fi worker, without new threads.
+// Goal 16.2A: honor gStopping and elden_screen_off_state so screen-off/shutdown skips periodic logging.
 static void trafficLog(void){
-  if(!gIf)return;
+  if(!gIf||__atomic_load_n(&gStopping,__ATOMIC_ACQUIRE))return;
+  if(&elden_screen_off_state!=nullptr&&(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u)return;
   struct ifnet_stats_param stats={};ifnet_stat(gIf,&stats);
   log(6,"wifi-net: packets in %llu out %llu delivered %u refused %u",(unsigned long long)stats.packets_in,
       (unsigned long long)stats.packets_out,gRxFrames,gRxErrors);
@@ -602,6 +605,8 @@ extern "C" int elden_wifi_net_drain(void){
 extern "C" void elden_wifi_net_pump(uint64_t now_ms){
   NetCall call;if(!call.open)return;static uint64_t next,next_lqm;
   { if (gLock) lck_mtx_lock(gLock); (void)elden_btcoex_arb_check_wbm_stall(&gBtcoexArb, net_now_us()); if (gLock) lck_mtx_unlock(gLock); }
+  const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
+  if(screenOff||__atomic_load_n(&gStopping,__ATOMIC_ACQUIRE))return;
   if(now_ms>=next_lqm){
     nw_wifi_status lst={};nw_wifi_status_get(&lst);
     if(lst.state==NW_STA_UP)post_lqm_snapshot(&lst);

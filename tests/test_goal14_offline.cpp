@@ -664,32 +664,8 @@ void test_g14_gb2_perf_mode_and_floor_backoff() {
 }
 
 void test_phase2_prime_smooth_thermal_ladder() {
-    uint8_t st = 0u;
-    assert(elden_cpufreq::primeSmoothThermalCap(84999, &st) == 0u && st == 0u);
-    assert(elden_cpufreq::primeSmoothThermalCap(85000, &st) == 3801600u && st == 1u);
-    assert(elden_cpufreq::primeSmoothThermalCap(83000, &st) == 3801600u && st == 1u);
-    assert(elden_cpufreq::primeSmoothThermalCap(88000, &st) == 3513600u && st == 2u);
-    assert(elden_cpufreq::primeSmoothThermalCap(92000, &st) == 3072000u && st == 3u);
-    assert(elden_cpufreq::primeSmoothThermalCap(96000, &st) == 2649600u && st == 4u);
-    assert(elden_cpufreq::primeSmoothThermalCap(99000, &st) == 2246400u && st == 5u);
-    assert(elden_cpufreq::primeSmoothThermalCap(102000, &st) == 1401600u && st == 6u);
-    // Cooling hysteresis (3.0 C per step, smooth monotonic glide down from emergency clamp)
-    assert(elden_cpufreq::primeSmoothThermalCap(99500, &st) == 1401600u && st == 6u);
-    assert(elden_cpufreq::primeSmoothThermalCap(98500, &st) == 2246400u && st == 5u);
-    assert(elden_cpufreq::primeSmoothThermalCap(95500, &st) == 2649600u && st == 4u);
-    assert(elden_cpufreq::primeSmoothThermalCap(92500, &st) == 3072000u && st == 3u);
-    assert(elden_cpufreq::primeSmoothThermalCap(88500, &st) == 3513600u && st == 2u);
-    assert(elden_cpufreq::primeSmoothThermalCap(84500, &st) == 3801600u && st == 1u);
-    assert(elden_cpufreq::primeSmoothThermalCap(81999, &st) == 0u && st == 0u);
-    // Verify asymmetric anti-oscillation dwell: instant drop on heat, 1-step-per-240ms rise on cool.
-    uint64_t stepMs = 0ULL;
-    st = 0u;
-    assert(elden_cpufreq::primeSmoothThermalCap(102500, &st, 1000ULL, &stepMs, 240ULL) == 1401600u && st == 6u);
-    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1100ULL, &stepMs, 240ULL) == 1401600u && st == 6u);
-    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1240ULL, &stepMs, 240ULL) == 2246400u && st == 5u);
-    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1400ULL, &stepMs, 240ULL) == 2246400u && st == 5u);
-    assert(elden_cpufreq::primeSmoothThermalCap(70000, &st, 1480ULL, &stepMs, 240ULL) == 2649600u && st == 4u);
-    // Silver smooth 5-stage ladder
+    // Goal 16.2-CPU-01: primeSmoothThermalCap() removed (superseded by dampedPrimeThermalCap()).
+    // Silver smooth 5-stage ladder remains active with asymmetric anti-oscillation dwell.
     uint8_t sSt = 0u;
     uint64_t sStepMs = 0ULL;
     assert(elden_cpufreq::silverSmoothThermalCap(84999, &sSt, 1000ULL, &sStepMs, 240ULL) == 0u && sSt == 0u);
@@ -698,7 +674,7 @@ void test_phase2_prime_smooth_thermal_ladder() {
     assert(elden_cpufreq::silverSmoothThermalCap(102000, &sSt, 1060ULL, &sStepMs, 240ULL) == 1152000u && sSt == 5u);
     assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1200ULL, &sStepMs, 240ULL) == 1152000u && sSt == 5u);
     assert(elden_cpufreq::silverSmoothThermalCap(70000, &sSt, 1300ULL, &sStepMs, 240ULL) == 2227200u && sSt == 4u);
-    printf("PASS Phase2 prime/silver smooth thermal ladders + asymmetric 240ms dwell\n");
+    printf("PASS Phase2 silver smooth thermal ladder + asymmetric 240ms dwell (primeSmooth removed)\n");
 }
 
 void test_phase3_sc_mc_split_damped_and_htw() {
@@ -886,19 +862,20 @@ static void test_phase5_wave5a_memcmp_and_pmap_af() {
 }
 
 static void test_goal142_perf_policies() {
-    // 1. Parameterized thermal profiles: legacy 85/102/45, daily 90/105/45, sprint 98/108/45.
+    // 1. Unified thermal profiles (Goal 16.2-CPU-01): 0=85/102/45 default, 1=90/105/45 opt-in.
+    // Profile 2 sprint (98/108) removed and clamps safely to Profile 0.
     const auto pLeg = elden_cpufreq::thermalProfileFor(0u);
     const auto pDay = elden_cpufreq::thermalProfileFor(1u);
-    const auto pSpr = elden_cpufreq::thermalProfileFor(2u);
-    assert(pLeg.tripMc[0] == 85000 && pLeg.tripMc[3] == 102000 && pLeg.battMaxMc == 45000);
-    assert(pDay.tripMc[0] == 90000 && pDay.tripMc[3] == 105000 && pDay.battMaxMc == 45000);
-    assert(pSpr.tripMc[0] == 98000 && pSpr.tripMc[3] == 108000 && pSpr.battMaxMc == 45000);
+    const auto pClamped = elden_cpufreq::thermalProfileFor(2u);
+    assert(pLeg.id == 0u && pLeg.tripMc[0] == 85000 && pLeg.tripMc[3] == 102000 && pLeg.battMaxMc == 45000);
+    assert(pDay.id == 1u && pDay.tripMc[0] == 90000 && pDay.tripMc[3] == 105000 && pDay.battMaxMc == 45000);
+    assert(pClamped.id == 0u && pClamped.tripMc[0] == 85000 && pClamped.tripMc[3] == 102000 && pClamped.battMaxMc == 45000);
     uint8_t st = 0u;
-    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 97999, &st) == 0u && st == 0u);
-    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 98000, &st) == 4089600u && st == 1u);
-    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 96000, &st) == 4089600u && st == 1u); // 3 C hyst
-    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 108000, &st) == 1401600u && st == 4u);
-    assert(elden_cpufreq::profileThermalCap(pSpr, 1u, 94999, &st) == 0u && st == 0u);
+    assert(elden_cpufreq::profileThermalCap(pLeg, 1u, 84999, &st) == 0u && st == 0u);
+    assert(elden_cpufreq::profileThermalCap(pLeg, 1u, 85000, &st) == 3513600u && st == 1u);
+    assert(elden_cpufreq::profileThermalCap(pLeg, 1u, 83000, &st) == 3513600u && st == 1u); // 3 C hyst
+    assert(elden_cpufreq::profileThermalCap(pLeg, 1u, 102000, &st) == 1401600u && st == 4u);
+    assert(elden_cpufreq::profileThermalCap(pLeg, 1u, 81999, &st) == 0u && st == 0u);
 
     // 2. 300 ms TSENS VALID=0 glitch filter + blind fail-safe.
     elden_cpufreq::TsensGlitchFilter f = {};
@@ -916,6 +893,7 @@ static void test_goal142_perf_policies() {
     assert(elden_cpufreq::governorPollIntervalMs(true, true, true, 5000ULL) == 1000u);
     assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 30u, true) == 9600ULL);   // 500 us
     assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 30u, false) == 96000ULL); // 5 ms
+    assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 30u, false, true) == 864ULL); // 45 us all-idle
     assert(elden_cpufreq::asymNextSetTicks(19200000ULL, 2000u, true) == 38400ULL);// respect FW 2ms
 
     // 4. EL0 timebase fast-trap (5/4 bit-exactness, zero CNTVCTSS_EL0, kdebug CSC 0x0103).

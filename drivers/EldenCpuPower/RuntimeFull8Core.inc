@@ -29,17 +29,16 @@ static uint32_t govPeakKhz[2], govMinKhz[2];
 static uint8_t govThermalStage[2];
 static int32_t govLastCpuMc[3];
 static uint8_t govPerfMode;
-static uint8_t govPrimeSmooth = 1u;
-static uint8_t govSilverSmooth = 0u;
-static uint8_t govPrimeDamped = 0u;
+static uint8_t govSilverSmooth = 1u;
+static uint8_t govPrimeDamped = 1u;
 static uint32_t govDampedRelMs = 1000u;
 static uint8_t govScTurbo = 0u;
 static uint32_t govMcCap1Khz = 3801600u;
 static uint32_t govScTurboGateMc = 85000u;
 static uint8_t govFastMode = 0u;
 static uint8_t govQuietMode = 0u;
-static uint8_t govThermalProfileId = 0u; /* 0=85/102 legacy, 1=90/105 daily, 2=98/108 sprint */
-static uint8_t govAsymDvfs = 0u;         /* 1=500 us up / 5 ms down */
+static uint8_t govThermalProfileId = 0u; /* 0=85/102 default base, 1=90/105 opt-in (Profile 2 removed) */
+static uint8_t govAsymDvfs = 1u;         /* 1=500 us up / 5 ms down / 45 us all-idle */
 static elden_cpufreq::TsensGlitchFilter govTsensFilter[2];
 static uint64_t govScreenOffSinceMs = 0ULL;
 static uint8_t govMemlatMode = 0u;
@@ -518,11 +517,8 @@ static inline bool governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
     const int32_t cpussMc = (groups[2] != ELDEN_TSENS_THERMAL_NONE && groups[2] >= -40000 && groups[2] <= 150000)
         ? groups[2] : ELDEN_TSENS_THERMAL_NONE;
     /* Per-domain passive thermal throttle with 3.0 C hysteresis starting at 85.0 C (G14-M6 hard ceiling).
-     * NCC0 (Silver) tracks max(CPU_D0, CPUSS); NCC1 (Prime) tracks max(CPU_D1, CPUSS). */
-    static const uint32_t kStageCap[2][5] = {
-        { 0u, 3072000u, 2745600u, 1996800u, 1152000u },
-        { 0u, 3513600u, 3072000u, 2246400u, 1401600u },
-    };
+     * NCC0 (Silver) tracks max(CPU_D0, CPUSS); NCC1 (Prime) tracks max(CPU_D1, CPUSS).
+     * Uses single source of truth thermalProfileFor() (removed duplicate kStageCap). */
     const elden_cpufreq::ThermalProfile tprof = elden_cpufreq::thermalProfileFor(govThermalProfileId);
     for (unsigned d = 0u; d < 2u; ++d) {
         const int32_t domRaw = groups[d];
@@ -548,26 +544,11 @@ static inline bool governorThermalCap(uint32_t outCapKhz[2], uint64_t nowMs) {
                 &govThermalStepMs[d], &govDampedRelStepMs, govDampedRelMs);
             continue;
         }
-        if (d == 1u && govPrimeSmooth != 0u) {
-            outCapKhz[d] = elden_cpufreq::primeSmoothThermalCap(domMc, &govThermalStage[d], nowMs, &govThermalStepMs[d], govPrimeDwellMs);
-            continue;
-        }
         if (d == 0u && govSilverSmooth != 0u) {
             outCapKhz[d] = elden_cpufreq::silverSmoothThermalCap(domMc, &govThermalStage[d], nowMs, &govThermalStepMs[d], govPrimeDwellMs);
             continue;
         }
-        const uint8_t cur = govThermalStage[d];
-        const int32_t t1 = (cur >= 1u) ? 82000 : 85000;
-        const int32_t t2 = (cur >= 2u) ? 87000 : 90000;
-        const int32_t t3 = (cur >= 3u) ? 92000 : 95000;
-        const int32_t t4 = (cur >= 4u) ? 99000 : 102000;
-        uint8_t next = 0u;
-        if (domMc >= t4) next = 4u;
-        else if (domMc >= t3) next = 3u;
-        else if (domMc >= t2) next = 2u;
-        else if (domMc >= t1) next = 1u;
-        govThermalStage[d] = next;
-        outCapKhz[d] = kStageCap[d][next];
+        outCapKhz[d] = elden_cpufreq::profileThermalCap(tprof, d, domMc, &govThermalStage[d]);
     }
     govLastThermalCapKhz[0] = outCapKhz[0];
     govLastThermalCapKhz[1] = outCapKhz[1];
@@ -682,16 +663,13 @@ static void governorFull8Worker(void) {
         unsigned perfArg = 0;
         PE_parse_boot_argn("elden-cpu-perf", &perfArg, sizeof(perfArg));
         govPerfMode = (perfArg == 1u) ? 1u : 0u;
-        unsigned smoothArg = 1u;
-        PE_parse_boot_argn("elden-prime-smooth", &smoothArg, sizeof(smoothArg));
-        govPrimeSmooth = (smoothArg != 0u) ? 1u : 0u;
-        unsigned silSmoothArg = 0u;
+        unsigned silSmoothArg = 1u;
         PE_parse_boot_argn("elden-silver-smooth", &silSmoothArg, sizeof(silSmoothArg));
         govSilverSmooth = (silSmoothArg != 0u) ? 1u : 0u;
         unsigned dwellArg = 60u;
         PE_parse_boot_argn("elden-prime-dwell-ms", &dwellArg, sizeof(dwellArg));
         govPrimeDwellMs = (dwellArg <= 2000u) ? dwellArg : 60u;
-        unsigned dampedArg = 0u;
+        unsigned dampedArg = 1u;
         PE_parse_boot_argn("elden-prime-damped", &dampedArg, sizeof(dampedArg));
         govPrimeDamped = (dampedArg != 0u) ? 1u : 0u;
         unsigned relArg = 1000u;
@@ -705,7 +683,7 @@ static void governorFull8Worker(void) {
         govMcCap1Khz = (mcCap1Arg >= 1401600u && mcCap1Arg <= 4320000u) ? mcCap1Arg : 3801600u;
         unsigned tprofArg = 0u;
         PE_parse_boot_argn("elden-thermal-profile", &tprofArg, sizeof(tprofArg));
-        govThermalProfileId = (tprofArg <= 2u) ? (uint8_t)tprofArg : 0u;
+        govThermalProfileId = (tprofArg == 1u) ? 1u : 0u;
         const uint32_t maxScGateMc = (uint32_t)elden_cpufreq::thermalProfileFor(govThermalProfileId).tripMc[0];
         unsigned scGateArg = maxScGateMc;
         PE_parse_boot_argn("elden-sc-turbo-c", &scGateArg, sizeof(scGateArg));
@@ -716,7 +694,7 @@ static void governorFull8Worker(void) {
         unsigned quietArg = 0u;
         PE_parse_boot_argn("elden-gov-quiet", &quietArg, sizeof(quietArg));
         govQuietMode = (quietArg <= 2u) ? (uint8_t)quietArg : 0u;
-        unsigned asymArg = 0u;
+        unsigned asymArg = 1u;
         PE_parse_boot_argn("elden-asym-dvfs", &asymArg, sizeof(asymArg));
         govAsymDvfs = (asymArg != 0u) ? 1u : 0u;
         govTsensFilter[0] = {}; govTsensFilter[1] = {};

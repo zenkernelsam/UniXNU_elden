@@ -161,6 +161,10 @@ def main() -> int:
         run([cc, "-std=c11", *asan, "-I", ".", "tests/test_goal162bc_offline.c", str(obj_uth), str(obj_aud), "-o", str(bin_162bc)], "compile-test_goal162bc")
         run([str(bin_162bc)], "run-test_goal162bc")
 
+        bin_162a_gc = tdir / "test_goal162a_gap_closure"
+        run([cxx, "-std=c++17", *asan, "-Wall", "-Wextra", "-I", ".", "tests/test_goal162a_gap_closure.cpp", "-o", str(bin_162a_gc)], "compile-test_goal162a_gap_closure")
+        run([str(bin_162a_gc)], "run-test_goal162a_gap_closure")
+
     # 3. Symbol reachability check for libEldenWave142Hw2Guards.a (optional if archive present)
     guards_ar = pathlib.Path("/root/elden-r86-work/stage7-fullstack-h37d-110g/wave142hw2_ar/libEldenWave142Hw2Guards.a")
     llvm_nm = pathlib.Path("/root/llvm-20/bin/llvm-nm")

@@ -170,6 +170,46 @@ struct Refresh165State {
 
 static Refresh165State gR165 = {};
 
+// Goal 16.2A (adapted from Y700-macOS/y700_refresh/i3-vsync.patch, BSD-2-Clause-Patent):
+// Lock-free VSync Activity keepalive window selector. Allows 96 edges once after rate/register
+// transition, then 125 ms after two consecutive sparse gaps (0.5..10 s), else 250 ms.
+struct SparseVsyncState {
+    uint64_t history;
+    uint32_t firstWindow;
+};
+
+static SparseVsyncState gSparseVsync = {0ULL, 1u};
+
+static inline void sparseReset(SparseVsyncState *st = &gSparseVsync, bool resetFirstWindow = false) {
+    if (!st) return;
+    __atomic_store_n(&st->history, 0ULL, __ATOMIC_RELEASE);
+    if (resetFirstWindow) {
+        __atomic_store_n(&st->firstWindow, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static inline bool sparseActivity(uint64_t us, SparseVsyncState *st = &gSparseVsync) {
+    if (!st || !us || us > (UINT64_MAX >> 2)) return false;
+    uint64_t old = __atomic_load_n(&st->history, __ATOMIC_ACQUIRE);
+    const uint64_t start = old >> 2;
+    if (us < start) return false;
+    if (start && (us - start) < 50000ULL) return (old & 3ULL) == 2ULL;
+    const unsigned run = (start && (us - start) >= 500000ULL && (us - start) <= 10000000ULL)
+        ? ((old & 3ULL) ? 2u : 1u) : 0u;
+    const uint64_t next = (us << 2) | (uint64_t)run;
+    return __atomic_compare_exchange_n(&st->history, &old, next, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && run == 2u;
+}
+
+static inline uint32_t vsyncActivityIdleFrames(uint32_t hz, uint64_t nowUsVal,
+                                               SparseVsyncState *st = &gSparseVsync) {
+    if (!st || hz == 0u) return 0u;
+    const bool initial = (__atomic_load_n(&st->firstWindow, __ATOMIC_ACQUIRE) != 0u) &&
+                         (__atomic_exchange_n(&st->firstWindow, 0u, __ATOMIC_ACQ_REL) != 0u);
+    if (initial) return 96u;
+    return sparseActivity(nowUsVal, st) ? ((hz + 7u) / 8u) : ((hz + 3u) / 4u);
+}
+
 static inline uint64_t nowUs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);

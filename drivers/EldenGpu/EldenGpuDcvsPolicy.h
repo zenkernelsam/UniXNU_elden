@@ -21,6 +21,8 @@ extern "C" {
 #endif
 
 #define ELDEN_GPU_DCVS_TUNE_DEFAULT          1U   /* G12-DCVS single source of truth: default-ON (elden-gpu-dcvs-tune=0 fuse) */
+#define ELDEN_GPU_IDLE_FILTER_DEFAULT        1U   /* G16.2-PWR-01: skip sustained UI/DDR 5333MHz votes on isolated idle display frames */
+#define ELDEN_GPU_QUIET_THERM_AMUX           0x14bU /* TB322FC pmk8550_quiet_therm (skin-therm) */
 #define ELDEN_GPU_DCVS_DISPLAY_TOP_DEFAULT   0U   /* db44dde: no unconditional top on display-bound */
 #define ELDEN_GPU_DCVS_ACTIVE_MIN_DEFAULT    6U   /* G14-R4: 165Hz landscape compositing active render floor OPP 6 */
 #define ELDEN_GPU_DCVS_DISPLAY_WAKE_OPP      8U   /* G14-R4: display-wait wake target OPP 8 (660 MHz + high DDR BW) */
@@ -558,6 +560,45 @@ static inline uint32_t elden_gpu_dcvs_select_bw(uint32_t want_opp,
         bw = top_bw;
     }
     return bw;
+}
+
+static inline uint32_t elden_gpu_dcvs_select_bw_ex(uint32_t want_opp,
+                                                   uint32_t eff_min,
+                                                   uint32_t top_opp,
+                                                   uint32_t init_bw,
+                                                   uint32_t bw_count,
+                                                   int display_active,
+                                                   int isolated_idle)
+{
+    uint32_t bw = elden_gpu_dcvs_select_bw(want_opp, eff_min, top_opp, init_bw, bw_count, display_active);
+    if (isolated_idle && bw_count > 1U) {
+        const uint32_t top_bw = bw_count - 1U;
+        const uint32_t floor_bw = (top_bw >= ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX)
+                                ? ELDEN_GPU_DCVS_SCANOUT_BW_FLOOR_IDX : top_bw;
+        if (display_active && bw > floor_bw) bw = floor_bw;
+        else if (!display_active && bw > 1U) bw = 1U;
+    }
+    return bw;
+}
+
+/*
+ * G16.2-PWR-01: Pure-scalar isolated-frame detector (adapted from Baldur R177i gpu_idle_filter).
+ * Returns 1 when a display-wait frame is isolated (no recent submit burst, no backlog, not heavy)
+ * so DCVS avoids pinning high OPP and DDR 5333 MHz on idle 165 Hz display keepalives.
+ */
+static inline int elden_gpu_isolated_frame(uint64_t *last_disp_us,
+                                           uint64_t now_us,
+                                           uint32_t submits,
+                                           uint32_t outstanding,
+                                           int heavy)
+{
+    if (!last_disp_us) return 0;
+    const uint64_t prev = *last_disp_us;
+    *last_disp_us = now_us;
+    if (heavy || outstanding || submits > 1U) return 0;
+    if (!prev || now_us < prev) return 1;
+    /* Isolated if separated by >= 50 ms from prior display/render frame. */
+    return ((now_us - prev) >= 50000ULL) ? 1 : 0;
 }
 
 /*

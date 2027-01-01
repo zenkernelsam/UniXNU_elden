@@ -51,14 +51,15 @@ struct Control {
     bool perfMode;
     uint32_t perfFloor[2];
     uint64_t perfHoldUntil[2];
-    /* Goal 14.2-Perf-A: Opt-in asymmetric DVFS (500 us up / 5 ms down) cutting SCMI thrash. */
+    /* Goal 14.2-Perf-A: Opt-in asymmetric DVFS (500 us up / 5 ms down / 45 us all-idle). */
     bool asymDvfs;
+    bool allIdle;
 };
 
-/* Goal 14.2-Perf-A: Parameterized thermal profile preserving 45.0 C battery wall.
- *   0 = Legacy safe floor (85 C passive / 102 C emergency)
- *   1 = Daily merge default (90 C passive / 105 C emergency)
- *   2 = Sprint high-burn (98 C passive / 108 C emergency, below 115-120 C HW cutoff) */
+/* Goal 16.2-CPU-01: Unified thermal profile preserving 45.0 C battery wall.
+ *   0 = Default safe base (85 C passive / 102 C emergency, battMaxMc=45000)
+ *   1 = Opt-in balanced (90 C passive / 105 C emergency, battMaxMc=45000)
+ *   (Profile 2 sprint 98/108 C removed in Goal 16.2-CPU-01; clamps to Profile 0.) */
 struct ThermalProfile {
     uint32_t id;
     int32_t tripMc[4];       /* Stage 1..4 enter thresholds (mC) */
@@ -67,19 +68,6 @@ struct ThermalProfile {
     uint32_t stageCapKhz[2][5];
 };
 static inline ThermalProfile thermalProfileFor(uint32_t id) {
-    if (id == 2u) {
-        /* TB322FC Stock Android 16 live readout: cpu-0/1-* trip0=90 C, trip1=105 C,
-         * trip2=118 C, crit=125 C. Keep 98 C onset / 108 C emergency clamp / 45 C
-         * battery wall strictly locked, removing the premature 104 C 2.23/3.07 GHz cliff.
-         * Stage 2 (102 C) intentionally holds 3.32/4.09 GHz: DOC 120 (2.92/3.80) and DOC 121
-         * (2.92/4.09) proved lower 102 C caps regress GB6 (-33/-25 and -31/-77) without
-         * preventing HW LMh. Daily merge to main uses ThermalProfile 1 (90/105/45 C). */
-        return ThermalProfile{
-            2u, {98000, 102000, 105000, 108000}, 3000, 45000,
-            {{0u, 3321600u, 3321600u, 2918400u, 1152000u},
-             {0u, 4089600u, 4089600u, 3513600u, 1401600u}}
-        };
-    }
     if (id == 1u) {
         return ThermalProfile{
             1u, {90000, 95000, 100000, 105000}, 3000, 45000,
@@ -140,9 +128,9 @@ static inline unsigned governorPollIntervalMs(bool screenOff, bool fastMode, boo
     if (screenOffMs >= 1000ULL) return 500u;
     return 250u;
 }
-/* Asymmetric DVFS rate limit: 500 us ramp-up / 5 ms ramp-down (respects slower FW floor). */
-static inline uint64_t asymNextSetTicks(uint64_t hz, uint32_t fwRateLimitUs, bool raising) {
-    const uint64_t targetUs = raising ? 500ULL : 5000ULL;
+/* Asymmetric DVFS rate limit: 500 us ramp-up / 5 ms ramp-down / 45 us all-idle down-ramp. */
+static inline uint64_t asymNextSetTicks(uint64_t hz, uint32_t fwRateLimitUs, bool raising, bool allIdle = false) {
+    const uint64_t targetUs = raising ? 500ULL : (allIdle ? 45ULL : 5000ULL);
     const uint64_t effUs = (fwRateLimitUs > targetUs) ? (uint64_t)fwRateLimitUs : targetUs;
     return (hz * effUs + 999999ULL) / 1000000ULL;
 }
@@ -151,47 +139,9 @@ static inline bool allowed(const Control *c,uint32_t protocol,uint32_t message){
     return elden_cpu_perf_query(protocol,message)||
         (c&&c->permitSet&&protocol==scmi::kPerf&&message==scmi::kLevelSet);
 }
-/* Phase 2 (Track B): Smooth 6-stage HA2A1PT2 NCC1 (Prime) passive thermal ladder
- * with asymmetric anti-oscillation dwell (instant step-down to lower freq on heat,
- * bounded 1-stage-per-upDwellMs step-up on cooling).
- * Strictly preserves 85.0 C passive onset and 102.0 C emergency clamp (1401.6 MHz). */
-static inline uint32_t primeSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
-                                             uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
-                                             uint64_t upDwellMs=0ULL){
-    static const uint32_t kPrimeSmoothCap[7]={
-        0u, 3801600u, 3513600u, 3072000u, 2649600u, 2246400u, 1401600u
-    };
-    const uint8_t cur=ioStage?*ioStage:0u;
-    const int32_t t1=(cur>=1u)?82000:85000;
-    const int32_t t2=(cur>=2u)?85000:88000;
-    const int32_t t3=(cur>=3u)?89000:92000;
-    const int32_t t4=(cur>=4u)?93000:96000;
-    const int32_t t5=(cur>=5u)?96000:99000;
-    const int32_t t6=(cur>=6u)?99000:102000;
-    uint8_t next=0u;
-    if(domMc>=t6)next=6u;
-    else if(domMc>=t5)next=5u;
-    else if(domMc>=t4)next=4u;
-    else if(domMc>=t3)next=3u;
-    else if(domMc>=t2)next=2u;
-    else if(domMc>=t1)next=1u;
-    if(upDwellMs>0ULL && ioStepMs){
-        if(next>cur){
-            *ioStepMs=nowMs;
-        }else if(next<cur){
-            if(nowMs<*ioStepMs || (nowMs-*ioStepMs)<upDwellMs){
-                next=cur;
-            }else{
-                next=(uint8_t)(cur-1u);
-                *ioStepMs=nowMs;
-            }
-        }
-    }
-    if(ioStage)*ioStage=next;
-    return kPrimeSmoothCap[next];
-}
 /* Phase 2 (Track B/C opt-in: elden-silver-smooth=1): Smooth 5-stage HA2A1PT2 NCC0 (Silver)
- * ladder preserving 85.0 C passive onset and 102.0 C emergency clamp (1200 MHz). */
+ * ladder preserving 85.0 C passive onset and 102.0 C emergency clamp (1152 MHz).
+ * (primeSmoothThermalCap removed in Goal 16.2-CPU-01; superseded by dampedPrimeThermalCap.) */
 static inline uint32_t silverSmoothThermalCap(int32_t domMc,uint8_t *ioStage,
                                               uint64_t nowMs=0ULL,uint64_t *ioStepMs=nullptr,
                                               uint64_t upDwellMs=0ULL){
@@ -493,7 +443,7 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
         c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
         ++c->sets;++c->fcSets;if(restore)++c->restoreSets;
         uint64_t at=now(c),rate=c->asymDvfs
-            ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising)
+            ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising,c->allIdle)
             : (uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
         const uint64_t minGap=cpufreq::ticks(c->perf.channel.io.hz,c->asymDvfs?(raising?1u:2u):2u);
         if(rate<minGap)rate=minGap;
@@ -508,7 +458,7 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     c->permitSet=false;
     ++c->sets;if(restore)++c->restoreSets;
     uint64_t at=now(c),rate=c->asymDvfs
-        ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising)
+        ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising,c->allIdle)
         : (uint64_t)c->perf.domain[d].rateLimitUs*c->perf.channel.io.hz/1000000;
     c->nextSet[d]=at+rate;
     if(!scmi::ok(result)){
@@ -657,12 +607,15 @@ static inline void step(Control *c,const Input &input){
     if(!input.ready)fail(c,ReadinessLost);
     if(c->phase==Confirming){confirm(c);return;}
     if(c->stopping||c->phase==Restoring){restoreNext(c);return;}
+    bool allIdle = true;
     for(unsigned cpu=0;cpu<8;++cpu){
         const cpufreq::CpuWindow &w=input.cpu[cpu];
         if(w.domain!=(cpu<6?0u:1u)||!w.span||w.busy>w.span||w.span>c->perf.channel.io.hz){
             fail(c,InvalidWindow);restoreNext(c);return;
         }
+        if(w.busy!=0ULL)allIdle=false;
     }
+    c->allIdle=allIdle;
     uint32_t target[2]={};
     cpufreq::governorStep(&c->governor,at,input.cpu,8,input.touches,input.gpuBusy,input.heat,target,
                           cpufreq::ScreenInput{input.screenState,input.keyEvents},
