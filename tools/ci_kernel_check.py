@@ -275,6 +275,37 @@ def check_boot_img_darwinboot_timeout(img_path: pathlib.Path, cfg: dict | None =
     return True, 'DarwinBoot FAT16 verified (timeout=8, default="xnu", FAT1==FAT2)'
 
 
+def _parse_int_val(val: str) -> int | None:
+    try:
+        return int(val, 0)
+    except ValueError:
+        return None
+
+
+def check_boot_img_avb_footer(img_path: pathlib.Path, require_avb: bool = False) -> tuple[bool, str]:
+    raw = img_path.read_bytes()
+    has_footer = (len(raw) >= 64 and raw[-64:-60] == b"AVBf")
+    if not has_footer:
+        if require_avb:
+            return False, "missing AVB footer"
+        return True, "no AVB footer (skipping; pass --require-avb to enforce)"
+    device_dir = TOOLS_DIR / "device"
+    if str(device_dir) not in sys.path:
+        sys.path.insert(0, str(device_dir))
+    try:
+        import avb_guard  # type: ignore
+        meta = avb_guard.metadata(img_path)
+    except Exception as exc:
+        return False, f"AVB metadata parse failed: {exc}"
+    idx = meta.get("rollback_index")
+    loc = meta.get("rollback_index_location")
+    if idx != 1738713600:
+        return False, f"AVB rollback_index={idx!r} (expected 1738713600)"
+    if loc != 0:
+        return False, f"AVB rollback_index_location={loc!r} (expected 0)"
+    return True, f"AVB footer valid (rollback_index={idx}, location={loc})"
+
+
 def check_boot_img_forbidden_boot_args(
     img_path: pathlib.Path,
     cfg: dict | None = None,
@@ -290,27 +321,54 @@ def check_boot_img_forbidden_boot_args(
     xnu_entries = [e for e in entries if e.get("id") == "xnu"]
     if len(xnu_entries) != 1:
         return False, f"expected 1 xnu entry, got {len(xnu_entries)}"
-    args_str = xnu_entries[0].get("args", "")
-    args_bytes = len(args_str.encode("utf-8"))
-    if args_bytes > max_args_bytes:
-        return False, f"boot-args length {args_bytes} B > max {max_args_bytes} B"
-    toks_xnu = set(args_str.split())
-    gop_vals = [t.split("=", 1)[1].lower() for t in toks_xnu if t.startswith("elden-gop-console=")]
-    has_gop_on = ("elden-gop-console" in toks_xnu) or any(v not in ("0", "false", "") for v in gop_vals)
-    if not has_gop_on:
-        return False, "default xnu entry missing mandatory enabled elden-gop-console (pe_init.c:533 early crash guard)"
+
     bad: list[str] = []
+    max_seen = 0
+    xnu_gop_enabled = False
     for entry in entries:
         eid = entry.get("id", "?")
-        etoks = set(entry.get("args", "").split())
-        for t in FORBIDDEN_BOOT_ARGS:
-            if t in etoks or any(tok.startswith(t + "=") for tok in etoks):
-                bad.append(f"{eid}:{t}")
-        if not allow_efcc1 and "efcc=1" in etoks:
-            bad.append(f"{eid}:efcc=1")
+        args_str = entry.get("args", "")
+        args_bytes = len(args_str.encode("utf-8"))
+        if args_bytes > max_seen:
+            max_seen = args_bytes
+        if args_bytes > max_args_bytes:
+            bad.append(f"{eid}:len={args_bytes}>{max_args_bytes}")
+        tokens = args_str.split()
+        gop_state: bool | None = None
+        for tok in tokens:
+            if "=" in tok:
+                key, val = tok.split("=", 1)
+            else:
+                key, val = tok, None
+            # Track effective ordered value of elden-gop-console (last occurrence wins).
+            if key == "elden-gop-console":
+                if val is None:
+                    gop_state = True
+                else:
+                    vlow = val.lower()
+                    gop_state = vlow not in ("0", "false", "")
+            # Forbidden exact or key=value tokens
+            for ftok in FORBIDDEN_BOOT_ARGS:
+                if "=" in ftok:
+                    if tok == ftok:
+                        bad.append(f"{eid}:{tok}")
+                elif key == ftok:
+                    bad.append(f"{eid}:{tok}")
+            # Reject ANY nonzero efcc=... (e.g. efcc=1, efcc=0x1, efcc=2, non-numeric) unless allowed.
+            if key == "efcc" and not allow_efcc1:
+                if val is None:
+                    bad.append(f"{eid}:{tok}")
+                else:
+                    iv = _parse_int_val(val)
+                    if iv is None or iv != 0:
+                        bad.append(f"{eid}:{tok}")
+        if eid == "xnu":
+            xnu_gop_enabled = bool(gop_state)
+    if not xnu_gop_enabled:
+        return False, "default xnu entry missing effective enabled elden-gop-console (pe_init.c:533 early crash guard)"
     if bad:
-        return False, f"forbidden boot-args present: {bad}"
-    return True, f"boot-args clean ({args_bytes} B <= {max_args_bytes} B, all {len(entries)} entries checked, 0 forbidden tokens)"
+        return False, f"forbidden/invalid boot-args present: {bad}"
+    return True, f"boot-args clean (max {max_seen} B <= {max_args_bytes} B, all {len(entries)} entries checked in order, 0 forbidden tokens)"
 
 
 def main() -> int:
@@ -321,6 +379,7 @@ def main() -> int:
     ap.add_argument("--boot-img", type=pathlib.Path, help="Read-only REAL FAT16 check on signed boot image")
     ap.add_argument("--max-boot-args", type=int, default=1023, help="Max boot-args bytes for --boot-img")
     ap.add_argument("--allow-efcc1", action="store_true", help="Allow efcc=1 for explicit bypass-trial image")
+    ap.add_argument("--require-avb", action="store_true", help="Fail if --boot-img lacks a valid AVB footer")
     ap.add_argument("--llvm-objdump", default="/root/llvm-20/bin/llvm-objdump")
     args = ap.parse_args()
 
@@ -361,6 +420,9 @@ def main() -> int:
             )
             print(f"[{'PASS' if ok_a else 'FAIL'}] boot_img args {args.boot_img.name}: {msg_a}")
             failed |= not ok_a
+            ok_v, msg_v = check_boot_img_avb_footer(args.boot_img, require_avb=args.require_avb)
+            print(f"[{'PASS' if ok_v else 'FAIL'}] boot_img avb {args.boot_img.name}: {msg_v}")
+            failed |= not ok_v
 
     return 1 if failed else 0
 

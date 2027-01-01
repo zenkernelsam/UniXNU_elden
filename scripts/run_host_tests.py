@@ -39,13 +39,20 @@ def main() -> int:
     if not cxx or not cc:
         raise SystemExit("Host g++/gcc (or clang++/clang) required; run inside WSL Ubuntu-22.04.")
 
-    # 1. Python guardrails & selftests
+    # 1. Python guardrails, selftests & unit tests
     run([sys.executable, "-m", "py_compile",
          "tools/guardrails/jetsam_overlay.py",
          "tools/guardrails/jetsam_16g_scale.py",
          "tools/device/export_persist_overlay_110g.py",
+         "tools/ci_kernel_check.py",
+         "tools/device/minifh.py",
+         "scripts/build_and_package_stage7_fullstack_h39c_110g.py",
          "scripts/gb6_ate_runner.py"], "py_compile-core")
     run([sys.executable, "tools/device/export_persist_overlay_110g.py", "--selftest"], "export_persist_overlay_110g-selftest")
+    run([sys.executable, "tools/guardrails/elden_guardrails_scan.py"], "elden_guardrails_scan-unittest")
+    run([sys.executable, "tools/elden_apfs_checkpoint_guard.py"], "elden_apfs_checkpoint_guard-unittest")
+    run([sys.executable, "tests/test_ci_fat16_gate.py"], "test_ci_fat16_gate")
+    run([sys.executable, "tests/test_h36b_launchd_policy.py"], "test_h36b_launchd_policy")
 
     with tempfile.TemporaryDirectory(prefix="elden-host-tests-") as td:
         tdir = pathlib.Path(td)
@@ -80,6 +87,53 @@ def main() -> int:
         bin_16c = tdir / "test_g16c"
         run([cxx, "-std=c++17", *asan, "-I", ".", "tests/test_goal16c_offline.cpp", str(obj_ufs), str(obj_wifi), "-o", str(bin_16c)], "compile-test_goal16c")
         run([str(bin_16c)], "run-test_goal16c")
+
+        # Additional previously-unwired host test suites (Goal 16.2A Top #1)
+        bin_erhai = tdir / "test_erhai_bootargs"
+        run([cc, "-std=c11", *asan, "-Wall", "-Wextra", "tests/test_erhai_bootargs.c", "-o", str(bin_erhai)], "compile-test_erhai_bootargs")
+        run([str(bin_erhai)], "run-test_erhai_bootargs")
+
+        bin_mac = tdir / "test_factory_mac_parse"
+        run([cc, "-std=c11", *asan, "-Wall", "-Wextra", "tests/test_factory_mac_parse.c", "-o", str(bin_mac)], "compile-test_factory_mac_parse")
+        run([str(bin_mac)], "run-test_factory_mac_parse")
+
+        obj_cmd = tdir / "PersistentDataCommand.o"
+        obj_fence = tdir / "PersistentDataFence.o"
+        obj_layout = tdir / "PersistentDataLayout.o"
+        obj_arb = tdir / "WifiDatapathWave33a.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenPersistentData", "-c", "drivers/EldenPersistentData/Command.c", "-o", str(obj_cmd)], "compile-PersistentDataCommand")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenPersistentData", "-c", "drivers/EldenPersistentData/Fence.c", "-o", str(obj_fence)], "compile-PersistentDataFence")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "package", "-I", "drivers/EldenPersistentData", "-c", "drivers/EldenPersistentData/Layout.c", "-o", str(obj_layout)], "compile-PersistentDataLayout")
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenWifi/net", "-c", "drivers/EldenWifi/net/EldenWifiDatapathWave33a.c", "-o", str(obj_arb)], "compile-WifiDatapathWave33a")
+        bin_16a = tdir / "test_g16a"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "package", "-I", "drivers/EldenPersistentData", "tests/test_goal16a_regressions.c", str(obj_cmd), str(obj_fence), str(obj_layout), str(obj_arb), "-o", str(bin_16a)], "compile-test_goal16a")
+        run([str(bin_16a)], "run-test_goal16a")
+
+        obj_llcc = tdir / "EldenLlccIsland.o"
+        obj_s2i = tdir / "EldenS2IdlePolicy.o"
+        obj_dual = tdir / "EldenDualUsbMux.o"
+        obj_dpa = tdir / "EldenDpAltModeGate.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenWake/EldenLlccIsland.c", "-o", str(obj_llcc)], "compile-EldenLlccIsland")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenWake/EldenS2IdlePolicy.c", "-o", str(obj_s2i)], "compile-EldenS2IdlePolicy")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenPmicGlink/EldenDualUsbMux.c", "-o", str(obj_dual)], "compile-EldenDualUsbMux")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenFramebuffer/EldenDpAltModeGate.c", "-o", str(obj_dpa)], "compile-EldenDpAltModeGate")
+        bin_141d = tdir / "test_wave141d_guards"
+        run([cc, "-std=c11", *asan, "-I", ".", "tests/test_wave141d_guards.c", str(obj_llcc), str(obj_s2i), str(obj_dual), str(obj_dpa), "-o", str(bin_141d)], "compile-test_wave141d_guards")
+        run([str(bin_141d)], "run-test_wave141d_guards")
+
+        obj_dpl = tdir / "EldenDpLinkPolicy.o"
+        obj_once = tdir / "EldenNativeOnce.o"
+        obj_tl = tdir / "EldenTouchLatch.o"
+        obj_btr = tdir / "EldenBtR159Guard.o"
+        obj_mic = tdir / "Wcd9395MicCapture.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenFramebuffer/EldenDpLinkPolicy.c", "-o", str(obj_dpl)], "compile-EldenDpLinkPolicy")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenGpu/EldenNativeOnce.c", "-o", str(obj_once)], "compile-EldenNativeOnce")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenNvt36536/EldenTouchLatch.c", "-o", str(obj_tl)], "compile-EldenTouchLatch")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenBluetooth/EldenBtR159Guard.c", "-o", str(obj_btr)], "compile-EldenBtR159Guard")
+        run([cc, "-std=c11", *asan, "-I", ".", "-c", "drivers/EldenMic/Wcd9395MicCapture.c", "-o", str(obj_mic)], "compile-Wcd9395MicCapture")
+        bin_142 = tdir / "test_wave142_hw2"
+        run([cc, "-std=c11", *asan, "-I", ".", "tests/test_wave142_hw2.c", str(obj_ufs), str(obj_wifi), str(obj_dpl), str(obj_once), str(obj_tl), str(obj_btr), str(obj_mic), "-o", str(bin_142)], "compile-test_wave142_hw2")
+        run([str(bin_142)], "run-test_wave142_hw2")
 
     # 3. Symbol reachability check for libEldenWave142Hw2Guards.a (optional if archive present)
     guards_ar = pathlib.Path("/root/elden-r86-work/stage7-fullstack-h37d-110g/wave142hw2_ar/libEldenWave142Hw2Guards.a")

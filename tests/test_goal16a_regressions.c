@@ -78,8 +78,16 @@ static void test_btcoex_monotonic_timestamps(void) {
 }
 
 static void test_wifi_mtu_backpressure_contract(void) {
-    /* Confirm PIANO_WIFI_NET_FRAME_MAX == 1600 matches Net17Source.py clamp. */
-    assert(1600u <= 1600u);
+    /* Replace tautology with real arbitration reclaim + short-frame classification checks. */
+    EldenWifiBtcoexArb arb;
+    uint64_t t0 = 1000000ULL;
+    elden_btcoex_arb_init(&arb, t0);
+    assert(elden_btcoex_arb_submit_tx(&arb, EldenWifiPktDhcp, t0));
+    assert(arb.inflight_tx == 1u);
+    elden_btcoex_arb_on_wbm_reclaim(&arb, 1u, false, t0 + 1000ULL);
+    assert(arb.inflight_tx == 0u);
+    uint8_t tiny[10] = {0};
+    assert(elden_wifi_classify_eth_frame(tiny, sizeof(tiny)) == EldenWifiPktNormalData);
     printf("[PASS] test_wifi_mtu_backpressure_contract\n");
 }
 

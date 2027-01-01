@@ -72,7 +72,16 @@ sys.path[:0] = [
 from avb_guard import check_image, metadata as avb_metadata  # noqa: E402
 from fat16_payload import PayloadFat  # noqa: E402
 from link_v91_kernel import verify_original_executables  # noqa: E402
+from boot_formats import Fat  # noqa: E402
 from make_payload import Fat16Builder  # noqa: E402
+
+if sys.flags.optimize:
+    raise RuntimeError('Refusing to run h39c_110g.py with -O/--optimize (disables checks)')
+
+
+def _require(cond: object, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
 
 FP_SIMD_RE = re.compile(
     r'\b(?:[bhsdqv]\d+|fmadd|fmsub|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|ld1|st1|dup|eor\s+v|and\s+v|orr\s+v)\b'
@@ -144,73 +153,14 @@ def extract_fat(img_path: pathlib.Path):
         raise RuntimeError(f'FAT16 boot sector not found in {img_path}')
     fat_b = decomp[fat_off:]
 
-    class FatReader:
-        def __init__(self, b: bytes):
-            self.b = b
-            self.bps, self.spc, self.res, self.nfats, self.nroot = struct.unpack_from('<HBHBH', b, 11)
-            self.spf = struct.unpack_from('<H', b, 22)[0]
-            self.fat_off = self.res * self.bps
-            self.root_off = self.fat_off + self.nfats * self.spf * self.bps
-            self.data_off = self.root_off + ((self.nroot * 32 + self.bps - 1) // self.bps) * self.bps
-
-        def _chain(self, cl: int, sz: int) -> bytes:
-            out = bytearray()
-            csz = self.bps * self.spc
-            while 2 <= cl < 0xFFF8 and len(out) < sz:
-                off = self.data_off + (cl - 2) * csz
-                out += self.b[off:off + csz]
-                cl = struct.unpack_from('<H', self.b, self.fat_off + cl * 2)[0]
-            return bytes(out[:sz])
-
-        def _dir_entries(self, raw_dir: bytes) -> dict[str, tuple[int, int, int]]:
-            res_map = {}
-            lfn = []
-            for off in range(0, len(raw_dir), 32):
-                ent = raw_dir[off:off + 32]
-                if len(ent) < 32 or ent[0] == 0x00:
-                    break
-                if ent[0] == 0xE5:
-                    lfn.clear()
-                    continue
-                attr = ent[11]
-                if attr == 0x0F:
-                    part = (ent[1:11] + ent[14:26] + ent[28:32]).decode('utf-16le', errors='ignore')
-                    part = part.split('\x00', 1)[0]
-                    lfn.insert(0, part)
-                    continue
-                if attr & 0x08:
-                    lfn.clear()
-                    continue
-                if lfn:
-                    name = ''.join(lfn)
-                    lfn.clear()
-                else:
-                    base = ent[0:8].decode('ascii', 'ignore').rstrip(' ')
-                    ext = ent[8:11].decode('ascii', 'ignore').rstrip(' ')
-                    name = f'{base}.{ext}' if ext else base
-                cl = struct.unpack_from('<H', ent, 26)[0]
-                sz = struct.unpack_from('<I', ent, 28)[0]
-                res_map[name.upper()] = (attr, cl, sz)
-            return res_map
-
-        def read(self, path: str) -> bytes:
-            parts = [p for p in path.split('/') if p]
-            cur_dir = self.b[self.root_off:self.data_off]
-            for idx, part in enumerate(parts):
-                ents = self._dir_entries(cur_dir)
-                _, cl, sz = ents[part.upper()]
-                if idx == len(parts) - 1:
-                    return self._chain(cl, sz)
-                out = bytearray()
-                csz = self.bps * self.spc
-                while 2 <= cl < 0xFFF8:
-                    off = self.data_off + (cl - 2) * csz
-                    out += self.b[off:off + csz]
-                    cl = struct.unpack_from('<H', self.b, self.fat_off + cl * 2)[0]
-                cur_dir = bytes(out)
-            raise FileNotFoundError(path)
-
-    return raw, decomp, fat_off, FatReader(fat_b)
+    fat = Fat(fat_b)
+    _require(fat.bits == 16, f'expected FAT16 in {img_path}, got FAT{fat.bits}')
+    _require(fat.fats == 2, f'expected 2 FAT copies in {img_path}, got {fat.fats}')
+    fat_len = fat.fat_sectors * fat.bps
+    f1_off = fat.reserved * fat.bps
+    f2_off = f1_off + fat_len
+    _require(fat.data[f1_off:f1_off + fat_len] == fat.data[f2_off:f2_off + fat_len], f'FAT1 != FAT2 mismatch in {img_path}')
+    return raw, decomp, fat_off, fat
 
 
 def run(cmd: list, label: str, cwd: pathlib.Path) -> str:
@@ -277,7 +227,7 @@ def assert_zero_fp(obj: pathlib.Path, label: str) -> None:
         insn = parts[2].split('//', 1)[0].strip()
         if FP_SIMD_RE.search(insn):
             hits.append(insn)
-    assert not hits, f'{label} contains FP/SIMD instructions ({len(hits)}): {hits[:5]}'
+    _require(not hits, f'{label} contains FP/SIMD instructions ({len(hits)}): {hits[:5]}')
 
 
 def nm_syms(obj: pathlib.Path) -> tuple[set[str], set[str]]:
@@ -297,8 +247,8 @@ def assert_sym_parity(old_o: pathlib.Path, new_o: pathlib.Path, label: str, allo
     nd, nu = nm_syms(new_o)
     lost_d = od - nd
     added_u = nu - ou - (allow_added_undef or set())
-    assert not lost_d, f'{label} lost defined symbols: {sorted(lost_d)[:10]}'
-    assert not added_u, f'{label} added unexpected undef symbols: {sorted(added_u)[:10]}'
+    _require(not lost_d, f'{label} lost defined symbols: {sorted(lost_d)[:10]}')
+    _require(not added_u, f'{label} added unexpected undef symbols: {sorted(added_u)[:10]}')
 
 
 def patch_vfs_overlay(ov: dict, repl_map: dict[str, str]) -> int:
@@ -317,6 +267,8 @@ def patch_vfs_overlay(ov: dict, repl_map: dict[str, str]) -> int:
 
 
 def build_all() -> None:
+    if sys.flags.optimize:
+        raise RuntimeError('Refusing to run build_all() with -O/--optimize')
     if WORK.exists():
         shutil.rmtree(WORK)
     WORK.mkdir(parents=True)
@@ -324,8 +276,8 @@ def build_all() -> None:
 
     metal_sha = hashlib.sha256((G16A_BUNDLE_DIR / 'NativeAdrenoMetalV2').read_bytes()).hexdigest()
     lan_sha = hashlib.sha256(G16A_LAN_BIN.read_bytes()).hexdigest()
-    assert metal_sha == EXPECTED_METAL_SHA, f'Metal SHA mismatch: {metal_sha}'
-    assert lan_sha == EXPECTED_LAN_SHA, f'LAN SHA mismatch: {lan_sha}'
+    _require(metal_sha == EXPECTED_METAL_SHA, f'Metal SHA mismatch: {metal_sha}')
+    _require(lan_sha == EXPECTED_LAN_SHA, f'LAN SHA mismatch: {lan_sha}')
     print('[PASS] 0. G16A Metal XR10 + elden-laninstalld verified', flush=True)
 
     ncap = json.loads((MOTION_BASE / 'capture.json').read_text('utf-8'))
@@ -357,7 +309,7 @@ def build_all() -> None:
         'EldenDpuDirectScanout.h': str(src_disp / 'EldenDpuDirectScanout.h'),
         'NativeLatchSchedule.h': str(src_disp / 'NativeLatchSchedule.h'),
     })
-    assert patched_d >= 1, f'NativeLegacyDisplay overlay did not match ({patched_d})'
+    _require(patched_d >= 1, f'NativeLegacyDisplay overlay did not match ({patched_d})')
     dov_p = WORK / 'NativeLegacyDisplay.overlay.json'
     dov_p.write_text(json.dumps(dov), 'utf-8')
     dcmd[dvi] = str(dov_p)
@@ -388,10 +340,10 @@ def build_all() -> None:
             raw_disp_o, new_disp_o,
         ], 'late-NativeLegacyDisplay-h39c', cwd=WORK)
     else:
-        assert mod_init_size(raw_disp_o) == 0, f'Unexpected mod_init in NativeLegacyDisplay: {inits_d}'
+        _require(mod_init_size(raw_disp_o) == 0, f'Unexpected mod_init in NativeLegacyDisplay: {inits_d}')
         shutil.copy2(raw_disp_o, new_disp_o)
     assert_zero_fp(new_disp_o, 'NativeLegacyDisplay.late.o')
-    assert mod_init_size(new_disp_o) == mod_init_size(old_disp_o)
+    _require(mod_init_size(new_disp_o) == mod_init_size(old_disp_o), 'gate check failed: mod_init_size(new_disp_o) == mod_init_size(old_disp_o)')
     assert_sym_parity(old_disp_o, new_disp_o, 'NativeLegacyDisplay.late.o')
     shutil.copy2(new_disp_o, disp_ar_dir / 'NativeLegacyDisplay.late.o')
     disp_members = sorted(p.name for p in disp_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
@@ -419,7 +371,7 @@ def build_all() -> None:
         'NativeRamBlock.cpp': str(src_ram_cpp),
         'PersistOverlay.h': str(src_ov_h),
     })
-    assert patched_r >= 2, f'NativeRamBlock overlay did not match both files ({patched_r})'
+    _require(patched_r >= 2, f'NativeRamBlock overlay did not match both files ({patched_r})')
     rov_p = WORK / 'NativeRamBlock.overlay.json'
     rov_p.write_text(json.dumps(rov), 'utf-8')
     rcmd[rvi] = str(rov_p)
@@ -434,7 +386,7 @@ def build_all() -> None:
     ] + rcmd[ins_r:]
     run(rcmd, 'compile-NativeRamBlock-h39c', cwd=gpu_cwd)
     assert_zero_fp(new_ram_o, 'NativeRamBlock.o')
-    assert mod_init_size(new_ram_o) == mod_init_size(old_ram_o)
+    _require(mod_init_size(new_ram_o) == mod_init_size(old_ram_o), 'gate check failed: mod_init_size(new_ram_o) == mod_init_size(old_ram_o)')
     assert_sym_parity(old_ram_o, new_ram_o, 'NativeRamBlock.o')
     shutil.copy2(new_ram_o, ram_ar_dir / 'NativeRamBlock.o')
     ram_members = sorted(p.name for p in ram_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
@@ -460,12 +412,12 @@ def build_all() -> None:
     _ls_spec = importlib.util.spec_from_file_location('LinkSource', str(src_pmic_dir / 'LinkSource.py'))
     _LinkSource = importlib.util.module_from_spec(_ls_spec)
     sys.modules['LinkSource'] = _LinkSource
-    assert _ls_spec.loader
+    _require(_ls_spec.loader, 'gate check failed: _ls_spec.loader')
     _ls_spec.loader.exec_module(_LinkSource)
     _ph_spec = importlib.util.spec_from_file_location('PdHighIclSource', str(src_pmic_dir / 'PdHighIclSource.py'))
     _PdHighIclSource = importlib.util.module_from_spec(_ph_spec)
     sys.modules['PdHighIclSource'] = _PdHighIclSource
-    assert _ph_spec.loader
+    _require(_ph_spec.loader, 'gate check failed: _ph_spec.loader')
     _ph_spec.loader.exec_module(_PdHighIclSource)
 
     pmic_src_dir = WORK / 'pmic_src'
@@ -477,7 +429,7 @@ def build_all() -> None:
             shutil.copy2(_hdr, pmic_src_dir / _hdr.name)
     (pmic_src_dir / 'ChargePolicy.h').write_bytes(_LinkSource.header())
     _pmic_client_b = _PdHighIclSource.client()
-    assert b'ELDEN_BYPASS_ARB' in _pmic_client_b and b'7500u' in _pmic_client_b, 'PdHighIclSource.client() missing expected markers'
+    _require(b'ELDEN_BYPASS_ARB' in _pmic_client_b and b'7500u' in _pmic_client_b, 'PdHighIclSource.client() missing expected markers')
     (pmic_src_dir / 'PmicClient.cpp').write_bytes(_pmic_client_b)
     w28e1_pmic_src = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28e1-charger-efcc/kernel/pmic_src')
     if w28e1_pmic_src.exists():
@@ -491,7 +443,7 @@ def build_all() -> None:
     pov = json.loads(pathlib.Path(pcmd[pvi]).read_text('utf-8'))
     pov['fallthrough'] = True
     patched_p = patch_vfs_overlay(pov, {p.name: str(p) for p in pmic_src_dir.iterdir() if p.is_file()})
-    assert patched_p >= 1, f'PmicClient overlay did not match ({patched_p})'
+    _require(patched_p >= 1, f'PmicClient overlay did not match ({patched_p})')
     pov_p = WORK / 'PmicClient.overlay.json'
     pov_p.write_text(json.dumps(pov), 'utf-8')
     pcmd[pvi] = str(pov_p)
@@ -510,7 +462,7 @@ def build_all() -> None:
     pmic_cwd = CLEAN_BT_BASE / 'native/build/project/records/battery-telemetry-20261108/build'
     run(pcmd, 'compile-PmicClient-h39c', cwd=pmic_cwd if pmic_cwd.exists() else gpu_cwd)
     assert_zero_fp(new_pmic_o, 'PmicClient.o')
-    assert mod_init_size(new_pmic_o) == mod_init_size(old_pmic_o)
+    _require(mod_init_size(new_pmic_o) == mod_init_size(old_pmic_o), 'gate check failed: mod_init_size(new_pmic_o) == mod_init_size(old_pmic_o)')
     assert_sym_parity(old_pmic_o, new_pmic_o, 'PmicClient.o')
     shutil.copy2(new_pmic_o, pmic_ar_dir / 'PmicClient.o')
     pmic_members = sorted(p.name for p in pmic_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
@@ -530,7 +482,7 @@ def build_all() -> None:
     net_dir = MAIN / 'drivers/EldenWifi/net'
     spec = importlib.util.spec_from_file_location('net17_src_h39c', net_dir / 'Net17Source.py')
     net17_mod = importlib.util.module_from_spec(spec)
-    assert spec.loader
+    _require(spec.loader, 'gate check failed: spec.loader')
     spec.loader.exec_module(net17_mod)
     net_out = WORK / 'wifi_net17'
     net_out.mkdir()
@@ -564,7 +516,7 @@ def build_all() -> None:
         if item['name'].endswith('/WcnPowerNative.cpp'):
             wdirs.add(str(pathlib.Path(item['name']).parent))
             item['external-contents'] = str(gen_cpp)
-    assert wdirs
+    _require(wdirs, 'gate check failed: wdirs')
     for wd in wdirs:
         for nm_f, path in [
             ('nw_abi.h', net_dir / 'upstream17/nw_abi.h'),
@@ -584,7 +536,7 @@ def build_all() -> None:
     run(ncmd, 'compile-EldenWifiNet17-h39c', cwd=CLEAN_BT_BASE / 'units/working/WcnPowerNative')
     listed = subprocess.check_output([str(LLVM_NM), str(raw_n17)], text=True)
     inits = re.findall(r'\b[ts] (__GLOBAL__sub_I_[^\s]+)$', listed, re.M)
-    assert len(inits) == 1, f'Expected 1 initializer, got {inits}'
+    _require(len(inits) == 1, f'Expected 1 initializer, got {inits}')
     new_n17_o = WORK / 'EldenWifiNet17.late.o'
     run([
         LLVM_OBJCOPY, '--remove-section=__DATA,__mod_init_func',
@@ -593,7 +545,7 @@ def build_all() -> None:
         str(raw_n17), str(new_n17_o),
     ], 'late-EldenWifiNet17-h39c', cwd=WORK)
     assert_zero_fp(new_n17_o, 'EldenWifiNet17.late.o')
-    assert mod_init_size(new_n17_o) == 0
+    _require(mod_init_size(new_n17_o) == 0, 'gate check failed: mod_init_size(new_n17_o) == 0')
     assert_sym_parity(old_n17_o, new_n17_o, 'EldenWifiNet17.late.o')
     shutil.copy2(new_n17_o, pcie_ar_dir / 'EldenWifiNet17.late.o')
     pcie_members = sorted(p.name for p in pcie_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
@@ -635,11 +587,11 @@ def build_all() -> None:
                     break
             if not replaced:
                 new_lc.append(a)
-    assert all(v == 1 for v in ar_cnt.values()), f'Unexpected archive swaps: {ar_cnt}'
+    _require(all(v == 1 for v in ar_cnt.values()), f'Unexpected archive swaps: {ar_cnt}')
     (WORK / 'link_cmd.json').write_text(json.dumps(new_lc, indent=2), 'utf-8')
     run(new_lc, 'link-h39c-110g', WORK)
     mi = mod_init_size(native_macho)
-    assert mi == 824, f'mod_init expected 824 B, got {mi}'
+    _require(mi == 824, f'mod_init expected 824 B, got {mi}')
     print(f'[INFO] 2a. native.macho linked ({native_macho.stat().st_size} B, mod_init={mi} B)', flush=True)
 
     kc = WORK / 'kernel.macho'
@@ -659,7 +611,7 @@ def build_all() -> None:
         pre += ['--early-security-init', n]
     run(pre, 'prelink-h39c-110g', WORK)
     meta = json.loads(kjson.read_text('utf-8'))
-    assert verify_original_executables(kc, meta, orig_meta['original_executable_sha256']) == 30
+    _require(verify_original_executables(kc, meta, orig_meta['original_executable_sha256']) == 30, "gate check failed: verify_original_executables(kc, meta, orig_meta['original_executable_sha256']) == 30")
     print(f'[PASS] 2b. Prelink 30/30 ({kc.stat().st_size} B)', flush=True)
 
     entry_dir = WORK / 'entry'
@@ -689,8 +641,8 @@ def build_all() -> None:
     base_tpl = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@', base_toml)
     base_tpl = re.sub(r'\s*amfi_get_out_of_my_way(?:=[^\s"]*)?', '', base_tpl)
     base_tpl = re.sub(r'title = "[^"]+"', 'title = "UniXNU Stage7 H39c-110g (Goal 16 Sprint 16C)"', base_tpl, count=1)
-    assert 'amfi_get_out_of_my_way' not in base_tpl
-    assert 'timeout = 8' in base_tpl
+    _require('amfi_get_out_of_my_way' not in base_tpl, "gate check failed: 'amfi_get_out_of_my_way' not in base_tpl")
+    _require('timeout = 8' in base_tpl, "gate check failed: 'timeout = 8' in base_tpl")
     old_args = re.search(r'id = "xnu".*?args = "([^"]+)"', base_tpl, re.S).group(1)
 
     stock_boot = INPUTS / 'signing/stock-boot.img'
@@ -702,13 +654,13 @@ def build_all() -> None:
     def make_img(name: str, new_args: str, tc_blob: bytes, gpu_blob: bytes, max_args: int) -> dict:
         expanded = new_args.replace('@SESSION@', '0' * 16)
         alen = len(expanded.encode('utf-8'))
-        assert alen <= max_args, f'{name}: boot-args {alen} B > max {max_args} B'
+        _require(alen <= max_args, f'{name}: boot-args {alen} B > max {max_args} B')
         toks = set(expanded.split())
-        assert 'amfi_get_out_of_my_way' not in toks
-        assert 'elden-audio=0' in toks and 'efcc=0' in toks and 'efcc=1' not in toks
-        assert 'elden-dpu-panel-off=0' in toks
-        assert 'elden-gop-console' in toks, f'{name}: missing mandatory elden-gop-console (pe_init.c:533)'
-        assert 'serial=3' in toks and 'elden-usb-debug' in toks
+        _require('amfi_get_out_of_my_way' not in toks, "gate check failed: 'amfi_get_out_of_my_way' not in toks")
+        _require('elden-audio=0' in toks and 'efcc=0' in toks and 'efcc=1' not in toks, "gate check failed: 'elden-audio=0' in toks and 'efcc=0' in toks and 'efcc=1' not in toks")
+        _require('elden-dpu-panel-off=0' in toks, "gate check failed: 'elden-dpu-panel-off=0' in toks")
+        _require('elden-gop-console' in toks, f'{name}: missing mandatory elden-gop-console (pe_init.c:533)')
+        _require('serial=3' in toks and 'elden-usb-debug' in toks, "gate check failed: 'serial=3' in toks and 'elden-usb-debug' in toks")
         tpl = base_tpl.replace(f'args = "{old_args}"', f'args = "{new_args}"', 1)
         ident = (
             ek_b + tpl.encode() + adt_b
@@ -727,7 +679,7 @@ def build_all() -> None:
             'EFI/UniXNU/Payloads/kernel.macho.gpuaddon': gpu_blob,
         })
         free_b = fat16_free_bytes(fat_img)
-        assert free_b > 524288
+        _require(free_b > 524288, 'gate check failed: free_b > 524288')
         payload = gzip.compress(shim_b + uefi_b + fat_img, compresslevel=6, mtime=0)
         hdr = bytearray(h39b_raw[:4096])
         struct.pack_into('<I', hdr, 8, len(payload))
@@ -747,7 +699,7 @@ def build_all() -> None:
             check=True,
         )
         chk = check_image(out_p, 'boot_a')
-        assert dict(chk.props) == stock_meta['props']
+        _require(dict(chk.props) == stock_meta['props'], "gate check failed: dict(chk.props) == stock_meta['props']")
         run([
             sys.executable, str(MAIN / 'tools/ci_kernel_check.py'),
             '--macho', str(native_macho),
@@ -771,7 +723,7 @@ def build_all() -> None:
     # and serial=3 elden-usb-debug (serial_console.c:285/621).
     toks_165 = [t for t in args_165_raw.split() if t != '-v']
     args_165 = ' '.join(toks_165)
-    assert '-v' not in toks_165 and 'elden-gop-console' in toks_165
+    _require('-v' not in toks_165 and 'elden-gop-console' in toks_165, "gate check failed: '-v' not in toks_165 and 'elden-gop-console' in toks_165")
 
     images = [
         make_img('boot-signed-h39c-110g-120hz-pixreg-bench.img', args_ci, tc_bench, gpu_bench, max_args=800),

@@ -57,14 +57,17 @@ static void test_persist_overlay_chunked() {
 
     // Mark two pages present in bitmap block 0 and block 36, then verify chunked Resume.
     uint8_t b0[persist::kBlock] = {};
-    b0[0] = 0x01; // page 0
+    b0[0] = 0x01; // page 0 (block 0)
     assert(st.write(1, 1, b0));
+    uint8_t b36[persist::kBlock] = {};
+    b36[0] = 0x01; // page 36 * 32768 = 1179648 (block 36)
+    assert(st.write(1 + 36, 1, b36));
     st.reads = 0;
     st.max_read_n = 0;
     persist::Overlay ov2;
     auto r2 = ov2.open(st, pages, seed, true, bm.data(), false, scratch.data(), 32);
     assert(r2 == persist::Open::Resumed);
-    assert(ov2.present == 1ULL);
+    assert(ov2.present == 2ULL);
     assert(st.max_read_n == 32u);
     assert(st.reads == 3u); // 1 header + 32 + 5
 

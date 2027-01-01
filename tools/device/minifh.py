@@ -1,6 +1,9 @@
 # minifh.py — minimal Firehose client over raw COM serial
 # protocol: send xml + NUL, read xml responses until </data> complete
-import serial, sys, time, os, struct
+import sys, time, os, struct
+if sys.flags.optimize:
+    raise RuntimeError('Refusing to run build/flash script with -O/--optimize (disables checks)')
+import serial
 from pathlib import Path
 import hashlib
 import re
@@ -152,7 +155,10 @@ def configure(s, max_payload=1048576, retry_budget=0.0):
     raise ProtocolError('configure did not converge')
 
 
-# Admission is based on physical ranges, not an arbitrary caller label.
+# Explicit write whitelist (Round 9-2 / Goal 16.2A Top #1):
+# ONLY boot_a is writable by default. boot_b, GPT, xbl*, abl*, tz*, hyp*, super, persist,
+# and any unlisted LUN/sector range are unconditionally rejected.
+ALLOWED_WRITE_PARTITIONS = ((4, 113318, 24576, 'boot_a'),)
 PROTECTED = [(4, 113318, 24576, 'boot_a'), (4, 321824, 24576, 'boot_b'),
              (4, 179850, 25600, 'recovery_a'), (4, 380676, 25600, 'recovery_b'),
              (4, 137946, 16, 'vbmeta_a'), (4, 346452, 16, 'vbmeta_b'),
@@ -168,17 +174,21 @@ def _admit(lun, start_sector, num_sectors, filepath, parent_vbmeta=None, data=No
     size = len(data) if data is not None else Path(filepath).stat().st_size
     if size != num_sectors * 4096:
         raise AdmissionError('file size must exactly equal the declared raw transfer')
-    for plun, first, sectors, name in PROTECTED:
-        if lun == plun and start_sector < first + sectors and start_sector + num_sectors > first:
-            if (start_sector, num_sectors) != (first, sectors):
-                raise AdmissionError('partial signed-partition writes require an admitted full-image delta plan')
-            if checked is not None:
-                if (not isinstance(checked, CheckedImage) or checked.partition != name
-                        or checked.path != Path(filepath).resolve() or checked.bytes != num_sectors * 4096):
-                    raise AdmissionError('cached AVB admission does not match target partition/image')
-                return checked
-            return check_image(filepath, name, parent_vbmeta, data=data)
-    return None
+    matched = None
+    for alun, first, sectors, name in ALLOWED_WRITE_PARTITIONS:
+        if (lun, start_sector, num_sectors) == (alun, first, sectors):
+            matched = name
+            break
+    if matched is None:
+        raise AdmissionError(
+            f'write refused: LUN{lun}:{start_sector}+{num_sectors} is outside explicit boot_a whitelist'
+        )
+    if checked is not None:
+        if (not isinstance(checked, CheckedImage) or checked.partition != matched
+                or checked.path != Path(filepath).resolve() or checked.bytes != num_sectors * 4096):
+            raise AdmissionError('cached AVB admission does not match target partition/image')
+        return checked
+    return check_image(filepath, matched, parent_vbmeta, data=data)
 
 
 def _program_data(s, lun, start_sector, num_sectors, data, label):
@@ -228,12 +238,11 @@ def program_delta(s, lun, start_sector, num_sectors, new_path, ref_path, label='
                   *, checked=None, new_data=None, ref_data=None, ref_sha256=None, plan=None):
     """incremental write: only sectors differing between ref(=on-disk) and new image"""
     S = 4096
-    trusted_immutable = checked is not None and isinstance(new_data, bytes)
     if new_data is not None and not isinstance(new_data, bytes):
         new_data = bytes(new_data)
     checked = _admit(lun, start_sector, num_sectors, new_path, data=new_data, checked=checked)
     new = new_data if new_data is not None else Path(new_path).read_bytes()
-    if checked and not trusted_immutable and hashlib.sha256(new).hexdigest() != checked.sha256:
+    if checked and hashlib.sha256(new).hexdigest() != checked.sha256:
         raise AdmissionError('delta image changed after AVB admission')
     expect = num_sectors * S
     if len(new) != expect:

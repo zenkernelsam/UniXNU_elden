@@ -27,26 +27,90 @@ RETURN_EAGAIN_RE = re.compile(r"\breturn\s+(?:EAGAIN|EWOULDBLOCK)\s*;")
 ALLOW_RE = re.compile(r"GUARDRAIL_ALLOW:")
 
 
+def _strip_comments_and_strings(text: str) -> list[str]:
+    """Strip /* ... */ block comments and // line comments while preserving line numbers."""
+    out = []
+    in_block = False
+    for raw in text.splitlines():
+        buf = []
+        i = 0
+        n = len(raw)
+        in_str = False
+        in_chr = False
+        while i < n:
+            if in_block:
+                if i + 1 < n and raw[i] == "*" and raw[i + 1] == "/":
+                    in_block = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            ch = raw[i]
+            if not in_str and not in_chr and i + 1 < n and ch == "/" and raw[i + 1] == "*":
+                in_block = True
+                i += 2
+                continue
+            if not in_str and not in_chr and i + 1 < n and ch == "/" and raw[i + 1] == "/":
+                break
+            if ch == "\\" and (in_str or in_chr) and i + 1 < n:
+                buf.append(ch)
+                buf.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"' and not in_chr:
+                in_str = not in_str
+            elif ch == "'" and not in_str:
+                in_chr = not in_chr
+            buf.append(ch)
+            i += 1
+        out.append("".join(buf))
+    return out
+
+
 def scan_source_text(rel_path: str, text: str) -> list[dict]:
     findings = []
     lower_path = rel_path.lower()
     in_sysctl = False
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if ALLOW_RE.search(line):
+    saw_brace = False
+    brace_depth = 0
+    raw_lines = text.splitlines()
+    code_lines = _strip_comments_and_strings(text)
+    for lineno, (raw, code) in enumerate(zip(raw_lines, code_lines), 1):
+        if ALLOW_RE.search(raw):
+            if in_sysctl:
+                opens = code.count("{")
+                closes = code.count("}")
+                if opens:
+                    saw_brace = True
+                brace_depth += opens - closes
+                if saw_brace and brace_depth <= 0:
+                    in_sysctl = False
+                    saw_brace = False
+                    brace_depth = 0
             continue
-        stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("*"):
+        stripped = code.strip()
+        if not stripped:
             continue
-        if SYSCTL_FUNC_RE.match(line):
+        if not in_sysctl and SYSCTL_FUNC_RE.match(code):
             in_sysctl = True
-        elif SYSCTL_END_RE.match(line):
-            in_sysctl = False
-        if in_sysctl and RETURN_EAGAIN_RE.search(line.split("//", 1)[0]):
-            findings.append({"file": rel_path, "line": lineno, "rule": "NO_SYSCTL_EAGAIN", "snippet": stripped[:120]})
+            saw_brace = False
+            brace_depth = 0
+        if in_sysctl:
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens:
+                saw_brace = True
+            brace_depth += opens - closes
+            if RETURN_EAGAIN_RE.search(code):
+                findings.append({"file": rel_path, "line": lineno, "rule": "NO_SYSCTL_EAGAIN", "snippet": stripped[:120]})
+            if (saw_brace and brace_depth <= 0) or SYSCTL_END_RE.match(code) or (not saw_brace and ";" in code):
+                in_sysctl = False
+                saw_brace = False
+                brace_depth = 0
         for rule_id, rx, path_hints in RULES:
             if path_hints and not any(h in lower_path for h in path_hints):
                 continue
-            if rx.search(line):
+            if rx.search(code):
                 findings.append({"file": rel_path, "line": lineno, "rule": rule_id, "snippet": stripped[:120]})
     return findings
 
@@ -75,6 +139,19 @@ class TestGuardrailsScanner(unittest.TestCase):
         )
         self.assertEqual(
             len(scan_source_text("xnu/sysctl_test.c", "static int sysctl_elden_foo(void) {\n    return EBUSY;\n}\nSYSCTL_PROC(_kern, ...);\n")),
+            0,
+        )
+        # Block comments must be ignored and SYSCTL_PROC must not leak past closing brace.
+        self.assertEqual(
+            len(scan_source_text("touch/blk.c", "/*\nIOSleep(5);\n*/\nint ok = 1;\n")),
+            0,
+        )
+        self.assertEqual(
+            len(scan_source_text(
+                "xnu/sysctl_scope.c",
+                "static int sysctl_elden_ok(void) {\n    return 0;\n}\n"
+                "static int other_fn(void) {\n    return EAGAIN;\n}\n"
+            )),
             0,
         )
 

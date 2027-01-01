@@ -96,13 +96,14 @@ def collect_checkpoint_volumes(
             if paddr in live:
                 raise
             continue
-        if (
-            len(block) >= 40
-            and block[32:36] == APFS_MAGIC
-            and object_header(block)[2] == OBJECT_TYPE_FS
-            and (paddr in live or checksum_ok(block))
-        ):
+        if len(block) >= 40 and block[32:36] == APFS_MAGIC and object_header(block)[2] == OBJECT_TYPE_FS:
+            if not checksum_ok(block):
+                if paddr in live:
+                    raise ApfsCheckpointError(f"corrupt live volume superblock at paddr={paddr}")
+                continue
             blocks[paddr] = block
+        elif paddr in live:
+            raise ApfsCheckpointError(f"invalid live volume superblock at paddr={paddr}")
 
 
 def _make_fs_block(oid: int, xid: int, corrupt_cksum: bool = False) -> bytes:
@@ -149,6 +150,26 @@ class TestApfsCheckpointGuard(unittest.TestCase):
 
         collect_checkpoint_volumes(11, 10, {1024}, True, lambda _: entries, read_blk, blocks)
         self.assertEqual(list(blocks.keys()), [50])
+
+    def test_corrupt_live_superblock_raises_but_stale_skipped(self) -> None:
+        bad_live = _make_fs_block(1024, 11, corrupt_cksum=True)
+        bad_stale = _make_fs_block(1024, 9, corrupt_cksum=True)
+        good_live = _make_fs_block(1024, 11)
+        entries = {(1024, 11): (0, 50), (1024, 9): (0, 49)}
+
+        blocks: dict[int, bytes] = {}
+        with self.assertRaises(ApfsCheckpointError):
+            collect_checkpoint_volumes(
+                11, 10, {1024}, True, lambda _: entries,
+                lambda p: bad_live if p == 50 else bad_stale, blocks
+            )
+
+        blocks2: dict[int, bytes] = {}
+        collect_checkpoint_volumes(
+            11, 10, {1024}, True, lambda _: entries,
+            lambda p: good_live if p == 50 else bad_stale, blocks2
+        )
+        self.assertEqual(list(blocks2.keys()), [50])
 
 
 if __name__ == "__main__":

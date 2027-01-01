@@ -7,10 +7,17 @@ import pathlib
 import struct
 import sys
 import tempfile
+import types
 import zlib
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / "tools"), str(REPO / "tools" / "device"), str(REPO / "tools" / "legacy-workbench"), str(REPO / "scripts")]
+
+if "serial" not in sys.modules:
+    try:
+        import serial  # noqa: F401
+    except ModuleNotFoundError:
+        sys.modules["serial"] = types.SimpleNamespace(SerialException=OSError, Serial=object)
 
 import ci_kernel_check as ck  # noqa: E402
 import flash_verified_boot as fvb  # noqa: E402
@@ -57,15 +64,20 @@ def test_ci_fat16_gate() -> None:
             ("bad_timeout", good_toml.replace("timeout = 8", "timeout = 0")),
             ("efcc1", good_toml.replace("efcc=0", "efcc=1")),
             ("over_729", good_toml.replace("elden-audio=0", "elden-audio=0 " + "x=1 " * 200)),
+            ("other_over_729", good_toml + '\n[[entry]]\nid = "other"\nargs = "elden-audio=0 ' + "y=1 " * 200 + '"\n'),
             ("missing_gop_console", good_toml.replace("elden-gop-console ", "")),
             ("gop_console_zero", good_toml.replace("elden-gop-console", "elden-gop-console=0")),
+            ("gop_console_override_zero", good_toml.replace("elden-gop-console", "elden-gop-console elden-gop-console=0")),
+            ("efcc_hex1", good_toml.replace("efcc=0", "efcc=0x1")),
+            ("efcc_2", good_toml.replace("efcc=0", "efcc=2")),
         ]:
             pb = pathlib.Path(td) / f"{bad_label}.img"
             pb.write_bytes(_make_fake_boot_img(bad_toml))
             ok_b, cfg_b = ck.read_unixnu_toml_from_boot_img(pb)
-            if bad_label in ("quoted_hash_amfi", "multiline_amfi") and not ok_b:
-                # Standard tomllib rejects invalid literal newline/token syntax; _MiniToml catches forbidden token below.
-                continue
+            if bad_label in ("quoted_hash_amfi", "multiline_amfi"):
+                # Either parser rejects the malformed TOML (fail-closed) OR returns cfg caught by forbidden check.
+                if not ok_b:
+                    continue
             assert ok_b, f"{bad_label}: {cfg_b}"
             if bad_label == "bad_timeout":
                 assert not ck.check_boot_img_darwinboot_timeout(pb, cfg_b)[0], bad_label
@@ -75,6 +87,21 @@ def test_ci_fat16_gate() -> None:
         p_f2 = pathlib.Path(td) / "fat2.img"
         p_f2.write_bytes(_make_fake_boot_img(good_toml, corrupt_fat2=True))
         assert not ck.read_unixnu_toml_from_boot_img(p_f2)[0], "corrupt FAT2 must fail"
+
+        # Explicitly verify minifh boot_a-only whitelist rejects boot_b and unlisted ranges.
+        import minifh  # noqa: E402
+        fake_img = pathlib.Path(td) / "dummy.img"
+        fake_img.write_bytes(b"")
+        try:
+            minifh._admit(4, 321824, 24576, fake_img, data=b"\x00" * (24576 * 4096))
+            raise AssertionError("minifh._admit allowed boot_b!")
+        except minifh.AdmissionError as exc:
+            assert "whitelist" in str(exc), exc
+        try:
+            minifh._admit(0, 0, 1, fake_img, data=b"\x00" * 4096)
+            raise AssertionError("minifh._admit allowed LUN0 GPT sector!")
+        except minifh.AdmissionError as exc:
+            assert "whitelist" in str(exc), exc
     print("[PASS] test_ci_fat16_gate")
 
 
