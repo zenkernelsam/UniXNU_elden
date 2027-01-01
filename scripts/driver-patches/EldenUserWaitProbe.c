@@ -87,17 +87,27 @@ static int capture(proc_t p,void *unused) {
         struct sample *s=&samples[i];char line[900];
         int n=snprintf(line,sizeof(line),"\nELDEN_WAIT pass=%u name=%s pid=%d thread=%u slide=%x state=%x wait=%llx cont=%llx trap=%llx pc=%llx lr=%llx frames=",
             pass,name,proc_pid(p),s->index,slide,s->state,s->wait,s->cont,s->trap,s->pc,s->lr);
+        if(n<0)n=0;
+        else if((size_t)n>=sizeof(line))n=(int)(sizeof(line)-1);
         uint64_t fp=s->fp;unsigned error=0;
         for(unsigned f=0;f<24 && fp;++f) {
             if(fp<4096 || fp>=(1ULL<<39)-16 || (fp&15)){error=1;break;}
             uint64_t pair[2]={0};
             if(vm_map_read_user(map,fp,pair,sizeof(pair))!=KERN_SUCCESS){error=2;break;}
             if(pair[1] && (pair[1]<4096 || pair[1]>=(1ULL<<39))){error=3;break;}
-            n+=snprintf(line+n,sizeof(line)-(unsigned)n,"%s%llx",f?",":"",pair[1]);
+            size_t rem=sizeof(line)-(size_t)n;
+            if(rem>1){
+                int w=snprintf(line+n,rem,"%s%llx",f?",":"",pair[1]);
+                if(w>0)n+=((size_t)w<rem?w:(int)(rem-1));
+            }
             if(!pair[0])break;
             if(pair[0]<=fp || pair[0]-fp>1048576){error=4;break;}fp=pair[0];
         }
-        snprintf(line+n,sizeof(line)-(unsigned)n," error=%u\n",error);emit(line);
+        {
+            size_t rem=sizeof(line)-(size_t)n;
+            if(rem>1)(void)snprintf(line+n,rem," error=%u\n",error);
+        }
+        emit(line);
     }
     vm_map_deallocate(map);return 0;
 }

@@ -196,12 +196,20 @@ void elden_diag_list_crash_roots(void)
                 if (err || !got) break;
                 for (size_t at = 0; at + offsetof(struct dirent, d_name) <= got;) {
                     const struct dirent *d = (const struct dirent *)(buf + at);
-                    if (!d->d_reclen) { eof = 1; break; }
+                    if (d->d_reclen < offsetof(struct dirent, d_name) ||
+                        d->d_reclen > got - at) {
+                        eof = 1;
+                        break;
+                    }
+                    const size_t max_name = d->d_reclen - offsetof(struct dirent, d_name);
+                    size_t namlen = d->d_namlen;
+                    if (namlen > max_name) namlen = max_name;
+                    if (namlen > sizeof(d->d_name)) namlen = sizeof(d->d_name);
                     at += d->d_reclen;
                     if (!d->d_ino || d->d_type != DT_REG) continue;
                     char line[192];
                     snprintf(line, sizeof(line), "CRASH_FILE %s/%.*s\n",
-                        kCrashRoots[r], (int)d->d_namlen, d->d_name);
+                        kCrashRoots[r], (int)namlen, d->d_name);
                     elden_diag_emit(line);
                 }
             }

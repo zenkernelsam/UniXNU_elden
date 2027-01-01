@@ -346,7 +346,7 @@ static void w29x32_register_monotonic_clock(void) {
         w29x32_mono_usecs, "Q", "elapsed time");
     w29x32_init_oid(&w29x32_mono_oids[2], "monotonicclock_rate_usecs", CTLTYPE_QUAD | kRead,
         w29x32_mono_rate, "Q", "elapsed time rate");
-    w29x32_init_oid(&w29x32_mono_oids[3], "monotoniclock_offset_usecs", CTLTYPE_QUAD | kRW,
+    w29x32_init_oid(&w29x32_mono_oids[3], "monotonicclock_offset_usecs", CTLTYPE_QUAD | kRW,
         w29x32_mono_offset, "Q", "calendar time offset");
     for (unsigned i = 0; i < 4u; ++i) sysctl_register_oid(&w29x32_mono_oids[i]);
     __atomic_store_n(&elden_monotonic_clock_owner, 1, __ATOMIC_RELEASE);
@@ -1769,7 +1769,8 @@ done:
                 user_ssize_t trd = 0;
                 struct read_args tr = {.fd = tfd, .cbuf = scratch + 0x200, .nbyte = sizeof(last_uuid) - 1};
                 if (read(p, &tr, &trd) == 0 && trd == (user_ssize_t)uuid_len) {
-                    if (copyin(scratch + 0x200, last_uuid, (size_t)trd) == 0) {
+                    if (copyin(scratch + 0x200, last_uuid, (size_t)trd) == 0 &&
+                        memcmp(last_uuid, bootsessionuuid_string, uuid_len) == 0) {
                         last_uuid[trd] = '\0';
                         last_len = (size_t)trd;
                     }

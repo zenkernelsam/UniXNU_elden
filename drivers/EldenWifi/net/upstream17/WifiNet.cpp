@@ -37,6 +37,8 @@ extern "C" {
 #include "nw_abi.h"
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
+extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));
+extern "C" int elden_reboot_in_progress(void) __attribute__((weak_import));
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 
@@ -526,12 +528,21 @@ void log_busy() {
 }
 
 // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
+static volatile uint32_t gTrafficStop;
 void trafficLog(void *, wait_result_t) {
-  for (unsigned second = 1;; ++second) {
-    IOSleep(1000); /* GUARDRAIL_ALLOW: background 1s status-logging thread, non-hotpath */ nw_wifi_status st; nw_wifi_status_get(&st);
+  for (unsigned second = 1; !__atomic_load_n(&gTrafficStop, __ATOMIC_ACQUIRE); ++second) {
+    if (elden_reboot_in_progress && elden_reboot_in_progress()) break;
+    const bool screenOff = (&elden_screen_off_state != nullptr) &&
+        ((__atomic_load_n(&elden_screen_off_state, __ATOMIC_ACQUIRE) & 1u) != 0u);
+    IOSleep(screenOff ? 10000 : 1000); /* GUARDRAIL_ALLOW: background status-logging thread, non-hotpath */
+    if (__atomic_load_n(&gTrafficStop, __ATOMIC_ACQUIRE)) break;
+    if (elden_reboot_in_progress && elden_reboot_in_progress()) break;
+    if (screenOff) continue;
+    nw_wifi_status st; nw_wifi_status_get(&st);
     if (st.state != NW_STA_UP) continue;
     check_input(); if (second % 10 == 0) log_traffic();
   }
+  thread_terminate(current_thread());
 }
 
 // Unattended testing: when the firmware container holds a file named join.txt (the network name on the first line, the key on the second) the

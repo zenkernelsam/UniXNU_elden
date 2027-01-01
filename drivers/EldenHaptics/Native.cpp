@@ -254,7 +254,7 @@ static void worker(void *,wait_result_t){
         if(!process(c))break;
         bool work=elden_broker_work(&c->broker)!=0||__atomic_load_n(&c->actuator,__ATOMIC_ACQUIRE)!=nullptr;
         const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
-        IOSleep(work?1:(screenOff?250:10));
+        IOSleep(work?1:(screenOff?250:50));
     }
     IOLockLock(c->lock);__atomic_store_n(&c->phase,3u,__ATOMIC_RELEASE);IOLockUnlock(c->lock);
     int stopped=stop(c);

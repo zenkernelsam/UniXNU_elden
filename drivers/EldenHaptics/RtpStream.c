@@ -120,6 +120,7 @@ int elden_rtp_stream_step(EldenRtpStream *s){
                 if(got==EldenAwBusy){blocked++;continue;}
                 if(got<0)return stop_all(s,got);
                 if(got<=0){blocked++;continue;}
+                if((size_t)got>want)return stop_all(s,-75);
                 s->staged[m]=(size_t)got;
             }
             data=s->feed[m];bytes=s->staged[m];

@@ -54,6 +54,7 @@ def main() -> int:
     run([sys.executable, "tests/test_ci_fat16_gate.py"], "test_ci_fat16_gate")
     run([sys.executable, "tests/test_h36b_launchd_policy.py"], "test_h36b_launchd_policy")
     run([sys.executable, "tests/test_goal162a_batch2.py"], "test_goal162a_batch2")
+    run([sys.executable, "tests/test_goal162a_batch3_contracts.py"], "test_goal162a_batch3_contracts")
 
     with tempfile.TemporaryDirectory(prefix="elden-host-tests-") as td:
         tdir = pathlib.Path(td)
@@ -135,6 +136,16 @@ def main() -> int:
         bin_142 = tdir / "test_wave142_hw2"
         run([cc, "-std=c11", *asan, "-I", ".", "tests/test_wave142_hw2.c", str(obj_ufs), str(obj_wifi), str(obj_dpl), str(obj_once), str(obj_tl), str(obj_btr), str(obj_mic), "-o", str(bin_142)], "compile-test_wave142_hw2")
         run([str(bin_142)], "run-test_wave142_hw2")
+
+        bin_162b3 = tdir / "test_goal162a_batch3"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenPmicGlink", "tests/test_goal162a_batch3.c", "-o", str(bin_162b3)], "compile-test_goal162a_batch3")
+        run([str(bin_162b3)], "run-test_goal162a_batch3")
+
+        obj_rtp = tdir / "RtpStream.o"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenHaptics", "-c", "drivers/EldenHaptics/RtpStream.c", "-o", str(obj_rtp)], "compile-RtpStream")
+        bin_162b3_rtp = tdir / "test_goal162a_batch3_rtp"
+        run([cc, "-std=c11", *asan, "-I", ".", "-I", "drivers/EldenHaptics", "tests/test_goal162a_batch3_rtp.c", str(obj_rtp), "-o", str(bin_162b3_rtp)], "compile-test_goal162a_batch3_rtp")
+        run([str(bin_162b3_rtp)], "run-test_goal162a_batch3_rtp")
 
     # 3. Symbol reachability check for libEldenWave142Hw2Guards.a (optional if archive present)
     guards_ar = pathlib.Path("/root/elden-r86-work/stage7-fullstack-h37d-110g/wave142hw2_ar/libEldenWave142Hw2Guards.a")
