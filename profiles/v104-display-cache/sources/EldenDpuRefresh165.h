@@ -522,8 +522,10 @@ static __attribute__((noinline)) SwitchOutcome executeSwitch(Refresh165State &st
             out.latchUs = static_cast<uint32_t>(nowUs() - tFlush);
             break;
         }
-        if ((nowUs() - tFlush) >= 60000u) break;
-        IODelay(50u);
+        const uint64_t elapsed = nowUs() - tFlush;
+        if (elapsed >= 60000u) break;
+        if (elapsed > 2000u) IOSleep(1u);
+        else IODelay(50u);
     }
     // Always release DSI timing DB mode
     (void)wrDsiGuarded(st, 0u, kDsiTimingDbMode, 0u);

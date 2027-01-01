@@ -30,7 +30,7 @@ static constexpr uint32_t kRpmhDrv2Bytes         = 0x00010000u;
 static constexpr uint32_t kPanelWidth            = 1904u;
 static constexpr uint32_t kVtotal120             = 3400u;
 static constexpr uint32_t kBaseHz                = 120u;
-static constexpr uint32_t kMm0PeakKBps           = 800000u;
+static constexpr uint32_t kMm0PeakKBps           = 3800000u;
 static constexpr uint32_t kMm0BusChannels        = 2u;
 static constexpr uint32_t kMm0BusWidthBytes      = 32u;
 
@@ -224,6 +224,7 @@ static __attribute__((noinline)) void onDisplayOff(bool scanoutStopped) {
 
 static __attribute__((noinline)) void onDisplayOn() {
     if (!gMm0.mm0Enabled) return;
+    if (gMm0.lastAbVote != 0u) return; /* avoid redundant 120 Hz wake vote */
     voteKBps(scanoutAvgKBps(kVtotal120, kBaseHz), kMm0PeakKBps);
 }
 

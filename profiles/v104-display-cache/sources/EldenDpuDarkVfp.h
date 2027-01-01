@@ -670,7 +670,7 @@ static __attribute__((noinline)) void onDisplayOff() {
         return;
     }
 
-    const SwitchOutcome sw = executeSwitch(gDarkVfp, gDarkVfp.currentHz, gDarkVfp.darkHz, true);
+    const SwitchOutcome sw = executeSwitch(gDarkVfp, gDarkVfp.currentHz, gDarkVfp.darkHz, gDarkVfp.downCount == 0u);
     if (sw.ok) {
         gDarkVfp.currentHz = gDarkVfp.darkHz;
         gDarkVfp.downCount++;

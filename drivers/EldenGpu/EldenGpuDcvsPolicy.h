@@ -598,13 +598,15 @@ static inline uint32_t elden_gpu_ui_floor_sm8750(struct elden_gpu_ui_window *ui,
 
     if (submitted) {
         const int sparse = ((kicks & 4U) != 0U) && submitted <= 2U && depth <= 1U && !heavy;
-        const int repeat = ui->last_submit_ns && (now_ns - ui->last_submit_ns <= kGapNs) &&
+        const int repeat = ui->last_submit_ns && now_ns >= ui->last_submit_ns &&
+                           (now_ns - ui->last_submit_ns <= kGapNs) &&
                            ((kicks & 8U) == 0U) && !sparse;
         if (!repeat) ui->streak = 0U;
         const uint32_t add = (submitted < 3U) ? submitted : 3U;
         ui->streak = (ui->streak + add > 3U) ? 3U : (ui->streak + add);
         const int light_start = on_battery && !depth && !heavy &&
                                 now_ns >= ui->ui_until_ns && now_ns >= ui->peak_until_ns &&
+                                now_ns >= ui->last_submit_ns &&
                                 (now_ns - ui->last_submit_ns < 100000000ULL);
         if (repeat && ui->streak >= (light_start ? 3U : 2U)) {
             ui->ui_until_ns = now_ns + kUiHoldNs;
@@ -622,6 +624,7 @@ static inline uint32_t elden_gpu_ui_floor_sm8750(struct elden_gpu_ui_window *ui,
     }
     if (now_ns < ui->peak_until_ns) return peak_hz;
     if (on_battery && !depth && now_ns < ui->ui_until_ns &&
+        now_ns >= ui->last_submit_ns &&
         now_ns - ui->last_submit_ns >= kBattQuietNs &&
         (ui->ui_until_ns - now_ns) <= (kUiHoldNs - kBattQuietNs)) {
         ui->ui_until_ns = 0ULL;
