@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+"""Isolated offline build, link, Prelink 30/30, REAL FAT16 CI check, and AVB-sign [G162A]-110g (Goal 16.2A).
+
+Derived from build_and_package_stage7_fullstack_h39c_110g.py with strict isolation:
+  - MAIN = this worktree (D:/Desktop/Git/_wt/y700-fairplay-pager-spike-goal-16.2), NEVER UniXNU_elden main.
+  - OUT_WIN = edl_work/stage7-fullstack-g162a-110g (NEVER overwrites h39c-110g or efp-b1-20261219).
+  - WORK = /root/elden-r86-work/stage7-fullstack-g162a-110g (preserves all /root/elden-r86-work caches).
+  - Rebuilds 4 archives from worktree sources (libNativeLegacyDisplay.late.a, libRamBlock.a,
+    libEldenPmicClient.a, libEldenPcie.a), links native.macho, Prelink 30/30, AVB 1738713600/0/3,
+    and runs tools/ci_kernel_check.py --require-avb.
+  - Enforces boot-args net delta <= 0 B vs H39c-110g (<= 1023 B ceiling).
+  - Honestly discloses which Wave 16.2A source changes are rebuilt here vs frozen/reused archives.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+MAIN = pathlib.Path(__file__).resolve().parents[1]
+EDL_WORK = pathlib.Path('/mnt/d/Desktop/Git/Patch/Y700-Elden/edl_work')
+H39A_WIN = EDL_WORK / 'stage7-fullstack-h39a-110g'
+H39B_WIN = EDL_WORK / 'stage7-fullstack-h39b-110g'
+H39C_WIN = EDL_WORK / 'stage7-fullstack-h39c-110g'
+OUT_WIN = EDL_WORK / 'stage7-fullstack-g162a-110g'
+STAGING_WIN = H39A_WIN / 'staging'
+G16A_BUNDLE_DIR = STAGING_WIN / 'NativeAdrenoMetalV2_g16a_c123_sccp_xr10.bundle'
+G16A_LAN_BIN = STAGING_WIN / 'elden-laninstalld'
+
+H39A_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h39a-110g')
+H39B_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h39b-110g')
+REC_WORK = pathlib.Path('/root/elden-r86-work/reconstruct-h37-deps')
+WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-g162a-110g')
+CLEAN_BT_BASE = pathlib.Path('/root/elden-r86-work/clean-bt-kernel-linux2')
+MOTION_BASE = CLEAN_BT_BASE / 'native'
+PRELINK_TOOL = pathlib.Path('/root/elden-r86-work/bt-r2-chain/kernel/prelink-tool')
+ORIG_KC = pathlib.Path('/root/elden-r86-inputs/kernelcache.decompressed')
+STAGE6 = pathlib.Path('/root/elden-r86-work/stage6-r2/kernel')
+INPUTS = pathlib.Path('/root/elden-r86-inputs')
+
+LLVM_BIN = pathlib.Path('/root/llvm-20/bin')
+CLANG = LLVM_BIN / 'clang'
+LLVM_AR = LLVM_BIN / 'llvm-ar'
+LLVM_NM = LLVM_BIN / 'llvm-nm'
+LLVM_OBJDUMP = LLVM_BIN / 'llvm-objdump'
+LLVM_OBJCOPY = LLVM_BIN / 'llvm-objcopy'
+
+sys.path[:0] = [
+    str(MAIN / 'tools'),
+    str(MAIN / 'tools/device'),
+    str(MAIN / 'tools/guardrails'),
+    str(MAIN / 'scripts'),
+]
+from avb_guard import check_image, metadata as avb_metadata  # noqa: E402
+from boot_formats import Fat  # noqa: E402
+from fat16_payload import PayloadFat  # noqa: E402
+from link_v91_kernel import verify_original_executables  # noqa: E402
+from make_payload import Fat16Builder  # noqa: E402
+
+if sys.flags.optimize:
+    raise RuntimeError('Refusing to run g162a_110g.py with -O/--optimize (disables checks)')
+
+
+def _require(cond: object, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
+FP_SIMD_RE = re.compile(
+    r'\b(?:[bhsdqv]\d+|fmadd|fmsub|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|ld1|st1|dup|eor\s+v|and\s+v|orr\s+v)\b'
+)
+MACRO_PREFIX_FLAGS = ['-fmacro-prefix-map=' + str(MAIN) + '=.']
+ENV = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-unknown-warning-option')
+ENV.pop('SDKROOT', None)
+
+EXPECTED_METAL_SHA = 'f178e8a0a6323f44a50d31c80c82880c34be48ab99238fa0573450c389bbc13c'
+EXPECTED_LAN_SHA = 'a15f26a71129c48cf00c2a8458b86dab0974e3edb9061dc0c41c3923994c8864'
+PAYLOAD_SECTORS = 172032  # 84 MiB FAT16
+
+PENDING_OPT_IN_GATES = [
+    'elden-gpu-llcc=1',
+    'elden-dpu-ubwc=1',
+    'elden-dpu-multilayer=1',
+    'elden-video=4 (CI only; daily=1)',
+    'elden-prime-first=1 (promoted in H39b; kill-switch =0)',
+    'elden-thermal-profile=1 (promoted in H39b; kill-switch =0)',
+    'elden-sc-turbo=1 (A/B rejected in Sprint 16B; kept =0)',
+    'efcc=1 (PENDING_PHASE4A)',
+]
+
+
+class PayloadFat84M(PayloadFat):
+    def __init__(self):
+        Fat16Builder.__init__(self, PAYLOAD_SECTORS)
+        self.aliases = {0: set()}
+        self.append_rows(0, self.entry(b'ELDENRAM   ', 8, 0, 0))
+
+    def _choose_geometry(self):
+        return 4, 168
+
+
+def build_fat16_84m(files: dict[str, bytes]) -> bytes:
+    volume = PayloadFat84M()
+    dirs = {'': 0}
+    for name, data in sorted(files.items()):
+        parent = ''
+        parts = name.split('/')
+        for part in parts[:-1]:
+            key = (parent + '/' if parent else '') + part
+            if key not in dirs:
+                dirs[key] = volume.directory(dirs[parent], part)
+            parent = key
+        volume.file(dirs[parent], parts[-1], data)
+    if volume.next_cluster > len(volume.fat):
+        raise ValueError('FAT entries exhausted')
+    return volume.finish()
+
+
+def fat16_free_bytes(img: bytes) -> int:
+    bps, spc, res, nfats, nroot = struct.unpack_from('<HBHBH', img, 11)
+    spf = struct.unpack_from('<H', img, 22)[0]
+    ts = struct.unpack_from('<I', img, 32)[0] or struct.unpack_from('<H', img, 19)[0]
+    fat_off = res * bps
+    data_start_sec = res + nfats * spf + ((nroot * 32 + bps - 1) // bps)
+    nclust = (ts - data_start_sec) // spc
+    free_c = sum(1 for c in range(2, 2 + nclust) if struct.unpack_from('<H', img, fat_off + c * 2)[0] == 0)
+    return free_c * spc * bps
+
+
+def extract_fat(img_path: pathlib.Path):
+    raw = img_path.read_bytes()
+    ks = struct.unpack_from('<I', raw, 8)[0]
+    decomp = gzip.decompress(raw[4096:4096 + ks])
+    fat_off = decomp.find(b'\xeb\x3c\x90', 0x1000)
+    if fat_off < 0:
+        raise RuntimeError(f'FAT16 boot sector not found in {img_path}')
+    fat = Fat(decomp[fat_off:])
+    _require(fat.bits == 16, f'expected FAT16 in {img_path}, got FAT{fat.bits}')
+    _require(fat.fats == 2, f'expected 2 FAT copies in {img_path}, got {fat.fats}')
+    fat_len = fat.fat_sectors * fat.bps
+    f1_off = fat.reserved * fat.bps
+    f2_off = f1_off + fat_len
+    _require(fat.data[f1_off:f1_off + fat_len] == fat.data[f2_off:f2_off + fat_len], f'FAT1 != FAT2 mismatch in {img_path}')
+    return raw, decomp, fat_off, fat
+
+
+def run(cmd: list, label: str, cwd: pathlib.Path) -> str:
+    scmd = [str(c) for c in cmd]
+    r = subprocess.run(scmd, cwd=str(cwd), env=ENV, capture_output=True, text=True)
+    (WORK / f'{label}.log').write_text(r.stdout + r.stderr, encoding='utf-8')
+    if r.returncode != 0:
+        raise RuntimeError(f'{label} failed (rc={r.returncode}):\n{(r.stderr or r.stdout)[-2000:]}')
+    return r.stdout
+
+
+def strip_ubsan_and_fp(cmd: list[str]) -> list[str]:
+    out = []
+    skip = False
+    for a in cmd:
+        if skip:
+            skip = False
+            continue
+        if a in ('-dependency-file', '-MT', '-serialize-diagnostic-file'):
+            skip = True
+            continue
+        if a.startswith('-fsanitize') or a.startswith('-fno-sanitize'):
+            continue
+        if a in ('-vectorize-loops', '-vectorize-slp'):
+            continue
+        out.append(a)
+    return out
+
+
+def mod_init_size(path: pathlib.Path) -> int:
+    data = path.read_bytes()
+    if len(data) < 32:
+        return 0
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', data, 0)
+    if magic != 0xFEEDFACF:
+        return 0
+    off = 32
+    total = 0
+    for _ in range(ncmds):
+        cmd, sz = struct.unpack_from('<II', data, off)
+        if cmd == 0x19:
+            nsects = struct.unpack_from('<I', data, off + 64)[0]
+            so = off + 72
+            for _ in range(nsects):
+                sn = data[so:so + 16].split(b'\x00', 1)[0]
+                gn = data[so + 16:so + 32].split(b'\x00', 1)[0]
+                size = struct.unpack_from('<Q', data, so + 40)[0]
+                if gn in (b'__DATA', b'__DATA_CONST') and sn == b'__mod_init_func':
+                    total += int(size)
+                so += 80
+        off += sz
+    return total
+
+
+def assert_zero_fp(obj: pathlib.Path, label: str) -> None:
+    dis = subprocess.check_output([str(LLVM_OBJDUMP), '-d', str(obj)], text=True)
+    hits = []
+    for line in dis.splitlines():
+        if '\t' not in line:
+            continue
+        parts = line.split('\t', 2)
+        if len(parts) < 3:
+            continue
+        insn = parts[2].split('//', 1)[0].strip()
+        if FP_SIMD_RE.search(insn):
+            hits.append(insn)
+    _require(not hits, f'{label} contains FP/SIMD instructions ({len(hits)}): {hits[:5]}')
+
+
+def nm_syms(obj: pathlib.Path) -> tuple[set[str], set[str]]:
+    out = subprocess.check_output([str(LLVM_NM), str(obj)], text=True)
+    defs, undefs = set(), set()
+    for ln in out.splitlines():
+        ps = ln.split()
+        if len(ps) == 2 and ps[0] == 'U':
+            undefs.add(ps[1])
+        elif len(ps) == 3 and ps[1] in ('T', 'D', 'B', 'S', 'C', 'R'):
+            defs.add(ps[2])
+    return defs, undefs
+
+
+def assert_sym_parity(old_o: pathlib.Path, new_o: pathlib.Path, label: str, allow_added_undef: set[str] | None = None) -> None:
+    od, ou = nm_syms(old_o)
+    nd, nu = nm_syms(new_o)
+    lost_d = od - nd
+    added_u = nu - ou - (allow_added_undef or set())
+    _require(not lost_d, f'{label} lost defined symbols: {sorted(lost_d)[:10]}')
+    _require(not added_u, f'{label} added unexpected undef symbols: {sorted(added_u)[:10]}')
+
+
+def patch_vfs_overlay(ov: dict, repl_map: dict[str, str]) -> int:
+    count = 0
+    for r in ov.get('roots', []):
+        nm = r.get('name', '')
+        base = nm.rsplit('/', 1)[-1]
+        if base in repl_map:
+            r['external-contents'] = repl_map[base]
+            count += 1
+        if 'contents' in r and isinstance(r['contents'], list):
+            for c in r['contents']:
+                if isinstance(c, dict):
+                    count += patch_vfs_overlay({'roots': [c]}, repl_map)
+    return count
+
+
+def build_all() -> None:
+    if sys.flags.optimize:
+        raise RuntimeError('Refusing to run build_all() with -O/--optimize')
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True)
+    OUT_WIN.mkdir(parents=True, exist_ok=True)
+
+    metal_sha = hashlib.sha256((G16A_BUNDLE_DIR / 'NativeAdrenoMetalV2').read_bytes()).hexdigest()
+    lan_sha = hashlib.sha256(G16A_LAN_BIN.read_bytes()).hexdigest()
+    _require(metal_sha == EXPECTED_METAL_SHA, f'Metal SHA mismatch: {metal_sha}')
+    _require(lan_sha == EXPECTED_LAN_SHA, f'LAN SHA mismatch: {lan_sha}')
+    print('[PASS] 0. G16A Metal XR10 + elden-laninstalld verified', flush=True)
+
+    ncap = json.loads((MOTION_BASE / 'capture.json').read_text('utf-8'))
+    nres = json.loads((MOTION_BASE / 'build/results.json').read_text('utf-8'))
+    unit_res = json.loads((CLEAN_BT_BASE / 'units/result.json').read_text('utf-8'))
+    gpu_cwd = CLEAN_BT_BASE / 'native/build/project/records/cpu-guard-20261111/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT'
+    if not gpu_cwd.exists():
+        gpu_cwd = WORK
+
+    # 1a. libNativeLegacyDisplay.late.a (picks up EldenDpuRefresh165/Mm0Vote/DarkVfp headers)
+    disp_ar_dir = WORK / 'disp_ar'
+    disp_ar_dir.mkdir()
+    run([LLVM_AR, 'x', str(H39B_WORK / 'disp_ar/libNativeLegacyDisplay.late.a')], 'disp-extract-g162a', cwd=disp_ar_dir)
+    old_disp_o = WORK / 'NativeLegacyDisplay.late.old.o'
+    shutil.copy2(disp_ar_dir / 'NativeLegacyDisplay.late.o', old_disp_o)
+
+    disp_idx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/NativeLegacyDisplay.cpp'))
+    dcmd = strip_ubsan_and_fp(list(nres[str(disp_idx)]['command']))
+    dvi = dcmd.index('-ivfsoverlay') + 1
+    dov = json.loads(pathlib.Path(dcmd[dvi]).read_text('utf-8'))
+    dov['fallthrough'] = True
+    src_disp = MAIN / 'profiles/v104-display-cache/sources'
+    patched_d = patch_vfs_overlay(dov, {
+        'NativeLegacyDisplay.cpp': str(src_disp / 'NativeLegacyDisplay.cpp'),
+        'OriginalLegacyFramebufferABI.h': str(MAIN / 'profiles/v91/native-build/extra/c03770f68027/OriginalLegacyFramebufferABI.h'),
+        'EldenDpuSmmu.h': str(src_disp / 'EldenDpuSmmu.h'),
+        'EldenDpuDirectScanout.h': str(src_disp / 'EldenDpuDirectScanout.h'),
+        'NativeLatchSchedule.h': str(src_disp / 'NativeLatchSchedule.h'),
+        'EldenDpuRefresh165.h': str(src_disp / 'EldenDpuRefresh165.h'),
+        'EldenDpuMm0Vote.h': str(src_disp / 'EldenDpuMm0Vote.h'),
+        'EldenDpuDarkVfp.h': str(src_disp / 'EldenDpuDarkVfp.h'),
+    })
+    _require(patched_d >= 1, f'NativeLegacyDisplay overlay did not match ({patched_d})')
+    dov_p = WORK / 'NativeLegacyDisplay.overlay.json'
+    dov_p.write_text(json.dumps(dov), 'utf-8')
+    dcmd[dvi] = str(dov_p)
+    raw_disp_o = WORK / 'NativeLegacyDisplay.raw.o'
+    new_disp_o = WORK / 'NativeLegacyDisplay.late.o'
+    dcmd[dcmd.index('-o') + 1] = str(raw_disp_o)
+    ins_d = dcmd.index('-cc1') + 1
+    dcmd = dcmd[:ins_d] + [
+        *MACRO_PREFIX_FLAGS,
+        '-I', str(MAIN / 'profiles/v91/native-build/extra/c03770f68027'),
+        '-I', str(src_disp),
+        '-I', str(MAIN / 'profiles/v95-fbwc-pairs/sources'),
+        '-I', str(MAIN / 'drivers/EldenDisplay'),
+        '-I', str(MAIN / 'drivers/EldenFramebuffer'),
+        '-I', str(MAIN / 'drivers/EldenGpu'),
+        '-I', str(MAIN / 'scripts/driver-patches'),
+        '-I', '/root/elden-r86-work/clean-bt-kernel-linux2/units-failed-mdarwin2/working/EldenDisplayGlue',
+        '-I', '/root/elden-r86-work/clean-bt-kernel-linux2/source/xnu/iokit',
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + dcmd[ins_d:]
+    run(dcmd, 'compile-NativeLegacyDisplay-g162a', cwd=gpu_cwd)
+    listed_d = subprocess.check_output([str(LLVM_NM), str(raw_disp_o)], text=True)
+    inits_d = re.findall(r'\b[ts] (__GLOBAL__sub_I_[^\s]+)$', listed_d, re.M)
+    if mod_init_size(raw_disp_o) > 0 and len(inits_d) == 1:
+        run([
+            LLVM_OBJCOPY, '--remove-section=__DATA,__mod_init_func',
+            '--globalize-symbol=' + inits_d[0],
+            raw_disp_o, new_disp_o,
+        ], 'late-NativeLegacyDisplay-g162a', cwd=WORK)
+    else:
+        _require(mod_init_size(raw_disp_o) == 0, f'Unexpected mod_init in NativeLegacyDisplay: {inits_d}')
+        shutil.copy2(raw_disp_o, new_disp_o)
+    assert_zero_fp(new_disp_o, 'NativeLegacyDisplay.late.o')
+    _require(mod_init_size(new_disp_o) == mod_init_size(old_disp_o), 'NativeLegacyDisplay mod_init changed')
+    assert_sym_parity(old_disp_o, new_disp_o, 'NativeLegacyDisplay.late.o')
+    shutil.copy2(new_disp_o, disp_ar_dir / 'NativeLegacyDisplay.late.o')
+    disp_members = sorted(p.name for p in disp_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
+    new_disp_ar = disp_ar_dir / 'libNativeLegacyDisplay.late.a'
+    run([LLVM_AR, '--format=darwin', 'rcs', new_disp_ar, *disp_members], 'ar-libNativeLegacyDisplay-g162a', cwd=disp_ar_dir)
+    print('[PASS] 1a. libNativeLegacyDisplay.late.a rebuilt (0 FP/SIMD)', flush=True)
+
+    # 1b. libRamBlock.a
+    ram_ar_dir = WORK / 'ram_ar'
+    ram_ar_dir.mkdir()
+    run([LLVM_AR, 'x', str(REC_WORK / 'archives/ram_ar/libRamBlock.a')], 'ram-extract-g162a', cwd=ram_ar_dir)
+    old_ram_o = WORK / 'NativeRamBlock.old.o'
+    shutil.copy2(ram_ar_dir / 'NativeRamBlock.o', old_ram_o)
+
+    ram_idx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/NativeRamBlock.cpp'))
+    rcmd = strip_ubsan_and_fp(list(nres[str(ram_idx)]['command']))
+    rvi = rcmd.index('-ivfsoverlay') + 1
+    rov = json.loads(pathlib.Path(rcmd[rvi]).read_text('utf-8'))
+    rov['fallthrough'] = True
+    src_ram_cpp = MAIN / 'profiles/v91/native-build/extra/e2ace3522943/NativeRamBlock.cpp'
+    src_ov_h = MAIN / 'profiles/v91/native-build/extra/288b973e992a/PersistOverlay.h'
+    patched_r = patch_vfs_overlay(rov, {
+        'NativeRamBlock.cpp': str(src_ram_cpp),
+        'PersistOverlay.h': str(src_ov_h),
+    })
+    _require(patched_r >= 2, f'NativeRamBlock overlay did not match both files ({patched_r})')
+    rov_p = WORK / 'NativeRamBlock.overlay.json'
+    rov_p.write_text(json.dumps(rov), 'utf-8')
+    rcmd[rvi] = str(rov_p)
+    new_ram_o = WORK / 'NativeRamBlock.o'
+    rcmd[rcmd.index('-o') + 1] = str(new_ram_o)
+    ins_r = rcmd.index('-cc1') + 1
+    rcmd = rcmd[:ins_r] + [
+        *MACRO_PREFIX_FLAGS,
+        '-I', str(src_ov_h.parent),
+        '-I', str(src_ram_cpp.parent),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + rcmd[ins_r:]
+    run(rcmd, 'compile-NativeRamBlock-g162a', cwd=gpu_cwd)
+    assert_zero_fp(new_ram_o, 'NativeRamBlock.o')
+    _require(mod_init_size(new_ram_o) == mod_init_size(old_ram_o), 'NativeRamBlock mod_init changed')
+    assert_sym_parity(old_ram_o, new_ram_o, 'NativeRamBlock.o')
+    shutil.copy2(new_ram_o, ram_ar_dir / 'NativeRamBlock.o')
+    ram_members = sorted(p.name for p in ram_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
+    new_ram_ar = ram_ar_dir / 'libRamBlock.a'
+    run([LLVM_AR, '--format=darwin', 'rcs', new_ram_ar, *ram_members], 'ar-libRamBlock-g162a', cwd=ram_ar_dir)
+    print('[PASS] 1b. libRamBlock.a rebuilt (0 FP/SIMD)', flush=True)
+
+    # 1c. libEldenPmicClient.a
+    pmic_ar_dir = WORK / 'pmic_ar'
+    pmic_ar_dir.mkdir()
+    run([LLVM_AR, 'x', str(H39B_WORK / 'pmic_ar/libEldenPmicClient.a')], 'pmic-extract-g162a', cwd=pmic_ar_dir)
+    old_pmic_o = WORK / 'PmicClient.old.o'
+    shutil.copy2(pmic_ar_dir / 'PmicClient.o', old_pmic_o)
+
+    src_pmic_dir = MAIN / 'drivers/EldenPmicGlink'
+    wifi_repo_dir = MAIN / 'drivers/EldenWifi'
+    therm_repo_dir = MAIN / 'drivers/EldenUsbThermal'
+    for _mk in ('VerificationSource', 'WindowSource', 'LinkSource', 'PdHighIclSource', 'PdStartupSource', 'BatteryAdmissionSource'):
+        sys.modules.pop(_mk, None)
+    sys.path.insert(0, str(src_pmic_dir))
+    _ls_spec = importlib.util.spec_from_file_location('LinkSource', str(src_pmic_dir / 'LinkSource.py'))
+    _LinkSource = importlib.util.module_from_spec(_ls_spec)
+    sys.modules['LinkSource'] = _LinkSource
+    _require(_ls_spec.loader, 'LinkSource loader missing')
+    _ls_spec.loader.exec_module(_LinkSource)
+    _ph_spec = importlib.util.spec_from_file_location('PdHighIclSource', str(src_pmic_dir / 'PdHighIclSource.py'))
+    _PdHighIclSource = importlib.util.module_from_spec(_ph_spec)
+    sys.modules['PdHighIclSource'] = _PdHighIclSource
+    _require(_ph_spec.loader, 'PdHighIclSource loader missing')
+    _ph_spec.loader.exec_module(_PdHighIclSource)
+
+    pmic_src_dir = WORK / 'pmic_src'
+    pmic_src_dir.mkdir(parents=True, exist_ok=True)
+    for _hdr in src_pmic_dir.glob('*.h'):
+        shutil.copy2(_hdr, pmic_src_dir / _hdr.name)
+    for _hdr in therm_repo_dir.glob('*.h'):
+        if not (pmic_src_dir / _hdr.name).exists():
+            shutil.copy2(_hdr, pmic_src_dir / _hdr.name)
+    (pmic_src_dir / 'ChargePolicy.h').write_bytes(_LinkSource.header())
+    _pmic_client_b = _PdHighIclSource.client()
+    _require(b'ELDEN_BYPASS_ARB' in _pmic_client_b and b'7500u' in _pmic_client_b, 'PdHighIclSource.client() missing expected markers')
+    (pmic_src_dir / 'PmicClient.cpp').write_bytes(_pmic_client_b)
+    w28e1_pmic_src = pathlib.Path('/root/elden-r86-work/stage7-fullstack-13p822g-m2v-pr84-wave28e1-charger-efcc/kernel/pmic_src')
+    if w28e1_pmic_src.exists():
+        for _hf in w28e1_pmic_src.glob('*.h'):
+            if not (pmic_src_dir / _hf.name).exists():
+                shutil.copy2(_hf, pmic_src_dir / _hf.name)
+
+    pmic_idx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/PmicClient.cpp'))
+    pcmd = strip_ubsan_and_fp(list(nres[str(pmic_idx)]['command']))
+    pvi = pcmd.index('-ivfsoverlay') + 1
+    pov = json.loads(pathlib.Path(pcmd[pvi]).read_text('utf-8'))
+    pov['fallthrough'] = True
+    patched_p = patch_vfs_overlay(pov, {p.name: str(p) for p in pmic_src_dir.iterdir() if p.is_file()})
+    _require(patched_p >= 1, f'PmicClient overlay did not match ({patched_p})')
+    pov_p = WORK / 'PmicClient.overlay.json'
+    pov_p.write_text(json.dumps(pov), 'utf-8')
+    pcmd[pvi] = str(pov_p)
+    new_pmic_o = WORK / 'PmicClient.o'
+    pcmd[pcmd.index('-o') + 1] = str(new_pmic_o)
+    ins_p = pcmd.index('-cc1') + 1
+    pcmd = pcmd[:ins_p] + [
+        *MACRO_PREFIX_FLAGS,
+        '-DELDEN_BATTERY_RUNTIME=1',
+        '-I', str(pmic_src_dir),
+        '-I', str(wifi_repo_dir),
+        '-I', str(therm_repo_dir),
+        '-I', str(MAIN / 'drivers/EldenPmicTransport'),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + pcmd[ins_p:]
+    pmic_cwd = CLEAN_BT_BASE / 'native/build/project/records/battery-telemetry-20261108/build'
+    run(pcmd, 'compile-PmicClient-g162a', cwd=pmic_cwd if pmic_cwd.exists() else gpu_cwd)
+    assert_zero_fp(new_pmic_o, 'PmicClient.o')
+    _require(mod_init_size(new_pmic_o) == mod_init_size(old_pmic_o), 'PmicClient mod_init changed')
+    assert_sym_parity(old_pmic_o, new_pmic_o, 'PmicClient.o')
+    shutil.copy2(new_pmic_o, pmic_ar_dir / 'PmicClient.o')
+    pmic_members = sorted(p.name for p in pmic_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
+    new_pmic_ar = pmic_ar_dir / 'libEldenPmicClient.a'
+    run([LLVM_AR, '--format=darwin', 'rcs', new_pmic_ar, *pmic_members], 'ar-libEldenPmicClient-g162a', cwd=pmic_ar_dir)
+    print('[PASS] 1c. libEldenPmicClient.a rebuilt (0 FP/SIMD)', flush=True)
+
+    # 1d. libEldenPcie.a
+    pcie_ar_dir = WORK / 'pcie_ar'
+    pcie_ar_dir.mkdir()
+    run([LLVM_AR, 'x', str(H39A_WORK / 'pcie_ar/libEldenPcie.a')], 'pcie-extract-g162a', cwd=pcie_ar_dir)
+    old_n17_o = WORK / 'EldenWifiNet17.late.old.o'
+    shutil.copy2(pcie_ar_dir / 'EldenWifiNet17.late.o', old_n17_o)
+
+    net_dir = MAIN / 'drivers/EldenWifi/net'
+    spec = importlib.util.spec_from_file_location('net17_src_g162a', net_dir / 'Net17Source.py')
+    net17_mod = importlib.util.module_from_spec(spec)
+    _require(spec.loader, 'Net17Source loader missing')
+    spec.loader.exec_module(net17_mod)
+    net_out = WORK / 'wifi_net17'
+    net_out.mkdir()
+    gen_cpp = net_out / 'EldenWifiNet17.cpp'
+    gen_txt = net17_mod.source()
+    gen_cpp.write_bytes(gen_txt if isinstance(gen_txt, bytes) else gen_txt.encode('utf-8'))
+
+    row = unit_res['units']['WcnPowerNative']
+    ncmd = list(row['command'])
+    nov = json.loads(pathlib.Path(ncmd[ncmd.index('-ivfsoverlay') + 1]).read_text('utf-8'))
+    n_names = {item['name'] for item in nov['roots']}
+    virtual = json.loads((MAIN / 'profiles/v91/native-build/plan.json').read_text('utf-8'))['virtual_root'].rstrip('/')
+    exported_roots = [item['name'][:-len('IOKit/IOLib.h')] for item in nov['roots'] if item['name'].endswith('/IOKit/IOLib.h')]
+    header_roots = set(exported_roots)
+    for i, val in enumerate(ncmd[:-1]):
+        if val == '-I' and '/EXPORT_HDRS/' in ncmd[i + 1]:
+            header_roots.add(ncmd[i + 1].rstrip('/') + '/')
+    for subtree in ('bsd', 'osfmk', 'libkern', 'iokit', 'pexpert', 'libsa', 'EXTERNAL_HEADERS'):
+        tree = CLEAN_BT_BASE / 'source/xnu' / subtree
+        for path in tree.rglob('*.h'):
+            rel = path.relative_to(tree).as_posix()
+            aliases = [f'{virtual}/research/cpu-full-20261111/tree/.cache/xnu-work/{subtree}/{rel}']
+            erel = ('skywalk/' + path.name) if (rel.startswith('skywalk/') and '/' in rel[len('skywalk/'):]) else rel
+            aliases += [hr + erel for hr in header_roots]
+            for al in aliases:
+                if al not in n_names:
+                    nov['roots'].append({'type': 'file', 'name': al, 'external-contents': str(path)})
+                    n_names.add(al)
+    wdirs = set()
+    for item in nov['roots']:
+        if item['name'].endswith('/WcnPowerNative.cpp'):
+            wdirs.add(str(pathlib.Path(item['name']).parent))
+            item['external-contents'] = str(gen_cpp)
+    _require(wdirs, 'WcnPowerNative.cpp not found in overlay')
+    for wd in wdirs:
+        for nm_f, path in [
+            ('nw_abi.h', net_dir / 'upstream17/nw_abi.h'),
+            ('EldenNet17.h', net_dir / 'EldenNet17.h'),
+            ('EldenWifiDatapathWave33a.h', net_dir / 'EldenWifiDatapathWave33a.h'),
+            ('EldenWifiDatapathWave33a.c', net_dir / 'EldenWifiDatapathWave33a.c'),
+        ]:
+            nov['roots'].append({'type': 'file', 'name': str(pathlib.Path(wd) / nm_f), 'external-contents': str(path)})
+    nvfs = net_out / 'net17.overlay.json'
+    nvfs.write_text(json.dumps(nov), encoding='utf-8')
+    ncmd[ncmd.index('-ivfsoverlay') + 1] = str(nvfs)
+    ncmd[ncmd.index('-main-file-name') + 1] = 'EldenWifiNet17.cpp'
+    raw_n17 = net_out / 'EldenWifiNet17.o'
+    ncmd[ncmd.index('-o') + 1] = str(raw_n17)
+    ins_n = ncmd.index('-cc1') + 1
+    ncmd = ncmd[:ins_n] + ['-target-feature', '-neon', '-target-feature', '-fp-armv8'] + ncmd[ins_n:]
+    run(ncmd, 'compile-EldenWifiNet17-g162a', cwd=CLEAN_BT_BASE / 'units/working/WcnPowerNative')
+    listed = subprocess.check_output([str(LLVM_NM), str(raw_n17)], text=True)
+    inits = re.findall(r'\b[ts] (__GLOBAL__sub_I_[^\s]+)$', listed, re.M)
+    _require(len(inits) == 1, f'Expected 1 initializer, got {inits}')
+    new_n17_o = WORK / 'EldenWifiNet17.late.o'
+    run([
+        LLVM_OBJCOPY, '--remove-section=__DATA,__mod_init_func',
+        '--globalize-symbol=' + inits[0],
+        '--redefine-sym=' + inits[0] + '=_elden_wifi_net_static_init',
+        str(raw_n17), str(new_n17_o),
+    ], 'late-EldenWifiNet17-g162a', cwd=WORK)
+    assert_zero_fp(new_n17_o, 'EldenWifiNet17.late.o')
+    _require(mod_init_size(new_n17_o) == 0, 'EldenWifiNet17.late.o mod_init != 0')
+    assert_sym_parity(old_n17_o, new_n17_o, 'EldenWifiNet17.late.o')
+    shutil.copy2(new_n17_o, pcie_ar_dir / 'EldenWifiNet17.late.o')
+    pcie_members = sorted(p.name for p in pcie_ar_dir.iterdir() if p.is_file() and not p.name.startswith('__.SYMDEF'))
+    new_pcie_ar = pcie_ar_dir / 'libEldenPcie.a'
+    run([LLVM_AR, '--format=darwin', 'rcs', new_pcie_ar, *pcie_members], 'ar-libEldenPcie-g162a', cwd=pcie_ar_dir)
+    print('[PASS] 1d. libEldenPcie.a rebuilt (0 FP/SIMD)', flush=True)
+
+    # 2. Link native.macho, Prelink 30/30, Entry prep
+    lc = json.loads((H39B_WORK / 'link_cmd.json').read_text('utf-8'))
+    native_macho = WORK / 'native.macho'
+    ar_map = {
+        '/libNativeLegacyDisplay.late.a': new_disp_ar,
+        '/libRamBlock.a': new_ram_ar,
+        '/libEldenPmicClient.a': new_pmic_ar,
+        '/libEldenPcie.a': new_pcie_ar,
+    }
+    ar_cnt = {k: 0 for k in ar_map}
+    new_lc = []
+    skip_next = False
+    for a in lc:
+        if skip_next:
+            skip_next = False
+            continue
+        if a == '-o':
+            new_lc += ['-o', str(native_macho)]
+            skip_next = True
+        else:
+            replaced = False
+            for suffix, dst in ar_map.items():
+                if a.endswith(suffix):
+                    new_lc.append(('-Wl,-force_load,' if a.startswith('-Wl,-force_load,') else '') + str(dst))
+                    ar_cnt[suffix] += 1
+                    replaced = True
+                    break
+            if not replaced:
+                new_lc.append(a)
+    _require(all(v == 1 for v in ar_cnt.values()), f'Unexpected archive swaps: {ar_cnt}')
+    (WORK / 'link_cmd.json').write_text(json.dumps(new_lc, indent=2), 'utf-8')
+    run(new_lc, 'link-g162a-110g', WORK)
+    mi = mod_init_size(native_macho)
+    _require(mi == 824, f'mod_init expected 824 B, got {mi}')
+    print(f'[INFO] 2a. native.macho linked ({native_macho.stat().st_size} B, mod_init={mi} B)', flush=True)
+
+    kc = WORK / 'kernel.macho'
+    kjson = WORK / 'kernel.json'
+    orig_meta = json.loads((STAGE6 / 'kernel.json').read_text('utf-8'))
+    pplan = json.loads((MAIN / 'profiles/v91/image-build/plan.json').read_text('utf-8'))['prelink']
+    pre = [
+        sys.executable, str(PRELINK_TOOL / 'emit_prelink.py'),
+        '--kernel', str(native_macho),
+        '--prelinked', str(ORIG_KC),
+        '--slide=' + str(orig_meta['slide']),
+        '--output', str(kc),
+    ]
+    for n in pplan['roots']:
+        pre += ['--root', n]
+    for n in pplan.get('early-security-initializers', pplan.get('early_security_initializers', [])):
+        pre += ['--early-security-init', n]
+    run(pre, 'prelink-g162a-110g', WORK)
+    meta = json.loads(kjson.read_text('utf-8'))
+    _require(verify_original_executables(kc, meta, orig_meta['original_executable_sha256']) == 30, 'Prelink != 30')
+    print(f'[PASS] 2b. Prelink 30/30 ({kc.stat().st_size} B)', flush=True)
+
+    entry_dir = WORK / 'entry'
+    run([sys.executable, str(MAIN / 'tools/prepare_v91_entry.py'),
+         '--kernel', str(kc), '--plan', str(kjson),
+         '--output', str(entry_dir), '--clang', str(CLANG)], 'entry-g162a-110g', WORK)
+    ek_b = (entry_dir / 'kernel.macho').read_bytes()
+
+    # 3. AVB-sign [G162A]-110g images (boot-args net delta <= 0 B vs H39c-110g)
+    h39b_prod_img = H39B_WIN / 'boot-signed-h39b-110g-165hz-full.img'
+    h39b_bench_img = H39B_WIN / 'boot-signed-h39b-110g-120hz-pixreg-bench.img'
+    h39b_raw, decomp_prod, fat_off, fat_prod = extract_fat(h39b_prod_img)
+    _, _, _, fat_bench = extract_fat(h39b_bench_img)
+    loader_b = fat_prod.read('EFI/BOOT/BOOTAA64.EFI')
+    data_b = fat_prod.read('EFI/UniXNU/Payloads/data.packed')
+    adt_b = fat_prod.read('EFI/UniXNU/Payloads/kernel.macho.adt')
+    gpu_prod = fat_prod.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon')
+    tc_prod = fat_prod.read('EFI/UniXNU/Payloads/kernel.macho.trustcache')
+    gpu_bench = fat_bench.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon')
+    tc_bench = fat_bench.read('EFI/UniXNU/Payloads/kernel.macho.trustcache')
+    shim_b = decomp_prod[:0x1000]
+    uefi_b = decomp_prod[0x1000:fat_off]
+
+    base_toml = fat_prod.read('EFI/UniXNU/unixnu.toml').decode('utf-8')
+    base_tpl = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@', base_toml)
+    base_tpl = re.sub(r'\s*amfi_get_out_of_my_way(?:=[^\s"]*)?', '', base_tpl)
+    base_tpl = re.sub(r'title = "[^"]+"', 'title = "UniXNU Stage7 G162A-110g (Goal 16.2 Wave A)"', base_tpl, count=1)
+    _require('amfi_get_out_of_my_way' not in base_tpl, 'amfi_get_out_of_my_way leaked')
+    _require('timeout = 8' in base_tpl, 'timeout = 8 missing')
+    old_args = re.search(r'id = "xnu".*?args = "([^"]+)"', base_tpl, re.S).group(1)
+
+    stock_boot = INPUTS / 'signing/stock-boot.img'
+    avbtool = [sys.executable, str(INPUTS / 'signing/avbtool.py')]
+    avb_key = INPUTS / 'signing/signing-key.pem'
+    stock_meta = avb_metadata(stock_boot)
+    prop_args = [x for pk, pv in stock_meta['props'].items() for x in ('--prop', f'{pk}:{pv}')]
+
+    h39c_m = json.loads((H39C_WIN / 'manifest-h39c-110g.json').read_text('utf-8'))
+
+    def make_img(name: str, new_args: str, tc_blob: bytes, gpu_blob: bytes, baseline_len: int, max_args: int = 800) -> dict:
+        expanded = new_args.replace('@SESSION@', '0' * 16)
+        alen = len(expanded.encode('utf-8'))
+        delta = alen - baseline_len
+        _require(alen <= max_args and alen <= 1023, f'{name}: boot-args {alen} B > max {max_args} B')
+        _require(delta <= 0, f'{name}: boot-args net delta {delta:+d} B > 0 B vs H39c-110g ({baseline_len} B)')
+        toks = set(expanded.split())
+        _require('amfi_get_out_of_my_way' not in toks, 'amfi_get_out_of_my_way present')
+        _require('elden-audio=0' in toks and 'efcc=0' in toks and 'efcc=1' not in toks, 'safety flags missing')
+        _require('elden-dpu-panel-off=0' in toks, 'elden-dpu-panel-off=0 missing')
+        _require('elden-gop-console' in toks, f'{name}: missing mandatory elden-gop-console')
+        _require('serial=3' in toks and 'elden-usb-debug' in toks, 'serial debug missing')
+        tpl = base_tpl.replace(f'args = "{old_args}"', f'args = "{new_args}"', 1)
+        ident = (
+            ek_b + tpl.encode() + adt_b
+            + hashlib.sha256(tc_blob).digest() + hashlib.sha256(gpu_blob).digest()
+            + hashlib.sha256(shim_b).digest() + hashlib.sha256(data_b).digest()
+        )
+        sess = hashlib.sha256(ident).hexdigest()[:16]
+        menu = tpl.replace('@SESSION@', sess)
+        fat_img = build_fat16_84m({
+            'EFI/BOOT/BOOTAA64.EFI': loader_b,
+            'EFI/UniXNU/unixnu.toml': menu.encode('utf-8'),
+            'EFI/UniXNU/Payloads/kernel.macho': ek_b,
+            'EFI/UniXNU/Payloads/data.packed': data_b,
+            'EFI/UniXNU/Payloads/kernel.macho.trustcache': tc_blob,
+            'EFI/UniXNU/Payloads/kernel.macho.adt': adt_b,
+            'EFI/UniXNU/Payloads/kernel.macho.gpuaddon': gpu_blob,
+        })
+        free_b = fat16_free_bytes(fat_img)
+        _require(free_b > 524288, 'FAT16 free bytes <= 512 KiB')
+        payload = gzip.compress(shim_b + uefi_b + fat_img, compresslevel=6, mtime=0)
+        hdr = bytearray(h39b_raw[:4096])
+        struct.pack_into('<I', hdr, 8, len(payload))
+        kpad = (len(payload) + 4095) & ~4095
+        out_p = OUT_WIN / name
+        out_p.write_bytes(bytes(hdr) + payload + bytes(kpad - len(payload)))
+        subprocess.run(
+            avbtool + [
+                'add_hash_footer', '--image', str(out_p),
+                '--partition_size', '100663296',
+                '--partition_name', 'boot', '--algorithm', 'SHA256_RSA4096',
+                '--key', str(avb_key),
+                '--rollback_index', '1738713600',
+                '--rollback_index_location', '0',
+                '--salt', stock_meta['hashes']['boot'][1].hex(),
+            ] + prop_args,
+            check=True,
+        )
+        chk = check_image(out_p, 'boot_a')
+        _require(dict(chk.props) == stock_meta['props'], 'AVB props mismatch')
+        run([
+            sys.executable, str(MAIN / 'tools/ci_kernel_check.py'),
+            '--macho', str(native_macho),
+            '--expect-mod-init', '824',
+            '--boot-img', str(out_p),
+            '--max-boot-args', str(max_args),
+            '--require-avb',
+            '--llvm-objdump', str(LLVM_OBJDUMP),
+        ], f'ci-check-{name}', WORK)
+        print(f'[PASS] 3. {name} session={sess} sha256={chk.sha256} args={alen}B (delta={delta:+d}B) fat_free={free_b/1048576:.2f}MiB AVB=OK CI_FAT16=PASS', flush=True)
+        return {
+            'file': name, 'session': sess, 'sha256': chk.sha256,
+            'args_len': alen, 'args_delta_vs_h39c': delta, 'args_headroom_1023': 1023 - alen,
+            'args': new_args.replace('@SESSION@', sess),
+            'fat_free_bytes': free_b, 'avb_rollback_index': 1738713600,
+        }
+
+    args_ci = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@', h39c_m['images'][0]['args'])
+    args_165 = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@', h39c_m['images'][1]['args'])
+    images = [
+        make_img('boot-signed-g162a-110g-120hz-pixreg-bench.img', args_ci, tc_bench, gpu_bench, h39c_m['images'][0]['args_len'], max_args=800),
+        make_img('boot-signed-g162a-110g-165hz-full.img', args_165, tc_prod, gpu_prod, h39c_m['images'][1]['args_len'], max_args=800),
+    ]
+
+    manifest = {
+        'wave': 'G162A-110g',
+        'hardware_qualified': False,
+        'branch': 'y700-fairplay-pager-spike-goal-16.2',
+        'worktree': str(MAIN),
+        'kernel_base': 'y700-fairplay-pager-spike @ 2145858 + Wave 16.2A Batches 1-4 (pure offline)',
+        'mod_init_bytes': mi,
+        'rebuilt_archives_in_this_pass': [
+            'libNativeLegacyDisplay.late.a (NativeLegacyDisplay.late.o: EldenDpuRefresh165.h, EldenDpuMm0Vote.h, EldenDpuDarkVfp.h)',
+            'libRamBlock.a (NativeRamBlock.o)',
+            'libEldenPmicClient.a (PmicClient.o)',
+            'libEldenPcie.a (EldenWifiNet17.late.o)',
+        ],
+        'reused_frozen_archives_host_tested_only': [
+            'scripts/driver-patches/EldenSdamRecovery.inc (frozen in recovery/runtime archive; contract-tested in test_goal162a_batch2.py)',
+            'drivers/EldenPmicGlink/AdspProbe.cpp (frozen libEldenAdspRuntime.a; contract-tested in test_goal162a_batch2.py)',
+            'patches/xnu/EldenWatchdogPolicy.inc, EldenBootDiagExport.c, EldenSchedEdge6Plus2.h (host/contract-tested in Batch 3)',
+            'drivers/EldenHaptics/Native.cpp & RtpStream.c (frozen libEldenHaptics.a; ASan/UBSan + contract-tested in Batch 3)',
+            'drivers/EldenPmicGlink/FatVolume.c, drivers/EldenWifi/net/upstream17/WifiNet.cpp (host/contract-tested in Batch 3)',
+            'drivers/EldenGpu/EldenGpuDcvsPolicy.h & RuntimeSource.py (ASan/UBSan + contract-tested in Batch 4; GPU archive reused from H39b)',
+            'drivers/EldenCpuPower/RuntimeFull8Core.inc (Profile 0 verified; CPU archive reused from H39b)',
+        ],
+        'vm_fault_double_unlock_avoided': 'patches/xnu/06-w52s18-work-interval-cs-skip-vmtc.patch left unchanged because vm_fault.c done: already unlocks object on kr != KERN_SUCCESS && object != NULL',
+        'pending_opt_in_gates': PENDING_OPT_IN_GATES,
+        'images': images,
+    }
+    mp = OUT_WIN / 'manifest-g162a-110g.json'
+    mp.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    print(f'pending_opt_in_gates: {PENDING_OPT_IN_GATES}', flush=True)
+    print(f'[ALL PASS] [G162A]-110g manifest written to {mp}', flush=True)
+
+
+if __name__ == '__main__':
+    build_all()

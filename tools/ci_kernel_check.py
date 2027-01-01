@@ -297,8 +297,8 @@ def check_boot_img_avb_footer(img_path: pathlib.Path, require_avb: bool = False)
         meta = avb_guard.metadata(img_path)
     except Exception as exc:
         return False, f"AVB metadata parse failed: {exc}"
-    idx = meta.get("rollback_index")
-    loc = meta.get("rollback_index_location")
+    idx = meta.get("index")
+    loc = meta.get("location")
     if idx != 1738713600:
         return False, f"AVB rollback_index={idx!r} (expected 1738713600)"
     if loc != 0:
