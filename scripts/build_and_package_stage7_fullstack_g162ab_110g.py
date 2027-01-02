@@ -825,15 +825,15 @@ def build_all() -> None:
         _sd_t,
         'extern "C" int elden_rtc_stop_for_reboot(void);',
         'extern "C" int elden_rtc_stop_for_reboot(void);\n'
-        'extern "C" int elden_video_stop_for_reboot(void) __attribute__((weak_import));\n'
-        'extern "C" int elden_audio_stop_for_reboot(void) __attribute__((weak_import));',
+        'extern "C" __attribute__((weak)) int elden_video_stop_for_reboot(void){return 0;}\n'
+        'extern "C" __attribute__((weak)) int elden_audio_stop_for_reboot(void){return 0;}',
         'EldenSdamRecovery.inc weak video/audio stop decls',
     )
     _sd_t = rep_once(
         _sd_t,
         '  (void)elden_camera_stop_for_reboot();\n',
-        '  if(elden_video_stop_for_reboot){(void)elden_video_stop_for_reboot();}\n'
-        '  if(elden_audio_stop_for_reboot){(void)elden_audio_stop_for_reboot();}\n'
+        '  (void)elden_video_stop_for_reboot();\n'
+        '  (void)elden_audio_stop_for_reboot();\n'
         '  (void)elden_camera_stop_for_reboot();\n',
         'EldenSdamRecovery.inc call weak video/audio stop hooks',
     )
@@ -2612,7 +2612,8 @@ def build_all() -> None:
         _require(len(_pr_cdh) == 20, 'failed to extract adrenoprobed bench CDHash')
         gpu_pr = build_gpuaddon_ngpuadd2([pr_probe if e[0] == 'bin/adrenoprobed' else e for e in gpu_list])
         tc_pr = patch_trustcache_add(tc_v4d, [_pr_cdh])
-        images.append(make_img('boot-signed-g162ab-stageb-110g-120hz-pixreg-bench.img', args_stageb_p0, tc_pr, gpu_pr, max_args=1023))
+        args_pixreg = ensure_args(args_stageb_p0, ('elden-gpu-bench=1',))
+        images.append(make_img('boot-signed-g162ab-stageb-110g-120hz-pixreg-bench.img', args_pixreg, tc_pr, gpu_pr, max_args=1023))
 
     git_head = os.environ.get('G162AB_GIT_HEAD', '').strip()
     if not git_head:
