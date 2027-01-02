@@ -8,7 +8,8 @@ def replace(text,before,after):
 
 def native():
     text=(HERE/'Native.cpp').read_text(encoding='utf-8')
-    text=replace(text,'#include "Root.h"','#include "Root.h"\n#include "Endpoint.h"\n#include "EndpointNative.h"')
+    text=replace(text,'#include "Root.h"','#include "Root.h"\n#include "Endpoint.h"\n#include "EndpointNative.h"\n#ifndef MINPRI_KERNEL\n#define MINPRI_KERNEL 80\n#endif')
+    text=replace(text,'#include <kern/thread.h>','#include <kern/thread.h>\nextern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);')
     text=replace(text,'static EldenPcieNativeStatus terminal;','static EldenPcieNativeStatus terminal;\nstatic EldenPcieEndpointStatus endpoint_terminal;')
     return text.encode()
 
@@ -41,6 +42,8 @@ def exports():
                  'unsigned enabled=0,wlan=0,budget=0,gen=3,endpoint=0;\n    PE_parse_boot_argn("epe",&endpoint,sizeof(endpoint));')
     text=replace(text,'if(enabled!=1||','if(endpoint>1||enabled!=1||')
     text=replace(text,'(void *)(uintptr_t)gen,','(void *)(uintptr_t)(gen|(endpoint<<8)),')
+    text=replace(text,'kernel_thread_start(worker,','kernel_thread_start_priority(worker,')
+    text=replace(text,'(void *)(uintptr_t)(gen|(endpoint<<8)),&thread)','(void *)(uintptr_t)(gen|(endpoint<<8)),MINPRI_KERNEL,&thread)')
     text+='''
 extern "C" int elden_pcie_endpoint_status(EldenPcieEndpointStatus *out){
     if(!out)return -22;

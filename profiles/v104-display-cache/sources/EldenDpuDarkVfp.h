@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -141,6 +142,21 @@ struct DarkVfpState {
 };
 
 static DarkVfpState gDarkVfp = {};
+static IOLock *gDarkVfpLock = nullptr;
+
+static inline IOLock *darkVfpLock() {
+    IOLock *l = __atomic_load_n(&gDarkVfpLock, __ATOMIC_ACQUIRE);
+    if (!l) {
+        IOLock *n = IOLockAlloc();
+        if (!n) return nullptr;
+        if (!__atomic_compare_exchange_n(&gDarkVfpLock, &l, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOLockFree(n);
+        } else {
+            l = n;
+        }
+    }
+    return l;
+}
 
 static inline uint64_t nowUs() {
     uint64_t ns = 0;
@@ -650,9 +666,12 @@ static __attribute__((noinline)) void initIfEnabled() {
 }
 
 static __attribute__((noinline)) void onDisplayOff() {
+    IOLock *lock = darkVfpLock();
+    if (!lock) return;
+    IOLockLock(lock);
     initIfEnabled();
-    if (gDarkVfp.darkHz == 0u || gDarkVfp.bootBlocked != 0u) return;
-    if (gDarkVfp.currentHz == gDarkVfp.darkHz) return;
+    if (gDarkVfp.darkHz == 0u || gDarkVfp.bootBlocked != 0u) { IOLockUnlock(lock); return; }
+    if (__atomic_load_n(&gDarkVfp.currentHz, __ATOMIC_ACQUIRE) == gDarkVfp.darkHz) { IOLockUnlock(lock); return; }
 
     if (gDarkVfp.origVtotal == 0u) {
         const char *why = preflightCheck(gDarkVfp);
@@ -661,22 +680,26 @@ static __attribute__((noinline)) void onDisplayOff() {
             gDarkVfp.failCount++;
             IOLog("\nELDEN_DPU_DARK_VFP refused reason=%s boot_blocked=1\n", why);
             unmapAll(gDarkVfp);
+            IOLockUnlock(lock);
             return;
         }
     } else if (!checkClockGate() || !mapAll(gDarkVfp)) {
         gDarkVfp.bootBlocked = 1u;
         gDarkVfp.failCount++;
         IOLog("\nELDEN_DPU_DARK_VFP refused reason=remap_fail boot_blocked=1\n");
+        IOLockUnlock(lock);
         return;
     }
 
-    const SwitchOutcome sw = executeSwitch(gDarkVfp, gDarkVfp.currentHz, gDarkVfp.darkHz, gDarkVfp.downCount == 0u);
+    const uint32_t curHz = __atomic_load_n(&gDarkVfp.currentHz, __ATOMIC_ACQUIRE);
+    const SwitchOutcome sw = executeSwitch(gDarkVfp, curHz, gDarkVfp.darkHz, gDarkVfp.downCount == 0u);
     if (sw.ok) {
-        gDarkVfp.currentHz = gDarkVfp.darkHz;
+        __atomic_store_n(&gDarkVfp.currentHz, gDarkVfp.darkHz, __ATOMIC_RELEASE);
         gDarkVfp.downCount++;
         IOLog("\nELDEN_DPU_DARK_VFP down=1 hz=%u->%u vtotal=%u pf=0x%x latch_us=%u mhz=%u underrun=0x%x cnt=%u\n",
               kBaseHz, gDarkVfp.darkHz, sw.targetVtotal, sw.targetProgFetch,
               sw.latchUs, sw.measuredMilliHz, sw.underrun, gDarkVfp.downCount);
+        IOLockUnlock(lock);
         return;
     }
 
@@ -688,27 +711,30 @@ static __attribute__((noinline)) void onDisplayOff() {
         const SwitchOutcome rb = executeSwitch(gDarkVfp, gDarkVfp.darkHz, kBaseHz, false);
         rbOk = rb.ok;
     }
-    gDarkVfp.currentHz = kBaseHz;
+    if (rbOk) {
+        __atomic_store_n(&gDarkVfp.currentHz, kBaseHz, __ATOMIC_RELEASE);
+    }
     IOLog("\nELDEN_DPU_DARK_VFP down=0 reason=%s latch_us=%u mhz=%u underrun=0x%x rollback_ok=%u boot_blocked=1\n",
           sw.why ? sw.why : "unknown", sw.latchUs, sw.measuredMilliHz, sw.underrun, rbOk ? 1u : 0u);
+    IOLockUnlock(lock);
 }
 
-static __attribute__((noinline)) void onDisplayOn() {
-    if (gDarkVfp.darkHz == 0u || gDarkVfp.currentHz == kBaseHz) return;
+static __attribute__((noinline)) void onDisplayOnLocked() {
+    const uint32_t fromHz = __atomic_load_n(&gDarkVfp.currentHz, __ATOMIC_ACQUIRE);
+    if (gDarkVfp.darkHz == 0u || fromHz == kBaseHz) return;
     if (!checkClockGate() || !mapAll(gDarkVfp)) {
         gDarkVfp.bootBlocked = 1u;
         gDarkVfp.failCount++;
         IOLog("\nELDEN_DPU_DARK_VFP up=0 reason=clock_or_map boot_blocked=1\n");
         return;
     }
-    const uint32_t fromHz = gDarkVfp.currentHz;
     SwitchOutcome sw = executeSwitch(gDarkVfp, fromHz, kBaseHz, false);
     if (!sw.ok) {
         // One immediate retry before latching boot-blocked
         sw = executeSwitch(gDarkVfp, fromHz, kBaseHz, false);
     }
     if (sw.ok) {
-        gDarkVfp.currentHz = kBaseHz;
+        __atomic_store_n(&gDarkVfp.currentHz, kBaseHz, __ATOMIC_RELEASE);
         gDarkVfp.upCount++;
         IOLog("\nELDEN_DPU_DARK_VFP up=1 hz=%u->%u vtotal=%u pf=0x%x latch_us=%u underrun=0x%x cnt=%u\n",
               fromHz, kBaseHz, sw.targetVtotal, sw.targetProgFetch,
@@ -721,17 +747,28 @@ static __attribute__((noinline)) void onDisplayOn() {
     }
 }
 
+static __attribute__((noinline)) void onDisplayOn() {
+    IOLock *lock = darkVfpLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    onDisplayOnLocked();
+    IOLockUnlock(lock);
+}
+
 static inline uint32_t currentRefreshHz() {
     const uint32_t dark = __atomic_load_n(&gDarkVfp.darkHz, __ATOMIC_ACQUIRE);
     const uint32_t hz = __atomic_load_n(&gDarkVfp.currentHz, __ATOMIC_ACQUIRE);
-    if (dark == 0u || hz == 0u || __atomic_load_n(&gDarkVfp.bootBlocked, __ATOMIC_ACQUIRE) != 0u)
-        return kBaseHz;
+    if (dark == 0u || hz == 0u) return kBaseHz;
     return hz;
 }
 
 static __attribute__((noinline)) void shutdown() {
-    onDisplayOn();
+    IOLock *lock = darkVfpLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    onDisplayOnLocked();
     unmapAll(gDarkVfp);
+    IOLockUnlock(lock);
 }
 
 } // namespace elden_dpu_dark_vfp

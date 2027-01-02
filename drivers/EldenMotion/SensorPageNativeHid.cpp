@@ -1023,7 +1023,7 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
             }
         }
 
-        if (cnt <= 8u || (cnt % 50u == 0u)) {
+        if (cnt <= 8u || (cnt % 600u == 0u)) {
             int64_t x = s->q16[0], y = s->q16[1], z = s->q16[2];
             uint64_t mag_q16 = isqrt64((uint64_t)(x * x + y * y + z * z));
             uint32_t mag_mms2 = (uint32_t)((mag_q16 * 1000ULL) >> 16);
@@ -1031,7 +1031,7 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
                  cnt, s->q16[0], s->q16[1], s->q16[2], mag_mms2,
                  (unsigned long long)s->timestamp_ticks, axis);
         }
-        if (cnt == 10u || (cnt % 50u == 0u)) {
+        if (cnt == 10u || (cnt % 600u == 0u)) {
             hlog("\nELDEN_MOTION_HID stats pub=%u/%u/%u bound=%u/%u/%u sent=%u/%u/%u err=%u/%u/%u drop=%u/%u/%u orient=%d(%s) cl=%u/%u/%u\n",
                  gStats[0].published, gStats[1].published, gStats[2].published,
                  gStats[0].bound, gStats[1].bound, gStats[2].bound,
@@ -1045,7 +1045,7 @@ extern "C" int elden_motion_native_hid_packet(const EldenMotionSample *s) {
         uint32_t cnt = __atomic_add_fetch(&gGyroSamples, 1u, __ATOMIC_ACQ_REL);
         auto *dev = __atomic_load_n(&gDevices[ELDEN_SENSOR_HID_GYRO], __ATOMIC_ACQUIRE);
         if (dev) (void)dev->submitSample(s);
-        if (cnt <= 8u || (cnt % 50u == 0u)) {
+        if (cnt <= 8u || (cnt % 600u == 0u)) {
             hlog("\nELDEN_MOTION_EMO2 sample kind=gyro n=%u q16=%d,%d,%d ts=%llu\n",
                  cnt, s->q16[0], s->q16[1], s->q16[2],
                  (unsigned long long)s->timestamp_ticks);

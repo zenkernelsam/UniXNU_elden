@@ -48,6 +48,7 @@ H36D_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h36d-110g')
 H37D_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h37d-110g')
 H38_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h38-110g')
 H39A_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h39a-110g')
+H39B_WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-h39b-110g')
 REC_WORK = pathlib.Path('/root/elden-r86-work/reconstruct-h37-deps')
 WORK = pathlib.Path('/root/elden-r86-work/stage7-fullstack-g162ab-stageb-110g')
 CLEAN_BT_BASE = pathlib.Path('/root/elden-r86-work/clean-bt-kernel-linux2')
@@ -783,6 +784,97 @@ def build_all() -> None:
     record('vm_unix.o', 'xnu-obj', vm_obj, ['patches/xnu/elden-screen-class-21h461.patch'])
     print('[PASS] 1e. vm_unix.o (G16.1-UX-02 4B fullscreen pager patch from repo, 0 FP/SIMD)', flush=True)
 
+    # 1g. vm_compressor.o (job 189, C-13: atomic prev_iotier save/restore scoped to vm_swap_get)
+    g15_xnu_dir = WORK / 'xnu_g15'
+    g15_xnu_dir.mkdir()
+    j189_cmd = list(xres['189']['command'])
+    j189_ov_p = pathlib.Path(j189_cmd[j189_cmd.index('-ivfsoverlay') + 1])
+    j189_ov = json.loads(j189_ov_p.read_text('utf-8'))
+    orig_vc_ec = next(
+        pathlib.Path(r['external-contents'])
+        for r in j189_ov.get('roots', [])
+        if r.get('name', '').endswith('/vm_compressor.c') and pathlib.Path(r.get('external-contents', '')).is_file()
+    )
+    vc_src = orig_vc_ec.read_text('utf-8')
+    vc_src = rep_once(
+        vc_src,
+        '#include <kern/policy_internal.h>\n',
+        '#include <kern/policy_internal.h>\n#include <kern/counter.h>\n',
+        'vm_compressor include counter.h',
+    )
+    vc_src = rep_once(
+        vc_src,
+        'TUNABLE(uint32_t, vm_compression_limit, "vm_compression_limit", 0);\n'
+        'int             vm_compressor_is_active = 0;\n'
+        'int             vm_compressor_available = 0;',
+        'TUNABLE(uint32_t, vm_compression_limit, "vm_compression_limit", 0);\n'
+        'int             vm_compressor_is_active = 0;\n'
+        'int             vm_swapin_iotier_boost_enabled;\n'
+        'SCALABLE_COUNTER_DEFINE(vm_swapin_iotier_grants);\n'
+        'int             vm_compressor_available = 0;',
+        'vm_compressor G15-A3 globals',
+    )
+    vc_src = rep_once(
+        vc_src,
+        'vm_compressor_init(void)\n{\n\tthread_t        thread;\n',
+        'vm_compressor_init(void)\n{\n\tthread_t        thread;\n'
+        '\tint native_apfs = 0;\n'
+        '\tint native_ufs = 0;\n'
+        '\tPE_parse_boot_argn("native-apfs-root", &native_apfs, sizeof(native_apfs));\n'
+        '\tPE_parse_boot_argn("native-ufs-root", &native_ufs, sizeof(native_ufs));\n'
+        '\tvm_swapin_iotier_boost_enabled = (native_apfs != 0 || native_ufs != 0);\n'
+        '\tPE_parse_boot_argn("vm-swapin-io", &vm_swapin_iotier_boost_enabled,\n'
+        '\t    sizeof(vm_swapin_iotier_boost_enabled));\n'
+        '\tvm_swapin_iotier_boost_enabled = vm_swapin_iotier_boost_enabled != 0;\n'
+        '\tprintf("vm: Demand swap-in transient I/O priority %s\\n",\n'
+        '\t    vm_swapin_iotier_boost_enabled ? "enabled" : "disabled");\n',
+        'vm_compressor G15-A3 init',
+    )
+    vc_src = rep_once(
+        vc_src,
+        '\tkernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,\n'
+        '\t    VM_KERN_MEMORY_COMPRESSOR);\n'
+        '\n'
+        '\tif (vm_swap_get(c_seg, f_offset, io_size) != KERN_SUCCESS) {',
+        '\tkernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,\n'
+        '\t    VM_KERN_MEMORY_COMPRESSOR);\n'
+        '\n'
+        '\t/* G15-A3 / C-13: Scope transient TIER0 boost strictly to vm_swap_get(). */\n'
+        '\tthread_t self = current_thread();\n'
+        '\tint prev_iotier = THROTTLE_LEVEL_NONE;\n'
+        '\tbool boosted = false;\n'
+        '\tif (vm_swapin_iotier_boost_enabled && current_task() != kernel_task) {\n'
+        '\t\tprev_iotier = __atomic_load_n(&self->iotier_override, __ATOMIC_RELAXED);\n'
+        '\t\tset_thread_iotier_override(self, THROTTLE_LEVEL_TIER0);\n'
+        '\t\tcounter_inc(&vm_swapin_iotier_grants);\n'
+        '\t\tboosted = true;\n'
+        '\t}\n'
+        '\n'
+        '\tkern_return_t swap_kr = vm_swap_get(c_seg, f_offset, io_size);\n'
+        '\tif (boosted) {\n'
+        '\t\t__atomic_store_n(&self->iotier_override, prev_iotier, __ATOMIC_RELEASE);\n'
+        '\t}\n'
+        '\tif (swap_kr != KERN_SUCCESS) {',
+        'vm_compressor C-13 scoped iotier boost',
+    )
+    vc_c = g15_xnu_dir / 'vm_compressor.c'
+    vc_c.write_text(vc_src, encoding='utf-8')
+    patch_vfs_overlay(j189_ov, {'vm_compressor.c': str(vc_c)})
+    vc_ov_p = WORK / 'vm_compressor.overlay.json'
+    vc_ov_p.write_text(json.dumps(j189_ov), encoding='utf-8')
+    vc_cmd = strip_ubsan_and_fp(list(j189_cmd))
+    vc_cmd[vc_cmd.index('-ivfsoverlay') + 1] = str(vc_ov_p)
+    vc_obj = WORK / 'vm_compressor.o'
+    vc_cmd[vc_cmd.index('-o') + 1] = str(vc_obj)
+    ins_vc = vc_cmd.index('-o')
+    vc_cmd = vc_cmd[:ins_vc] + ['-target-feature', '-neon', '-target-feature', '-fp-armv8'] + vc_cmd[ins_vc:]
+    run(vc_cmd, 'compile-vm_compressor-g162ab', xnu_osfmk_cwd)
+    assert_zero_fp(vc_obj, 'vm_compressor.o')
+    _require(mod_init_size(vc_obj) == 0, 'vm_compressor mod_init != 0')
+    assert_sym_parity(H38_WORK / 'vm_compressor.o', vc_obj, 'vm_compressor.o')
+    record('vm_compressor.o', 'xnu-obj', vc_obj, ['patches/xnu/elden-swapin-io-priority.patch'])
+    print('[PASS] 1g. vm_compressor.o (C-13 atomic prev_iotier save/restore, 0 FP/SIMD)', flush=True)
+
     # ==================================================================
     # 2. libShengUfs.a: ShengUfs.o + EldenAppleUsbXdci.o + EldenDwc3.o
     # ==================================================================
@@ -817,7 +909,47 @@ def build_all() -> None:
         '        if(!read32(gHost.hc,0x58)&&!__atomic_load_n(&gOutstanding,__ATOMIC_ACQUIRE)){',
         'EldenUfsCompletion.inc halt draining checks gOutstanding',
     )
+    _ec_t = rep_once(
+        _ec_t,
+        'nanoseconds_to_absolutetime(200000,&eldenUfsSpinTicks);',
+        'nanoseconds_to_absolutetime(60000,&eldenUfsSpinTicks);',
+        'EldenUfsCompletion.inc spin-us 200->60',
+    )
+    _ec_t = rep_once(
+        _ec_t,
+        'spin-us=200',
+        'spin-us=60',
+        'EldenUfsCompletion.inc log spin-us=60',
+    )
     _ec_p.write_text(_ec_t, 'utf-8')
+
+    # Wave C1 (C-15): kBounces 8->16 and conditional nativeSlotGive wakeup
+    _nu_p = ufs_src_dir / 'NativeUfs.cpp'
+    _nu_t = rep_once(
+        _nu_p.read_text('utf-8'),
+        'static constexpr unsigned kBounces=8;',
+        'static constexpr unsigned kBounces=16;',
+        'NativeUfs.cpp kBounces 8->16',
+    )
+    _nu_p.write_text(_nu_t, 'utf-8')
+    _qp_p = ufs_src_dir / 'EldenQueuePrelude.inc'
+    _qp_t = rep_once(
+        _qp_p.read_text('utf-8'),
+        'static void nativeSlotGive(const UfsSlot &slot){\n'
+        '    IOLockLock(gHost.lock);queueApplyStopLocked();\n'
+        '    (void)elden_ufs_pool_release(&gQueuePool,&slot.lease);\n'
+        '    IOLockUnlock(gHost.lock);thread_wakeup((event_t)&gQueuePool);\n'
+        '}',
+        'static void nativeSlotGive(const UfsSlot &slot){\n'
+        '    IOLockLock(gHost.lock);queueApplyStopLocked();\n'
+        '    const bool hadWaiter=(gQueuePool.queued!=0u);\n'
+        '    (void)elden_ufs_pool_release(&gQueuePool,&slot.lease);\n'
+        '    IOLockUnlock(gHost.lock);\n'
+        '    if(hadWaiter)thread_wakeup((event_t)&gQueuePool);\n'
+        '}',
+        'EldenQueuePrelude.inc conditional nativeSlotGive wakeup',
+    )
+    _qp_p.write_text(_qp_t, 'utf-8')
 
     _sd_p = ufs_src_dir / 'EldenSdamRecovery.inc'
     _sd_t = _sd_p.read_text('utf-8')
@@ -1013,7 +1145,22 @@ def build_all() -> None:
     run(dcmd, 'compile-NativeLegacyDisplay-g162ab', gpu_cwd)
     strip_mod_init_if_needed(raw_disp_o, new_disp_o, 'NativeLegacyDisplay')
     assert_zero_fp(new_disp_o, 'NativeLegacyDisplay.late.o')
-    assert_sym_parity(disp_ar_dir / 'NativeLegacyDisplay.late.o', new_disp_o, 'NativeLegacyDisplay.late.o', allow_added_undef={'_thread_set_thread_name'})
+    assert_sym_parity(
+        disp_ar_dir / 'NativeLegacyDisplay.late.o', new_disp_o, 'NativeLegacyDisplay.late.o',
+        allow_added_undef={
+            '_thread_set_thread_name',
+            '_IOSimpleLockAlloc',
+            '_IOSimpleLockFree',
+            '_IOSimpleLockLockDisableInterrupt',
+            '_IOSimpleLockUnlockEnableInterrupt',
+            '_lck_spin_lock',
+            '_lck_spin_unlock',
+            '_IOLockAlloc',
+            '_IOLockFree',
+            '_IOLockLock',
+            '_IOLockUnlock',
+        },
+    )
     record('NativeLegacyDisplay.late.o', 'libNativeLegacyDisplay.late.a', new_disp_o, [
         'profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp',
         'profiles/v104-display-cache/sources/EldenDpuRefresh165.h',
@@ -1043,10 +1190,16 @@ def build_all() -> None:
     assert_sym_parity(disp_ar_dir / 'EldenUserWaitProbe.o', new_uwp_o, 'EldenUserWaitProbe.o', allow_added_undef={'_clock_get_uptime', '_memcmp'})
     record('EldenUserWaitProbe.o', 'libNativeLegacyDisplay.late.a', new_uwp_o, ['scripts/driver-patches/EldenUserWaitProbe.c'])
 
-    # NativeHidInput.late.o (Wave A T-03: preserve StageB v7 non-busy 3x2ms IOSleep(2) + InRange+118x190mm+ScanTime+Pencil80B)
+    # NativeHidInput.late.o (Wave A T-03 + Wave C1 C-11: NotReady fast-fail, preserve 3x2ms IOSleep(2))
     hid_txt = (STAGEB_WORK / 'NativeHidInput.cpp').read_text('utf-8')
     _require('IOSleep(2)' in hid_txt and 'IODelay(100)' not in hid_txt,
              'StageB NativeHidInput.cpp expected non-busy IOSleep(2) without IODelay(100)')
+    hid_txt = rep_once(
+        hid_txt,
+        'if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;',
+        'if(result!=kIOReturnNoMemory && result!=kIOReturnBusy)break;',
+        'NativeHidInput.cpp NotReady fast-fail',
+    )
     new_hid_src = WORK / 'NativeHidInput.cpp'
     new_hid_src.write_text(hid_txt, 'utf-8')
     hid_jidx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/NativeHidInput.cpp'))
@@ -1078,12 +1231,132 @@ def build_all() -> None:
              'NativeHidInput.late.o missing pen sink or static init')
     record('NativeHidInput.late.o', 'libNativeLegacyDisplay.late.a', new_hid_o, ['StageB NativeHidInput.cpp', 'drivers/EldenHidDelivery/SourcePatch.py'])
 
+    # Wave C1 (Option B): EldenNvtRuntime.o
+    rt_txt_w = rep_once(
+        (H37D_WORK / 'EldenTouchRuntime.cpp').read_text('utf-8'),
+        'if(frame.count>0||pen_active||irq==0u||irq!=last_irq){',
+        'if(frame.count>0||pen_active||(tl_state.armed&&irq==0u)||irq!=last_irq){',
+        'EldenTouchRuntime.cpp Option B armed irq gate',
+    )
+    rt_cpp_w = WORK / 'EldenTouchRuntime.cpp'
+    rt_cpp_w.write_text(rt_txt_w, 'utf-8')
+    rt_cmd_w = strip_ubsan_and_fp(list(nres[str(hid_jidx)]['command']))
+    rt_vi_w = rt_cmd_w.index('-ivfsoverlay') + 1
+    rt_ov_w = json.loads(pathlib.Path(rt_cmd_w[rt_vi_w]).read_text('utf-8'))
+    rt_ov_w['fallthrough'] = True
+    patch_vfs_overlay(rt_ov_w, {'NativeHidInput.cpp': str(rt_cpp_w)})
+    rt_ov_pw = WORK / 'EldenNvtRuntime.overlay.json'
+    rt_ov_pw.write_text(json.dumps(rt_ov_w), 'utf-8')
+    rt_cmd_w[rt_vi_w] = str(rt_ov_pw)
+    for i in range(len(rt_cmd_w) - 1, -1, -1):
+        if rt_cmd_w[i].endswith('/NativeHidInput.cpp'):
+            rt_cmd_w[i] = str(rt_cpp_w)
+            break
+    raw_nvt_rt_o = WORK / 'EldenNvtRuntime.raw.o'
+    new_nvt_rt_o = WORK / 'EldenNvtRuntime.o'
+    rt_cmd_w[rt_cmd_w.index('-o') + 1] = str(raw_nvt_rt_o)
+    ins_rtw = rt_cmd_w.index('-cc1') + 1
+    rt_cmd_w = rt_cmd_w[:ins_rtw] + [
+        *MACRO_PREFIX_FLAGS,
+        '-I', str(MAIN / 'drivers/EldenPen'),
+        '-I', str(MAIN / 'drivers/EldenNvt36536'),
+        '-I', str(MAIN / 'drivers/EldenSmmu'),
+        '-I', str(MAIN / 'drivers/EldenWake'),
+        '-I', str(MAIN / 'profiles/v91/reconstruction/cores/QcomGeniSpi'),
+        '-I', str(MAIN / 'package'),
+        '-I', str(MAIN / 'soc/sm8750/include'),
+        '-I', str(CLEAN_BT_BASE / 'nvt'),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + rt_cmd_w[ins_rtw:]
+    run(rt_cmd_w, 'compile-EldenNvtRuntime-g162ab', gpu_cwd)
+    strip_mod_init_if_needed(raw_nvt_rt_o, new_nvt_rt_o, 'EldenNvtRuntime')
+    assert_zero_fp(new_nvt_rt_o, 'EldenNvtRuntime.o')
+    _require(mod_init_size(new_nvt_rt_o) == 0, 'EldenNvtRuntime.o mod_init != 0')
+    assert_sym_parity(disp_ar_dir / 'EldenNvtRuntime.o', new_nvt_rt_o, 'EldenNvtRuntime.o')
+    record('EldenNvtRuntime.o', 'libNativeLegacyDisplay.late.a', new_nvt_rt_o, ['H37D EldenTouchRuntime.cpp', 'drivers/EldenNvt36536/Runtime.cpp'])
+
+    # Wave C1 (C-02): EldenNvtGeni.o (ncap job 599)
+    geni_cmd = strip_ubsan_and_fp(list(nres['599']['command']))
+    geni_vi = geni_cmd.index('-ivfsoverlay') + 1
+    geni_ov = json.loads(pathlib.Path(geni_cmd[geni_vi]).read_text('utf-8'))
+    geni_ov['fallthrough'] = True
+    patch_vfs_overlay(geni_ov, {
+        'GeniSpi.c': str(MAIN / 'profiles/v91/reconstruction/cores/QcomGeniSpi/GeniSpi.c'),
+        'GeniSpi.h': str(MAIN / 'profiles/v91/reconstruction/cores/QcomGeniSpi/GeniSpi.h'),
+    })
+    geni_ov_p = WORK / 'EldenNvtGeni.overlay.json'
+    geni_ov_p.write_text(json.dumps(geni_ov), 'utf-8')
+    geni_cmd[geni_vi] = str(geni_ov_p)
+    new_geni_o = WORK / 'EldenNvtGeni.o'
+    geni_cmd[geni_cmd.index('-o') + 1] = str(new_geni_o)
+    ins_gn = geni_cmd.index('-cc1') + 1
+    geni_cmd = geni_cmd[:ins_gn] + [
+        *MACRO_PREFIX_FLAGS, '-I', str(MAIN / 'profiles/v91/reconstruction/cores/QcomGeniSpi'),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + geni_cmd[ins_gn:]
+    run(geni_cmd, 'compile-EldenNvtGeni-g162ab', gpu_cwd)
+    assert_zero_fp(new_geni_o, 'EldenNvtGeni.o')
+    _require(mod_init_size(new_geni_o) == 0, 'EldenNvtGeni.o mod_init != 0')
+    assert_sym_parity(disp_ar_dir / 'EldenNvtGeni.o', new_geni_o, 'EldenNvtGeni.o')
+    record('EldenNvtGeni.o', 'libNativeLegacyDisplay.late.a', new_geni_o, ['profiles/v91/reconstruction/cores/QcomGeniSpi/GeniSpi.c'])
+
+    # Wave C1 (C-11): EldenHidGlue.o (publishLock)
+    hidg_ov = json.loads((H36D_WORK / 'EldenHidGlue.overlay.json').read_text('utf-8'))
+    patch_vfs_overlay(hidg_ov, {'EldenHidGlue.cpp': str(MAIN / 'scripts/driver-patches/EldenHidGlue.cpp')})
+    hidg_ov_p = WORK / 'EldenHidGlue.overlay.json'
+    hidg_ov_p.write_text(json.dumps(hidg_ov), 'utf-8')
+    hidg_idx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/EldenHidGlue.cpp'))
+    hidg_cmd = strip_ubsan_and_fp(list(nres[str(hidg_idx)]['command']))
+    hidg_cmd[hidg_cmd.index('-ivfsoverlay') + 1] = str(hidg_ov_p)
+    new_hidg_o = WORK / 'EldenHidGlue.o'
+    hidg_cmd[hidg_cmd.index('-o') + 1] = str(new_hidg_o)
+    ins_hg = hidg_cmd.index('-cc1') + 1
+    hidg_cmd = hidg_cmd[:ins_hg] + [
+        *MACRO_PREFIX_FLAGS,
+        '-I', str(MAIN / 'scripts/driver-patches'),
+        '-I', str(MAIN / 'drivers/EldenNvt36536'),
+        '-I', str(MAIN / 'drivers/EldenPen'),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + hidg_cmd[ins_hg:]
+    run(hidg_cmd, 'compile-EldenHidGlue-g162ab', gpu_cwd)
+    assert_zero_fp(new_hidg_o, 'EldenHidGlue.o')
+    _require(mod_init_size(new_hidg_o) == mod_init_size(disp_ar_dir / 'EldenHidGlue.o'), 'EldenHidGlue mod_init changed')
+    assert_sym_parity(disp_ar_dir / 'EldenHidGlue.o', new_hidg_o, 'EldenHidGlue.o', allow_added_undef={'_elden_cpu_governor_wake_touch'})
+    record('EldenHidGlue.o', 'libNativeLegacyDisplay.late.a', new_hidg_o, ['scripts/driver-patches/EldenHidGlue.cpp'])
+
+    # Wave C1 (C-09a): EldenWifiFirmwareCheck.o (ncap job 606)
+    fwc_cmd = strip_ubsan_and_fp(list(nres['606']['command']))
+    fwc_vi = fwc_cmd.index('-ivfsoverlay') + 1
+    fwc_ov = json.loads(pathlib.Path(fwc_cmd[fwc_vi]).read_text('utf-8'))
+    fwc_ov['fallthrough'] = True
+    patch_vfs_overlay(fwc_ov, {'FirmwareCheck.cpp': str(MAIN / 'drivers/EldenWifi/FirmwareCheck.cpp')})
+    fwc_ov_p = WORK / 'EldenWifiFirmwareCheck.overlay.json'
+    fwc_ov_p.write_text(json.dumps(fwc_ov), 'utf-8')
+    fwc_cmd[fwc_vi] = str(fwc_ov_p)
+    new_fwc_o = WORK / 'EldenWifiFirmwareCheck.o'
+    fwc_cmd[fwc_cmd.index('-o') + 1] = str(new_fwc_o)
+    ins_fwc = fwc_cmd.index('-cc1') + 1
+    fwc_cmd = fwc_cmd[:ins_fwc] + [
+        *MACRO_PREFIX_FLAGS, '-I', str(MAIN / 'drivers/EldenWifi'),
+        '-I', str(MAIN / 'soc/sm8750/include'),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + fwc_cmd[ins_fwc:]
+    run(fwc_cmd, 'compile-EldenWifiFirmwareCheck-g162ab', gpu_cwd)
+    assert_zero_fp(new_fwc_o, 'EldenWifiFirmwareCheck.o')
+    _require(mod_init_size(new_fwc_o) == 0, 'EldenWifiFirmwareCheck mod_init != 0')
+    assert_sym_parity(disp_ar_dir / 'EldenWifiFirmwareCheck.o', new_fwc_o, 'EldenWifiFirmwareCheck.o', allow_added_undef={'_kernel_thread_start_priority', '_strlen', '_strnstr'})
+    record('EldenWifiFirmwareCheck.o', 'libNativeLegacyDisplay.late.a', new_fwc_o, ['drivers/EldenWifi/FirmwareCheck.cpp'])
+
     new_disp_ar = repack_archive(disp_ar_dir, 'libNativeLegacyDisplay.late.a', {
         'NativeLegacyDisplay.late.o': new_disp_o,
         'EldenUserWaitProbe.o': new_uwp_o,
         'NativeHidInput.late.o': new_hid_o,
+        'EldenNvtRuntime.o': new_nvt_rt_o,
+        'EldenNvtGeni.o': new_geni_o,
+        'EldenHidGlue.o': new_hidg_o,
+        'EldenWifiFirmwareCheck.o': new_fwc_o,
     }, 'libNativeLegacyDisplay-g162ab')
-    print('[PASS] 3. libNativeLegacyDisplay.late.a rebuilt (Display + Pacing + Estimator + UserWaitProbe + W1-C NativeHidInput, 0 FP/SIMD)', flush=True)
+    print('[PASS] 3. libNativeLegacyDisplay.late.a rebuilt (7 objs incl. Option B, C-02, C-11, C-09a, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
     # 4. libEldenAdspRuntime.a: AdspProbe.o + FatVolume.o
@@ -1226,7 +1499,7 @@ def build_all() -> None:
     pmic_incs = [pmic_src_dir, src_pmic_dir, therm_dir, utherm_dir, wifi_repo_dir, MAIN / 'drivers/EldenPmicTransport', MAIN / 'soc/sm8750/include']
     new_pmic_o = WORK / 'PmicClient.o'
     compile_pmic_job('/PmicClient.cpp', pmic_src_dir / 'PmicClient.cpp', new_pmic_o, 'compile-PmicClient-g162ab', pmic_incs, ['-DELDEN_BATTERY_RUNTIME=1'])
-    assert_sym_parity(pmic_ar_dir / 'PmicClient.o', new_pmic_o, 'PmicClient.o', allow_added_undef={'_thread_set_thread_name'})
+    assert_sym_parity(pmic_ar_dir / 'PmicClient.o', new_pmic_o, 'PmicClient.o', allow_added_undef={'_thread_set_thread_name', '_kernel_thread_start_priority'})
     record('PmicClient.o', 'libEldenPmicClient.a', new_pmic_o, ['drivers/EldenPmicGlink/PdHighIclSource.py', 'soc/sm8750/include/EldenAdcResources.h'])
 
     new_bat_o = WORK / 'BatteryRuntime.late.o'
@@ -1318,16 +1591,62 @@ def build_all() -> None:
         'drivers/EldenCpuPower/RuntimeFull8Core.inc',
     ])
 
+    # Wave C1 (X-03): BatterySnapshot.o (ncap job 554)
+    new_bsnap_o = WORK / 'BatterySnapshot.o'
+    compile_pmic_job('/BatterySnapshot.c', src_pmic_dir / 'BatterySnapshot.c', new_bsnap_o, 'compile-BatterySnapshot-g162ab', pmic_incs + [cshim_dir])
+    _require(mod_init_size(new_bsnap_o) == 0, 'BatterySnapshot mod_init != 0')
+    assert_sym_parity(pmic_ar_dir / 'BatterySnapshot.o', new_bsnap_o, 'BatterySnapshot.o', allow_added_undef={'_memset'})
+    record('BatterySnapshot.o', 'libEldenPmicClient.a', new_bsnap_o, ['drivers/EldenPmicGlink/BatterySnapshot.c'])
+
+    # Wave C1 (C-14): EldenTsensProbe.o (100ms cache + <=5x IOSleep(1))
+    ts_cmd = strip_ubsan_and_fp(list(nres[str(hid_jidx)]['command']))
+    if '-ivfsoverlay' in ts_cmd:
+        tvi = ts_cmd.index('-ivfsoverlay') + 1
+        tov = json.loads(pathlib.Path(ts_cmd[tvi]).read_text('utf-8'))
+        tov['fallthrough'] = True
+        tov_p = WORK / 'EldenTsensProbe.overlay.json'
+        tov_p.write_text(json.dumps(tov), 'utf-8')
+        ts_cmd[tvi] = str(tov_p)
+    for idx_c in range(len(ts_cmd) - 1, -1, -1):
+        if ts_cmd[idx_c].endswith('/NativeHidInput.cpp'):
+            ts_cmd[idx_c] = str(therm_dir / 'EldenTsensProbe.cpp')
+            break
+    new_ts_probe_o = WORK / 'EldenTsensProbe.o'
+    ts_cmd[ts_cmd.index('-o') + 1] = str(new_ts_probe_o)
+    ins_ts = ts_cmd.index('-cc1') + 1
+    ts_cmd = ts_cmd[:ins_ts] + [
+        *MACRO_PREFIX_FLAGS, '-I', str(therm_dir),
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + ts_cmd[ins_ts:]
+    run(ts_cmd, 'compile-EldenTsensProbe-g162ab', disp_cwd)
+    assert_zero_fp(new_ts_probe_o, 'EldenTsensProbe.o')
+    _require(mod_init_size(new_ts_probe_o) == 0, 'EldenTsensProbe mod_init != 0')
+    assert_sym_parity(
+        pmic_ar_dir / 'EldenTsensProbe.o', new_ts_probe_o, 'EldenTsensProbe.o',
+        allow_added_undef={'_mach_absolute_time', '_absolutetime_to_nanoseconds', '_IOSleep'},
+    )
+    record('EldenTsensProbe.o', 'libEldenPmicClient.a', new_ts_probe_o, ['drivers/EldenThermal/EldenTsensProbe.cpp'])
+
+    # Wave C1 (X-03 + C-18): ProtectionRuntime.o (ncap job 563)
+    new_prot_o = WORK / 'ProtectionRuntime.o'
+    compile_pmic_job('/ProtectionRuntime.cpp', utherm_dir / 'ProtectionRuntime.cpp', new_prot_o, 'compile-ProtectionRuntime-g162ab', pmic_incs)
+    _require(mod_init_size(new_prot_o) == 0, 'ProtectionRuntime mod_init != 0')
+    assert_sym_parity(pmic_ar_dir / 'ProtectionRuntime.o', new_prot_o, 'ProtectionRuntime.o')
+    record('ProtectionRuntime.o', 'libEldenPmicClient.a', new_prot_o, ['drivers/EldenUsbThermal/ProtectionRuntime.cpp'])
+
     new_pmic_ar = repack_archive(pmic_ar_dir, 'libEldenPmicClient.a', {
         'PmicClient.o': new_pmic_o,
         'BatteryRuntime.late.o': new_bat_o,
+        'BatterySnapshot.o': new_bsnap_o,
         'ChargePolicy.o': new_cp_o,
         'EldenChargerEfccFsm.o': new_efcc_o,
         'Policy.o': new_pol_o,
         'EldenTsensLevel.late.o': new_tsens_o,
+        'EldenTsensProbe.o': new_ts_probe_o,
+        'ProtectionRuntime.o': new_prot_o,
         'CpuPerfSurvey.o': new_cps_o,
     }, 'libEldenPmicClient-g162ab')
-    print('[PASS] 5. libEldenPmicClient.a rebuilt (7 objs incl. Profile 0/45us, zero op=0x61, 0 FP/SIMD)', flush=True)
+    print('[PASS] 5. libEldenPmicClient.a rebuilt (10 objs incl. X-03/C-14/C-18/C-09a, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
     # 6. libEldenBluetooth.a: BtBridge.o, NativeHost.o, UartPlatform.o, WcnPowerNative.o
@@ -1452,7 +1771,7 @@ def build_all() -> None:
         'compile-WcnPowerNative-g162ab',
         extra_incs=[wcn_hdrs, MAIN / 'soc/sm8750/include'],
     )
-    assert_sym_parity(bt_ar_dir / 'WcnPowerNative.o', new_wcn_o, 'WcnPowerNative.o', allow_added_undef={'_thread_set_thread_name'})
+    assert_sym_parity(bt_ar_dir / 'WcnPowerNative.o', new_wcn_o, 'WcnPowerNative.o', allow_added_undef={'_thread_set_thread_name', '_kernel_thread_start_priority'})
     assert_battery_temp_ceiling_45c(new_wcn_o, '__ZN12_GLOBAL__N_116root_power_freshEjPj')
     record('WcnPowerNative.o', 'libEldenBluetooth.a', new_wcn_o, [
         'drivers/EldenWifi/SidebandSource.py',
@@ -1584,7 +1903,7 @@ def build_all() -> None:
     assert_zero_fp(new_nat_o, 'Native.o')
     _require(mod_init_size(new_nat_o) == 0, 'rebuilt Native.o has mod_init')
     _require(b'mac-address-wifi0' not in new_nat_o.read_bytes(), 'rebuilt Native.o contains forbidden mac-address-wifi0!')
-    assert_sym_parity(stageb_nat_obj, new_nat_o, 'Native.o', allow_added_undef={'_thread_set_thread_name'})
+    assert_sym_parity(stageb_nat_obj, new_nat_o, 'Native.o', allow_added_undef={'_thread_set_thread_name', '_kernel_thread_start_priority'})
     assert_battery_temp_ceiling_45c(new_nat_o, '__ZN12_GLOBAL__N_15freshEjPj')
     record('Native.o', 'libEldenPcie.a', new_nat_o, ['drivers/EldenPcie/NativeRuntime.inc', 'drivers/EldenWifi/FactoryMacRuntime.inc'])
     print('[PASS] 7a. Native.o rebuilt clean (zero mac-address-wifi0, 45.0C fresh, 0 FP/SIMD)', flush=True)
@@ -1878,7 +2197,7 @@ def build_all() -> None:
     new_n17_o = WORK / 'EldenWifiNet17.late.o'
     strip_mod_init_if_needed(raw_n17, new_n17_o, 'EldenWifiNet17', '_elden_wifi_net_static_init')
     assert_zero_fp(new_n17_o, 'EldenWifiNet17.late.o')
-    assert_sym_parity(pcie_ar_dir / 'EldenWifiNet17.late.o', new_n17_o, 'EldenWifiNet17.late.o', allow_added_undef={'_elden_screen_off_state'})
+    assert_sym_parity(pcie_ar_dir / 'EldenWifiNet17.late.o', new_n17_o, 'EldenWifiNet17.late.o', allow_added_undef={'_elden_screen_off_state', '_kernel_thread_start_priority'})
     record('EldenWifiNet17.late.o', 'libEldenPcie.a', new_n17_o, ['drivers/EldenWifi/net/Net17Source.py', 'drivers/EldenWifi/net/upstream17/WifiNet.cpp'])
 
     new_pcie_ar = repack_archive(pcie_ar_dir, 'libEldenPcie.a', {
@@ -1984,7 +2303,13 @@ def build_all() -> None:
     run(hcmd, 'compile-hap_EldenHapticsNative-g162ab', disp_cwd)
     strip_mod_init_if_needed(raw_hap_o, new_hap_o, 'hap_EldenHapticsNative')
     assert_zero_fp(new_hap_o, 'hap_EldenHapticsNative.late.o')
-    assert_sym_parity(hap_ar_dir / 'hap_EldenHapticsNative.late.o', new_hap_o, 'hap_EldenHapticsNative.late.o', allow_added_undef={'_elden_screen_off_state', '_thread_set_thread_name'})
+    assert_sym_parity(
+        hap_ar_dir / 'hap_EldenHapticsNative.late.o', new_hap_o, 'hap_EldenHapticsNative.late.o',
+        allow_added_undef={
+            '_elden_screen_off_state', '_thread_set_thread_name', '_kernel_thread_start_priority',
+            '_assert_wait_timeout', '_clear_wait', '_thread_block', '_thread_wakeup', '_thread_wakeup_prim',
+        },
+    )
     record('hap_EldenHapticsNative.late.o', 'libEldenHaptics.a', new_hap_o, ['drivers/EldenHaptics/Native.cpp'])
 
     new_hap_ar = repack_archive(hap_ar_dir, 'libEldenHaptics.a', {
@@ -2044,11 +2369,198 @@ def build_all() -> None:
     assert_sym_parity(
         gpu_ar_dir / 'EldenGpuRuntime.o', new_gpu_rt_o, 'EldenGpuRuntime.o',
         allow_removed_def={'_elden_gpu_dcvs_last_busy'},
-        allow_added_undef={'_ml_set_interrupts_enabled'},
+        allow_added_undef={'_ml_set_interrupts_enabled', '_elden_thermal_seq', '_clear_wait', '_ml_at_interrupt_context', '_IOSleep', '_current_thread'},
     )
     record('EldenGpuRuntime.o', 'libEldenGpu.a', new_gpu_rt_o, ['drivers/EldenGpu/EldenGpuDcvsPolicy.h', 'drivers/EldenGpu/RuntimeSource.py'])
-    new_gpu_ar = repack_archive(gpu_ar_dir, 'libEldenGpu.a', {'EldenGpuRuntime.o': new_gpu_rt_o}, 'libEldenGpu-g162ab')
-    print('[PASS] 9. libEldenGpu.a rebuilt (EldenGpuRuntime + gpu_idle_filter, 0 FP/SIMD)', flush=True)
+
+    # Wave C1 (C-06): NativeAdrenoPublish.o (move idle_votes_tick/dcvs_tune_tick out of g.lock + 1/4/8ms mbIdleStreak)
+    pub_src_w = (H39B_WORK / 'NativeAdrenoPublish.cpp').read_text('utf-8')
+    pub_src_w = rep_once(
+        pub_src_w,
+        '        if(dueHang) {\n'
+        '            if(nowHangUs)lastHangUs=nowHangUs;\n'
+        '            if(!ifpcIdle && g.submit) {\n'
+        '                EldenGpuOobScope oobScope(true);\n'
+        '                if(!oobScope.ok() || g.submit->hangCheck(&hung))hung=false;\n'
+        '            }\n'
+        '            if(&elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick((g.submit && g.submit->outstanding())?1u:0u);\n'
+        '        }\n'
+        '        if(&elden_gpu_dcvs_tune_tick)elden_gpu_dcvs_tune_tick((g.submit && g.submit->outstanding())?1u:0u);\n'
+        '        if(hung) {',
+        '        if(dueHang) {\n'
+        '            if(nowHangUs)lastHangUs=nowHangUs;\n'
+        '            if(!ifpcIdle && g.submit) {\n'
+        '                EldenGpuOobScope oobScope(true);\n'
+        '                if(!oobScope.ok() || g.submit->hangCheck(&hung))hung=false;\n'
+        '            }\n'
+        '        }\n'
+        '        const uint32_t outForTick=(g.submit && g.submit->outstanding())?1u:0u;\n'
+        '        if(hung) {',
+        'NativeAdrenoPublish.cpp move ticks out of dueHang',
+    )
+    pub_src_w = rep_once(
+        pub_src_w,
+        '                if(status || result.guilty)++g.fault_epoch;\n'
+        '                publishSharedStatus();\n'
+        '            }\n'
+        '        }\n'
+        '        IOLockUnlock(g.lock);\n'
+        '    }\n'
+        '}',
+        '                if(status || result.guilty)++g.fault_epoch;\n'
+        '                publishSharedStatus();\n'
+        '            }\n'
+        '        }\n'
+        '        IOLockUnlock(g.lock);\n'
+        '        if(!eldenGpuClosed(&eldenGate)) {\n'
+        '            if(dueHang && &elden_gpu_idle_votes_tick)elden_gpu_idle_votes_tick(outForTick);\n'
+        '            if(&elden_gpu_dcvs_tune_tick)elden_gpu_dcvs_tune_tick(outForTick);\n'
+        '        }\n'
+        '    }\n'
+        '}',
+        'NativeAdrenoPublish.cpp invoke ticks after IOLockUnlock(g.lock)',
+    )
+    pub_src_w = rep_once(
+        pub_src_w,
+        '        const uint32_t mbOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
+        '        IOSleep(mbOff?100u:((!gMailboxOwner||!gMailboxWords)?20u:1u));\n'
+        '        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n'
+        '        if(!gMailboxOwner || !gMailboxWords)continue;\n'
+        '        const uint32_t request=gMailboxWords[1];\n'
+        '        if(request==last || request==gMailboxWords[2])continue;\n'
+        '        last=request;',
+        '        static uint32_t mbIdleStreak=0u;\n'
+        '        const uint32_t mbOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
+        '        const unsigned mbSleepMs=mbOff?100u:((!gMailboxOwner||!gMailboxWords)?20u:((mbIdleStreak<20u)?1u:((mbIdleStreak<60u)?4u:8u)));\n'
+        '        IOSleep(mbSleepMs);\n'
+        '        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n'
+        '        if(!gMailboxOwner || !gMailboxWords)continue;\n'
+        '        const uint32_t request=gMailboxWords[1];\n'
+        '        if(request==last || request==gMailboxWords[2]){if(mbIdleStreak<100u)mbIdleStreak++;continue;}\n'
+        '        mbIdleStreak=0u;\n'
+        '        last=request;',
+        'NativeAdrenoPublish.cpp mbIdleStreak 1/4/8ms',
+    )
+    pub_cpp_w = WORK / 'NativeAdrenoPublish.cpp'
+    pub_cpp_w.write_text(pub_src_w, 'utf-8')
+    pcmd_w = strip_ubsan_and_fp(list(nres[str(disp_idx)]['command']))
+    pov_w = json.loads(json.dumps(gov_base))
+    for r in pov_w['roots']:
+        if r['name'].endswith('/NativeLegacyDisplay.cpp') or r['external-contents'].endswith('/EldenGpuRuntime.cpp'):
+            r['external-contents'] = str(pub_cpp_w)
+    pov_pw = WORK / 'NativeAdrenoPublish.overlay.json'
+    pov_pw.write_text(json.dumps(pov_w), 'utf-8')
+    pcmd_w[pcmd_w.index('-ivfsoverlay') + 1] = str(pov_pw)
+    new_pub_o = WORK / 'NativeAdrenoPublish.o'
+    pcmd_w[pcmd_w.index('-o') + 1] = str(new_pub_o)
+    for i in range(len(pcmd_w) - 1, -1, -1):
+        if pcmd_w[i].endswith('.cpp'):
+            pcmd_w[i] = str(pub_cpp_w)
+            break
+    ins_pw = pcmd_w.index('-cc1') + 1
+    pcmd_w = pcmd_w[:ins_pw] + [
+        *MACRO_PREFIX_FLAGS,
+        '-I', str(MAIN / 'drivers/EldenGpu'), '-I', str(MAIN / 'drivers/EldenGpu/upstream'),
+        '-I', str(gpu_hdrs), '-I', str(H36D_WORK / 'smmu_src'), '-I', str(gpu_opps), '-I', str(gpu_fw),
+        '-I', str(gp_src / 'soc'), '-I', str(gp_src / 'soc/kits/Sm8750Platform'),
+        '-I', str(gp_src / 'gpu'), '-I', str(gp_src / 'pm4'), '-I', str(gp_src / 'firmware'),
+        '-I', str(gp_src / 'metal'), '-I', str(gp_src / 'smmu'),
+        '-I', str(RESEARCH / 'GopFramebuffer-official'),
+        '-I', str(RESEARCH / 'UniXNU-sheng/platforms/qcom/Pagani/Bluetooth'),
+        '-I', str(MAIN / 'drivers/EldenSmmu'), '-I', str(MAIN / 'soc/sm8750/include'),
+        '-I', '/root/elden-r86-work/clean-bt-kernel-linux2/source/xnu/iokit',
+        '-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float',
+    ] + pcmd_w[ins_pw:]
+    run(pcmd_w, 'compile-NativeAdrenoPublish-g162ab', gpu_cwd)
+    assert_zero_fp(new_pub_o, 'NativeAdrenoPublish.o')
+    _require(mod_init_size(new_pub_o) == mod_init_size(gpu_ar_dir / 'NativeAdrenoPublish.o'), 'NativeAdrenoPublish mod_init changed')
+    assert_sym_parity(gpu_ar_dir / 'NativeAdrenoPublish.o', new_pub_o, 'NativeAdrenoPublish.o')
+    record('NativeAdrenoPublish.o', 'libEldenGpu.a', new_pub_o, ['H39B NativeAdrenoPublish.cpp', 'drivers/EldenGpu/RuntimeSource.py'])
+
+    new_gpu_ar = repack_archive(gpu_ar_dir, 'libEldenGpu.a', {
+        'EldenGpuRuntime.o': new_gpu_rt_o,
+        'NativeAdrenoPublish.o': new_pub_o,
+    }, 'libEldenGpu-g162ab')
+    print('[PASS] 9. libEldenGpu.a rebuilt (EldenGpuRuntime + NativeAdrenoPublish C-06, 0 FP/SIMD)', flush=True)
+
+    # ==================================================================
+    # 9b. libEldenBacklight.a (Wave C1 X-02: armLock IOSimpleLock -> IOLock + tick() direct setTimeoutMS)
+    # ==================================================================
+    bl_dir = WORK / 'backlight'
+    bl_gen = bl_dir / 'gen'
+    shutil.copytree(H36D_WORK / 'backlight/gen', bl_gen)
+    bl_cpp_path = bl_gen / 'BacklightRuntime.cpp'
+    bl_txt = bl_cpp_path.read_text('utf-8')
+    bl_txt = rep_once(bl_txt, 'IOSimpleLock *armLock=nullptr;', 'IOLock *armLock=nullptr;', 'BL armLock type')
+    _require(bl_txt.count('IOSimpleLockLock(armLock);') == 3, 'BL IOSimpleLockLock count != 3')
+    bl_txt = bl_txt.replace('IOSimpleLockLock(armLock);', 'IOLockLock(armLock);')
+    _require(bl_txt.count('IOSimpleLockUnlock(armLock);') == 3, 'BL IOSimpleLockUnlock count != 3')
+    bl_txt = bl_txt.replace('IOSimpleLockUnlock(armLock);', 'IOLockUnlock(armLock);')
+    bl_txt = rep_once(bl_txt, 'armLock=IOSimpleLockAlloc();', 'armLock=IOLockAlloc();', 'BL armLock alloc')
+    bl_txt = rep_once(bl_txt, 'IOSimpleLockFree(armLock);', 'IOLockFree(armLock);', 'BL armLock free')
+    bl_txt = rep_once(
+        bl_txt,
+        'self->arm(32);',
+        'if(__atomic_load_n(&self->running,__ATOMIC_ACQUIRE)&&self->timer)self->timer->setTimeoutMS(32);',
+        'BL tick direct setTimeoutMS(32)',
+    )
+    bl_txt = rep_once(
+        bl_txt,
+        'if(!off && logicalLevel!=self->fade.to)self->arm(8);',
+        'if(!off && logicalLevel!=self->fade.to && __atomic_load_n(&self->running,__ATOMIC_ACQUIRE) && self->timer)self->timer->setTimeoutMS(8);',
+        'BL tick direct setTimeoutMS(8)',
+    )
+    _require('IOSimpleLock' not in bl_txt, 'BL still references IOSimpleLock')
+    bl_cpp_path.write_text(bl_txt, 'utf-8')
+    bl_cmd = strip_ubsan_and_fp(list(nres[str(hid_jidx)]['command']))
+    if '-ivfsoverlay' in bl_cmd:
+        bvi = bl_cmd.index('-ivfsoverlay') + 1
+        bov = json.loads(pathlib.Path(bl_cmd[bvi]).read_text('utf-8'))
+        bov['fallthrough'] = True
+        bov_p = bl_dir / 'BacklightRuntime.overlay.json'
+        bov_p.write_text(json.dumps(bov), 'utf-8')
+        bl_cmd[bvi] = str(bov_p)
+    old_bsrc = next(x for x in bl_cmd if x.endswith('/NativeHidInput.cpp'))
+    bl_cmd[bl_cmd.index(old_bsrc)] = str(bl_cpp_path)
+    bl_raw_o = bl_dir / 'BacklightRuntime.raw.o'
+    bl_late_o = bl_dir / 'BacklightRuntime.late.o'
+    bl_cmd[bl_cmd.index('-o') + 1] = str(bl_raw_o)
+    ins_b = bl_cmd.index('-cc1') + 1
+    bl_incs = [
+        bl_gen,
+        MAIN / 'drivers/EldenBacklight',
+        MAIN / 'profiles/v91/sources/backlight',
+        MAIN / 'profiles/v91/sources/backlight-generated',
+        MAIN / 'drivers/EldenPmicGlink',
+        MAIN / 'drivers/EldenCamera',
+        MAIN / 'package',
+        MAIN / 'soc/sm8750/include',
+    ]
+    bl_inc_flags = [*MACRO_PREFIX_FLAGS]
+    for inc in bl_incs:
+        bl_inc_flags += ['-I', str(inc)]
+    bl_cmd = bl_cmd[:ins_b] + bl_inc_flags + ['-target-feature', '-neon', '-target-feature', '-fp-armv8', '-no-implicit-float'] + bl_cmd[ins_b:]
+    run(bl_cmd, 'compile-BacklightRuntime-g162ab', disp_cwd)
+    run([
+        LLVM_OBJCOPY, '--remove-section=__DATA,__mod_init_func',
+        '--globalize-symbol=__GLOBAL__sub_I_BacklightRuntime.cpp',
+        str(bl_raw_o), str(bl_late_o),
+    ], 'late-BacklightRuntime-g162ab', WORK)
+    assert_zero_fp(bl_late_o, 'BacklightRuntime.late.o')
+    _require(mod_init_size(bl_late_o) == 0, 'BacklightRuntime.late.o mod_init != 0')
+    bl_nm = subprocess.check_output([str(LLVM_NM), str(bl_late_o)], text=True)
+    _require('_IOSimpleLockLock' not in bl_nm and '_IOSimpleLockAlloc' not in bl_nm, 'BacklightRuntime.late.o still references IOSimpleLock')
+    _require(('_IOLockLock' in bl_nm or '_lck_mtx_lock' in bl_nm) and '_IOLockAlloc' in bl_nm, 'BacklightRuntime.late.o missing IOLock symbols')
+    bl_ar_dir = bl_dir / 'ar'
+    bl_ar_dir.mkdir()
+    run([LLVM_AR, 'x', str(H36D_WORK / 'backlight/libEldenBacklight.a')], 'bl-extract-g162ab', bl_ar_dir)
+    assert_sym_parity(
+        bl_ar_dir / 'BacklightRuntime.late.o', bl_late_o, 'BacklightRuntime.late.o',
+        allow_added_undef={'_IOLockAlloc', '_IOLockFree', '_IOLockLock', '_IOLockUnlock'},
+    )
+    new_bl_ar = repack_archive(bl_ar_dir, 'libEldenBacklight.a', {'BacklightRuntime.late.o': bl_late_o}, 'libEldenBacklight-g162ab')
+    record('BacklightRuntime.late.o', 'libEldenBacklight.a', bl_late_o, ['H36D BacklightRuntime.cpp + Wave C1 X-02 IOLock/ABBA fix'])
+    print('[PASS] 9b. libEldenBacklight.a rebuilt (X-02 IOLock, zero IOSimpleLock, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
     # 10. libEldenVideo.a: PianoVideo.late.o
@@ -2291,6 +2803,7 @@ def build_all() -> None:
         '/EldenBootDiagExport.o': str(bde_obj),
         '/kern_exec.o': str(ke_obj),
         '/vm_unix.o': str(vm_obj),
+        '/vm_compressor.o': str(vc_obj),
         '/EldenCompatC321.o': str(new_c321_o),
     }
     obj_cnt = {k: 0 for k in obj_swaps}
@@ -2318,6 +2831,7 @@ def build_all() -> None:
         '/libEldenPcie.a': new_pcie_ar,
         '/libEldenHaptics.a': new_hap_ar,
         '/libEldenGpu.a': new_gpu_ar,
+        '/libEldenBacklight.a': new_bl_ar,
         '/libEldenVideo.a': new_vid_ar,
         '/libEldenWave142Hw2Guards.a': new_w142_ar,
         '/libArmDTPlatform.a': new_plat_ar,
@@ -2660,7 +3174,23 @@ def build_all() -> None:
         ],
         'staged_not_linked_in_stageb_base_notes': [
             'drivers/EldenUfsQueue/WriteBooster.h (default off) & UfsDeliverPool.h: host-tested standalone headers, NOT #included or wired into StageB NativeUfs.cpp yet',
-            'drivers/EldenUfsQueue/NativePrelude.inc & NativeSource.py (atomic gUfsProbing + gUfsCoherentTblDma snoop-FAIL free): repo coherent-SMMU generator only',
+            'drivers/EldenUfsQueue/NativePrelude.inc & NativeSource.py (atomic gUfsProbing + gUfsCoherentTblDma snoop-FAIL free): repo coherent-SMMU generator only (nativeSlotGive conditional wakeup IS patched into StageB ufs_src)',
+            'drivers/EldenMotion/SensorPageNativeHid.cpp (C-12a % 600u log throttle): libEldenMotion.a is prebuilt from H37D_WORK/motion_ar without standalone compile recipe here; source updated in repo',
+            'drivers/EldenCamera/W3CameraProbe.cpp (C-09a MINPRI_KERNEL): libEldenCamera.a is prebuilt from stage5-w3-chain/r4c/kernel without standalone compile recipe here; source updated in repo',
+            'drivers/EldenAppleIdCompat/EldenAppCodeBlob.h (X-06b memset) & patches/xnu/06-w52s18-work-interval-cs-skip-vmtc.patch (X-09a vm_object_unlock): repo-only patch/header updates (ubc_subr.o/vm_fault.o not rebuilt in StageB incremental pack)',
+        ],
+        'wave_c1_fixes': [
+            'Option B: EldenNvtRuntime.o (tl_state.armed&&irq==0u) + TouchSource.py SHA sync',
+            'C-13: vm_compressor.o atomic prev_iotier save/restore scoped to vm_swap_get',
+            'C-15: libShengUfs.a kBounces=16, spin-us=60, conditional nativeSlotGive wakeup',
+            'X-02: libEldenBacklight.a armLock IOSimpleLock->IOLock + tick() direct setTimeoutMS (0 IOSimpleLock)',
+            'C-06/X-01/X-05/C-14/C-07: libEldenGpu.a EldenGpuRuntime.o + NativeAdrenoPublish.o (ticks outside g.lock, 1/4/8ms mbIdleStreak)',
+            'X-04/C-03/C-04: libNativeLegacyDisplay.late.a (isrInFlight, gDarkVfpLock, gLastDirectLock, skipDarkVfp/skipSplashClear, hwIrqNewEdge)',
+            'C-02/C-11/C-09a: EldenNvtGeni.o (cumulative backoff), EldenHidGlue.o (publishLock), NativeHidInput.late.o (NotReady fast-fail), EldenWifiFirmwareCheck.o (MINPRI_KERNEL)',
+            'X-03/C-14/C-18/C-09a: libEldenPmicClient.a (BatterySnapshot 15000/1500 + divergence, EldenTsensProbe 100ms cache, ProtectionRuntime 500ms/rate-limit/closeInputs, PmicClient MINPRI_KERNEL/pdos_consistent)',
+            'C-09a/C-16a/C-16b: libEldenBluetooth.a (WcnPowerNative MINPRI_KERNEL), libEldenPcie.a (Native/Net17 MINPRI_KERNEL, MhiRuntime 30s throttle), libEldenHaptics.a (wake_seq/signal_worker/MINPRI_KERNEL)',
+            'R-01: EldenWatchdogPolicy.inc removed dead elden_smoba_metal_cache_clean_g162',
+            'C-08: RuntimeFull8Core.inc cached thermal cap + ScmiGuardScope + early-wake field updates + seq!=touch guard',
         ],
         'pending_opt_in_gates': PENDING_OPT_IN_GATES,
         'promoted_kill_switches': PROMOTED_KILL_SWITCHES,

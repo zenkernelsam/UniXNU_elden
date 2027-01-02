@@ -50,6 +50,14 @@ int main(void){
     elden_battery_gate_reset(&gate);CHECK(!gate.epoch&&!gate.last_cycle&&!gate.confirmations);
     r=sample();put(&r,EldenChargeFg2Voltage,0);
     CHECK(elden_battery_gate_update(&gate,&r,&c,40,&out)==EldenBatterySettling);
+    /* X-03: >20C divergence rejected when cool, accepted when tmax>=60C and aggregate tracks tmax. */
+    r=sample();r.epoch=5;put(&r,EldenChargeTemperature,3250);
+    put(&r,EldenChargeFg1Temperature,325);put(&r,EldenChargeFg2Temperature,550);
+    CHECK(elden_battery_gate_update(&gate,&r,&c,40,&out)==EldenBatterySettling && gate.confirmations==0);
+    r.cycle++;put(&r,EldenChargeTemperature,6500);
+    put(&r,EldenChargeFg1Temperature,325);put(&r,EldenChargeFg2Temperature,660);
+    CHECK(elden_battery_gate_update(&gate,&r,&c,40,&out)==EldenBatterySettling && gate.confirmations==1);
+    r.cycle++;CHECK(elden_battery_gate_update(&gate,&r,&c,40,&out)==0 && out.temperature_centi_c==6500);
     CHECK(elden_battery_gate_update(NULL,&r,&c,40,&out)==EldenBatteryArgument);
     printf("Battery publication readiness: %u checks passed\n",checks);
 }

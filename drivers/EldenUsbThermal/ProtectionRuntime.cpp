@@ -24,7 +24,7 @@ static volatile unsigned pulseState;
 static volatile uint64_t coldToken;
 constexpr uint32_t kEldenThermalBackoffDefault=1u; /* Wave 47-S8: default-on (+0 B); elden-sensor-backoff=0 fuse */
 constexpr uint32_t kEldenThermalPauseTotalMs=5000u;
-constexpr uint32_t kEldenThermalStepNormalMs=100u;
+constexpr uint32_t kEldenThermalStepNormalMs=500u;
 constexpr uint32_t kEldenThermalStepDarkMs=1000u;
 static volatile uint32_t thermalBackoffMode=2u; /* 2=unparsed, 0=off, 1=on */
 static volatile uint32_t thermalDarkSteps=0u;
@@ -137,27 +137,39 @@ void run(unsigned mode){
     rc=p->converter.open(EldenSpmiAdcSdam,true);if(rc){dispose(p,rc);return;}
     p->adc.io={&p->converter.bus,elden_adc_spmi_read,elden_adc_spmi_write,nowUs,delayUs};
     p->converterOpened=true;rc=elden_adc_acquire(&p->adc);if(rc){dispose(p,rc);return;}
+    int prevLevel[2]={-2,-2};
     for(uint32_t sequence=1;!__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE);sequence++){
         __atomic_store_n(&coldToken,UINT64_C(0),__ATOMIC_RELEASE);
         rc=elden_thermal_pins_refresh(&p->pins,&view);
         if(rc){if(p->control.armed)closeInputs(p);break;}
         EldenThermalInput input={};input.sequence=sequence;
+        uint16_t rawSample[2]={0,0};int mcSample[2]={0,0};int rcSample[2]={0,0};
         for(unsigned i=0;i<2;i++){
-            uint16_t raw=0;int mc=0;
-            rc=elden_adc_sample(&p->adc,i+1,&raw,&mc);input.connector_valid[i]=!rc;input.connector_mc[i]=mc;
-            report("\nELDEN_THERMAL sample=%u port=%u result=%d raw=%04x mc=%d\n",sequence,i+1,rc,raw,mc);
+            rc=elden_adc_sample(&p->adc,i+1,&rawSample[i],&mcSample[i]);
+            rcSample[i]=rc;
+            input.connector_valid[i]=!rc;input.connector_mc[i]=mcSample[i];
             if(rc)break;
         }
         uint32_t epoch=0,cycle=0;
         input.battery_valid=elden_battery_temperature_get(&input.battery_centi_c,&epoch,&cycle);
         EldenThermalAction action;elden_thermal_control_step(&p->control,&input,&action);
-        report("\nELDEN_THERMAL policy seq=%u armed=%u fault=%u battery=%u epoch=%u cycle=%u temp=%d desired=%d/%d\n",
-            sequence,action.armed,action.fault_latched,input.battery_valid,epoch,cycle,input.battery_centi_c,action.level[0],action.level[1]);
+        const bool levelChanged=(action.level[0]!=prevLevel[0]||action.level[1]!=prevLevel[1]);
+        const bool logPeriodic=(sequence<=2u||(sequence%6u)==1u||rc!=0||action.fault_latched||levelChanged);
+        if(logPeriodic){
+            for(unsigned i=0;i<2;i++){
+                if(i==0||rcSample[i-1]==0){
+                    report("\nELDEN_THERMAL sample=%u port=%u result=%d raw=%04x mc=%d\n",sequence,i+1,rcSample[i],rawSample[i],mcSample[i]);
+                }
+            }
+            report("\nELDEN_THERMAL policy seq=%u armed=%u fault=%u battery=%u epoch=%u cycle=%u temp=%d desired=%d/%d\n",
+                sequence,action.armed,action.fault_latched,input.battery_valid,epoch,cycle,input.battery_centi_c,action.level[0],action.level[1]);
+        }
+        prevLevel[0]=action.level[0];prevLevel[1]=action.level[1];
         int one=0,two=0;
         if(action.level[0]>=0)one=elden_thermal_pin_set(&p->pins,1,action.level[0]);
         if(action.level[1]>=0)two=elden_thermal_pin_set(&p->pins,2,action.level[1]);
         if(one||two){closeInputs(p);rc=one?one:two;break;}
-        if(mode==3&&!rc){int status=pulse(p,input,action);if(status){rc=status;break;}}
+        if(mode==3&&!rc){int status=pulse(p,input,action);if(status){if(p->control.armed)closeInputs(p);rc=status;break;}}
         if(!rc&&pulseCold(input,action)&&!p->pulseHeld&&!__atomic_load_n(&stopRequested,__ATOMIC_ACQUIRE)){
             uint64_t token=elden_cold_token(epoch,(uint32_t)(nowUs(nullptr)/1000));
             __atomic_store_n(&coldToken,token,__ATOMIC_RELEASE);
@@ -165,10 +177,13 @@ void run(unsigned mode){
         if(rc){
             /* Only a completed out-of-range conversion may be sampled again.
              * Unknown bus/ADC completion never retries or reopens an input. */
-            if(rc!=EldenAdcRange||p->adc.quarantined||p->adc.inflight||p->converter.bus.uncertain)break;
+            if(rc!=EldenAdcRange||p->adc.quarantined||p->adc.inflight||p->converter.bus.uncertain){
+                if(p->control.armed)closeInputs(p);
+                break;
+            }
             p->adc.failed=false;p->adc.error=0;
         }
-        if(!p->control.armed&&sequence>=12){report("\nELDEN_THERMAL refused readiness timeout\n");break;}
+        if(!p->control.armed&&sequence>=12){report("\nELDEN_THERMAL refused readiness timeout\n");closeInputs(p);break;}
         if(!pause())break;
     }
     dispose(p,rc);

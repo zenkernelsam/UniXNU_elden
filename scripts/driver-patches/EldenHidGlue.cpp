@@ -55,7 +55,7 @@ static const unsigned kEldenUiRpcMaxActions=48u;
 struct EldenUiRpcParams { unsigned x1,y1,x2,y2,used; bool isSwipe; };
 static EldenUiRpcParams rpcTouchParams;
 #endif
-static IOLock *sinkLock;
+static IOLock *sinkLock,*publishLock;
 static void (*touchSink)(void *);
 static void *touchContext;
 static void (*buttonSink)(void *,uint32_t);
@@ -725,8 +725,8 @@ static void worker(void *,wait_result_t){
     if(!handle){resource->release();thread_terminate(current_thread());return;}
     native_hid_static_init();int status=OSMetaClass::postModLoad(handle);
     snprintf(line,sizeof(line),"\nELDEN_HID metaclass=%d\n",status);say(line);
-    if(!status)sinkLock=IOLockAlloc();
-    IOService *device=(status || !sinkLock)?nullptr:native_hid_input_allocate();bool attached=false;
+    if(!status){sinkLock=IOLockAlloc();publishLock=IOLockAlloc();}
+    IOService *device=(status || !sinkLock || !publishLock)?nullptr:native_hid_input_allocate();bool attached=false;
     if(device && device->metaCast("IOHIDDevice") && device->init() &&
        (attached=device->attach(resource)) && device->start(resource)){
         active=device;say("\nELDEN_HID started virtual keyboard/consumer source; physical-touch=unqualified\n");
@@ -766,7 +766,7 @@ extern "C" int elden_touch_hid_ready(void){
 extern "C" void elden_cpu_governor_wake_touch(void) __attribute__((weak_import));
 extern "C" int elden_touch_hid_publish(const struct elden_nvt_frame *frame){
     if(!frame||frame->count>10)return -1001;
-    if(!sinkLock)return -1002;
+    if(!sinkLock || !publishLock)return -1002;
     if(!__atomic_load_n(&activeTouch,__ATOMIC_ACQUIRE))return -1003;
     if(!__atomic_load_n(&touchReady,__ATOMIC_ACQUIRE))return -1004;
     unsigned ids=0;
@@ -775,10 +775,12 @@ extern "C" int elden_touch_hid_publish(const struct elden_nvt_frame *frame){
         if(c.id>=10||c.x>32767||c.y>32767||(ids&(1u<<c.id)))return -2;
         ids|=1u<<c.id;
     }
+    /* C-11: Serialize concurrent producers until delivery returns without holding sinkLock across runAction. */
+    IOLockLock(publishLock);
     IOLockLock(sinkLock);
     void (*fn)(void *)=touchSink;void *context=touchContext;OSObject *object=touchObject;
     if(!fn||!object){
-        unsigned missing=(!fn?1u:0u)|(!object?2u:0u);IOLockUnlock(sinkLock);
+        unsigned missing=(!fn?1u:0u)|(!object?2u:0u);IOLockUnlock(sinkLock);IOLockUnlock(publishLock);
         char line[120];snprintf(line,sizeof(line),"\nELDEN_TOUCH_HID missing-sink=%u generation=%u\n",missing,__atomic_load_n(&touchSinkGeneration,__ATOMIC_ACQUIRE));say(line);
         return -1010-(int)missing;
     }
@@ -797,7 +799,7 @@ extern "C" int elden_touch_hid_publish(const struct elden_nvt_frame *frame){
     native_touch_count=frame->count;__atomic_add_fetch(&native_touch_seq,1u,__ATOMIC_RELEASE);
     IOLockUnlock(sinkLock);
     if(elden_cpu_governor_wake_touch)elden_cpu_governor_wake_touch();
-    fn(context);object->release();return 0;
+    fn(context);object->release();IOLockUnlock(publishLock);return 0;
 }
 // One explicitly gated UI diagnostic per boot, replaying the owner's recorded
 // Settings location. This is software input, never physical-touch evidence.

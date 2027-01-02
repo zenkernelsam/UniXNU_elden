@@ -50,7 +50,7 @@ def derive(name):
         // all attempts; Wave A restores StageB v7 non-busy 3x2ms = 6ms wait.
         for(unsigned attempt=0;attempt<4;++attempt){
             result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);
-            if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;
+            if(result!=kIOReturnNoMemory && result!=kIOReturnBusy)break;
             if(attempt!=3)IOSleep(2);
         }
         return result;

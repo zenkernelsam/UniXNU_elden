@@ -170,11 +170,18 @@ static void runtime_run(Context *c){
             int r=nw_wifi_scan(nullptr,0);scan=!r;scan_attempts++;scan_at=t+1000000;log("\nELDEN_WIFI_RUNTIME scan=%d\n",r);
         }
         if(t>=report_at){
+            static uint32_t last_log_stage=0xffffffffu;
+            static int32_t last_log_err=0,last_log_bss=-1;
+            static uint64_t last_log_at=0ULL;
             c->runtime_bss=nw_wifi_bss_count();
-            log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u sw_wakes=%u tx_kicks=%u sw_lost=%u sw_fb=%u\n",
-                nw_wifi_stats.stage,nw_wifi_stats.last_err,(unsigned long long)c->runtime_rounds,
-                __atomic_load_n(&c->msi.irq_count,__ATOMIC_RELAXED),c->runtime_irq_seen,c->runtime_bss,c->runtime_log_repeats,
-                sw_irq_wakes,sw_tx_kicks,sw_lost_total,sw_fallback);
+            const bool changed=(nw_wifi_stats.stage!=last_log_stage||nw_wifi_stats.last_err!=last_log_err||c->runtime_bss!=last_log_bss);
+            if(changed||!last_log_at||(t>=last_log_at&&(t-last_log_at)>=30000000ULL)){
+                last_log_stage=nw_wifi_stats.stage;last_log_err=nw_wifi_stats.last_err;last_log_bss=c->runtime_bss;last_log_at=t;
+                log("\nELDEN_WIFI_RUNTIME live stage=%u error=%d rounds=%llu irq=%u vectors=%x bss=%d repeats=%u sw_wakes=%u tx_kicks=%u sw_lost=%u sw_fb=%u\n",
+                    nw_wifi_stats.stage,nw_wifi_stats.last_err,(unsigned long long)c->runtime_rounds,
+                    __atomic_load_n(&c->msi.irq_count,__ATOMIC_RELAXED),c->runtime_irq_seen,c->runtime_bss,c->runtime_log_repeats,
+                    sw_irq_wakes,sw_tx_kicks,sw_lost_total,sw_fallback);
+            }
             report_at=t+1000000;
         }
         if(!busy){

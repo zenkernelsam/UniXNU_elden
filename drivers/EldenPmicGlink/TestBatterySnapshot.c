@@ -56,7 +56,7 @@ int main(void) {
     const struct {unsigned field;int64_t value;} invalid[]={
         {EldenChargeStatus,0},{EldenChargeStatus,5},{EldenChargeCapacity,10001},
         {EldenChargeVoltage,0},{EldenChargeVoltage,UINT32_MAX},{EldenChargeCurrent,INT32_MIN},
-        {EldenChargeCurrent,INT32_MAX},{EldenChargeTemperature,-4001},{EldenChargeTemperature,9001},
+        {EldenChargeCurrent,INT32_MAX},{EldenChargeTemperature,-4001},{EldenChargeTemperature,15001},
         {EldenChargeUsbOnline,2},{EldenChargeWlsOnline,2},{EldenChargeInputSuspended,2},
         {EldenChargeEnabled,2},{EldenChargePresent,2}
     };
@@ -71,6 +71,10 @@ int main(void) {
     c.current_multiplier=-1;c.profile=0;CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryUnqualified);
     c.profile=1;CHECK(elden_battery_snapshot(&r,&c,10001,&s)==EldenBatteryStale);
     CHECK(elden_battery_snapshot(&r,&c,10000,&s)==0);
+    put(&r,EldenChargeTemperature,9001);
+    CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryOk && s.temperature_centi_c==9001);
+    put(&r,EldenChargeTemperature,15000);
+    CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryOk && s.temperature_centi_c==15000);
     r.epoch=0;CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryStale);
     r.epoch=1;r.cycle=0;CHECK(elden_battery_snapshot(&r,&c,0,&s)==EldenBatteryStale);
     CHECK(elden_battery_snapshot(NULL,&c,0,&s)==EldenBatteryArgument);

@@ -197,13 +197,15 @@ static void handle_rx(struct geni_spi *s, struct xfer *x) {
 }
 
 static int wait_bit(struct geni_spi *s, uint32_t bit) {
-    for (unsigned n = 0; n < s->poll_limit; n++) {
+    for (uint32_t waited_us = 0u; waited_us < s->poll_limit; ) {
         uint32_t st = rd(s, SE_GENI_M_IRQ_STATUS);
         if (st & bit) {
             wr(s, SE_GENI_M_IRQ_CLEAR, st);
             return 0;
         }
-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+        unsigned d = (waited_us < 100u) ? 1u : ((waited_us < 2000u) ? 50u : 1000u);
+        if (s->se.delay_us) s->se.delay_us(s->se.ctx, d);
+        waited_us += (s->se.delay_us ? d : 1u);
     }
     return GENI_ERR_TIMEOUT;
 }
@@ -255,7 +257,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         wr(s, SE_DMA_TX_LEN, (uint32_t)len);
     }
     int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
-    for (unsigned n = 0; n < s->poll_limit; n++) {
+    for (uint32_t waited_us = 0u; waited_us < s->poll_limit; ) {
         uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
         uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
         if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
@@ -265,7 +267,9 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         if (ts & GENI_DMA_DONE) tx_done = 1;
         if (rs & GENI_DMA_DONE) rx_done = 1;
         if (tx_done && rx_done) { status = 0; break; }
-        if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+        unsigned d = (waited_us < 100u) ? 1u : ((waited_us < 2000u) ? 50u : 1000u);
+        if (s->se.delay_us) s->se.delay_us(s->se.ctx, d);
+        waited_us += (s->se.delay_us ? d : 1u);
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
     s->last_rx_in = rx ? rd(s, SE_DMA_RX_LEN_IN) : 0;
@@ -314,10 +318,12 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
     wr(s, SE_GENI_M_CMD0, (cmd << GENI_M_OPCODE_SHIFT) | (keep_cs ? GENI_M_PARAM_FRAGMENTATION : 0));
     if (tx && handle_tx(s, &x)) wr(s, SE_GENI_TX_WATERMARK_REG, s->tx_wm);
     int status = GENI_ERR_TIMEOUT;
-    for (unsigned n = 0; n < s->poll_limit; n++) {
+    for (uint32_t waited_us = 0u, iters = 0u; waited_us < s->poll_limit && iters < s->poll_limit; ++iters) {
         uint32_t st = rd(s, SE_GENI_M_IRQ_STATUS);
         if (!st) {
-            if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
+            unsigned d = (waited_us < 100u) ? 1u : ((waited_us < 2000u) ? 50u : 1000u);
+            if (s->se.delay_us) s->se.delay_us(s->se.ctx, d);
+            waited_us += (s->se.delay_us ? d : 1u);
             continue;
         }
         wr(s, SE_GENI_M_IRQ_CLEAR, st);

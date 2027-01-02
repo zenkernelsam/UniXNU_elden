@@ -759,7 +759,7 @@ static void run(unsigned mode){
                 (void)elden_touch_latch_note_read(&tl_state,&tl_io,frame.count>0||pen_active);
             }
             uint32_t irq=tl_state.armed?(elden_touch_latch_take_edge(&tl_state,&tl_io)?0u:1u):(c->region[EldenTouchIrq].read(4)&1u);
-            if(frame.count>0||pen_active||irq==0u||irq!=last_irq){
+            if(frame.count>0||pen_active||(tl_state.armed&&irq==0u)||irq!=last_irq){
                 idle_polls=0;IOSleep(1);
             }else{
                 if(idle_polls<4u){idle_polls++;IOSleep(2);}

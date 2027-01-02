@@ -21,6 +21,7 @@ extern "C" {
 // backend leaves stop; this class is not yet a published system display.
 #include "OriginalLegacyFramebufferABI.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -50,7 +51,20 @@ extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surfac
 extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surface_planes(OSObject *);
 /* Live DPU direct-scanout snapshot for COM13 frame-hd readback (only active when elden-frame-preview=1). */
-static volatile uint32_t gLastDirectSpin = 0u;
+static IOSimpleLock *gLastDirectLock = nullptr;
+static IOSimpleLock *lastDirectLock() {
+    IOSimpleLock *l = __atomic_load_n(&gLastDirectLock, __ATOMIC_ACQUIRE);
+    if (!l) {
+        IOSimpleLock *n = IOSimpleLockAlloc();
+        if (!n) return nullptr;
+        if (!__atomic_compare_exchange_n(&gLastDirectLock, &l, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOSimpleLockFree(n);
+        } else {
+            l = n;
+        }
+    }
+    return l;
+}
 static IOMemoryDescriptor *gLastDirectDesc = nullptr;
 static uint32_t gLastDirectStride = 0u;
 static uint32_t gLastDirectAlloc = 0u;
@@ -62,13 +76,15 @@ static inline void lastDirectCapture(IOMemoryDescriptor *mem, uint32_t w, uint32
         sPrevEn = (v == 1u) ? 1 : 0;
     }
     if (!sPrevEn || !mem || w != 1904u || h != 3040u || stride < 7616u || stride > 8192u || alloc < (uint64_t)stride * 3040ull) return;
+    IOSimpleLock *lock = lastDirectLock();
+    if (!lock) return;
     mem->retain();
-    while (__atomic_exchange_n(&gLastDirectSpin, 1u, __ATOMIC_ACQUIRE)) {}
+    IOInterruptState ist = IOSimpleLockLockDisableInterrupt(lock);
     IOMemoryDescriptor *old = gLastDirectDesc;
     gLastDirectDesc = mem;
     gLastDirectStride = stride;
     gLastDirectAlloc = (alloc > 0xffffffffull) ? 0xffffffffu : (uint32_t)alloc;
-    __atomic_store_n(&gLastDirectSpin, 0u, __ATOMIC_RELEASE);
+    IOSimpleLockUnlockEnableInterrupt(lock, ist);
     if (old) old->release();
 }
 extern "C" {
@@ -77,12 +93,14 @@ volatile uint32_t elden_dpu_last_rot_stride = 0u;
 bool elden_dpu_copy_last_direct_rgb565(uint16_t *out, unsigned x, unsigned y, unsigned w, unsigned h, unsigned scale) {
     if (!out || !w || !h || !scale) return false;
     if ((uint64_t)x + (uint64_t)w * scale > 1904ull || (uint64_t)y + (uint64_t)h * scale > 3040ull) return false;
-    while (__atomic_exchange_n(&gLastDirectSpin, 1u, __ATOMIC_ACQUIRE)) {}
+    IOSimpleLock *lock = lastDirectLock();
+    if (!lock) return false;
+    IOInterruptState ist = IOSimpleLockLockDisableInterrupt(lock);
     IOMemoryDescriptor *desc = gLastDirectDesc;
     const uint32_t stride = gLastDirectStride;
     const uint32_t alloc = gLastDirectAlloc;
     if (desc) desc->retain();
-    __atomic_store_n(&gLastDirectSpin, 0u, __ATOMIC_RELEASE);
+    IOSimpleLockUnlockEnableInterrupt(lock, ist);
     if (!desc || stride < 7616u || stride > 8192u || (uint64_t)alloc < (uint64_t)stride * 3040ull) {
         if (desc) desc->release();
         return false;
@@ -316,8 +334,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint32_t lastSwapTraceCount=0,lastSwapTraceAnomCount=0;
     const OriginalLegacySwapRequest *rotReqPending=nullptr;
     uint32_t rotReqTurn=0u;
-    const OriginalLegacySwapRequest *effTakeoverReq=nullptr;
-    OSObject *effTakeoverSurf=nullptr;
     void updateScreenPowerState(bool on) {
         uint32_t prev=__atomic_load_n(&elden_screen_off_state,__ATOMIC_RELAXED);
         bool wantOff=!on;
@@ -364,13 +380,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         (void)native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),blank.v_rowBytes,pw,ph,0xff000000U);
     }
-    void notifyBacklightDisplay(bool on) {
+    void notifyBacklightDisplay(bool on,bool skipDarkVfp=false,bool skipSplashClear=false) {
         if(!on && !hasPresentedFrame)return;
         updateScreenPowerState(on);
         if(on) {
             if(&elden_gpu_idle_votes_wake)elden_gpu_idle_votes_wake();
             elden_dpu_panel_sleep::onDisplayOn();
-            elden_dpu_dark_vfp::onDisplayOn();
+            if(!skipDarkVfp)elden_dpu_dark_vfp::onDisplayOn();
         }
         if(!backlightSvc) {
             OSDictionary *matching=IOService::serviceMatching("AppleARMBacklight");
@@ -405,11 +421,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         backlightSvc->callPlatformFunction("EldenBacklightDisplay",false,
             reinterpret_cast<void *>(static_cast<uintptr_t>(on?1u:0u)),nullptr,nullptr,nullptr);
         if(!on) {
-            clearBootSplashBlack();
+            if(!skipSplashClear)clearBootSplashBlack();
             if(elden_dpu_direct::isActive())elden_dpu_direct::revertToSplash("backlight_off",true);
             presentIsRotRing=false;presentRotRingSlot=0;rotRingShownSlot=-1;
-            if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
-            else elden_dpu_dark_vfp::onDisplayOff();
+            if(!skipDarkVfp) {
+                if(elden_dpu_panel_sleep::isEnabled())elden_dpu_panel_sleep::onDisplayOff(elden_dpu_direct::isActive());
+                else elden_dpu_dark_vfp::onDisplayOff();
+            }
         }
         if(on && wasBlanked) {
             /* R4-DSP-02: Clear latched rot-ring bypass only on display wake/reset, never per-kick. */
@@ -833,12 +851,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         const uint64_t hwIrqTs=(gopVsyncPll && elden_dpu_direct::isActive())
             ? elden_dpu_direct::lastVsyncTimestampAbs() : 0ull;
         const bool hwIrqFresh=(hwIrqTs!=0ull && now>=hwIrqTs && (now-hwIrqTs)<=vsyncInterval*16ull);
+        const bool hwIrqNewEdge=hwIrqFresh && (hwIrqTs!=vsyncLastHwIrqAbs);
         if(dispPacingReady) {
             uint64_t nowNs=0;absolutetime_to_nanoseconds(now,&nowNs);
             uint64_t estInputNs=nowNs;
             if(hwIrqFresh) {
-                if(hwIrqTs!=vsyncLastHwIrqAbs) {
-                    vsyncLastHwIrqAbs=hwIrqTs;
+                if(hwIrqNewEdge) {
                     absolutetime_to_nanoseconds(hwIrqTs,&estInputNs);
                 } else {
                     estInputNs=0ull;
@@ -864,7 +882,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;++vsyncLateCount;native_legacy_vsync_observed(3,vsyncHz);}
-        if(hwIrqFresh) vsyncPllAnchor=hwIrqTs;
+        if(hwIrqNewEdge) {
+            vsyncLastHwIrqAbs=hwIrqTs;
+            vsyncPllAnchor=hwIrqTs;
+        }
         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
@@ -1471,7 +1492,7 @@ public:
             displayBlankedByHost=true;
             updateScreenPowerState(false);
             if(dispPacingReady)(void)elden_disp_flip_suspend(&dispFlipFsm);
-            notifyBacklightDisplay(false);
+            notifyBacklightDisplay(false,true,true);
             clearBootSplashBlack();
             elden_dpu_direct::revertToSplash("power_off",true);
             presentIsRotRing=false;presentRotRingSlot=0;rotRingShownSlot=-1;
@@ -1633,10 +1654,6 @@ public:
                 OSSafeReleaseNULL(effGuard.obj);
             }
         }
-        if(!surface && effTakeoverReq==request && effTakeoverSurf && effTakeoverSurf->metaCast("IOSurface")) {
-            surface=effTakeoverSurf;
-            effTakeoverReq=nullptr;effTakeoverSurf=nullptr;
-        }
         if(!surface) {
             cancelWakeBacklightTimer();
             ++wakeEpoch;
@@ -1660,7 +1677,7 @@ public:
             __asm__ volatile("dsb sy" ::: "memory");
             shadowValid=false;
             transferred=true;
-            notifyBacklightDisplay(false);
+            notifyBacklightDisplay(false,true,true);
             native_legacy_frame_observed(1,0,0,0,0,0);
             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);

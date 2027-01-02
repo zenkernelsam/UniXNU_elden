@@ -412,6 +412,7 @@ struct DirectRuntime {
     volatile uint32_t   irqFallbackPoll;
     volatile uint32_t   irqStormTripped;
     volatile uint32_t   irqStickyBits;
+    volatile uint32_t   isrInFlight;
     volatile uint32_t   waiterGen;
     volatile uint64_t   isrHits;
     volatile uint64_t   isrStrays;
@@ -582,7 +583,17 @@ static __attribute__((noinline)) void fallbackToPoll(DirectRuntime &rt, const ch
 // Primary-interrupt-context handler for GIC SPI 83 (INTID 115, level-high).
 static void directVsyncIsr(void *ctx) {
     DirectRuntime *rt = static_cast<DirectRuntime *>(ctx);
-    if (!rt || !rt->mdssVa || !rt->mdpVa) return;
+    if (!rt || __atomic_load_n(&rt->active, __ATOMIC_ACQUIRE) == 0u) return;
+    struct IsrGuard {
+        DirectRuntime *r;
+        explicit IsrGuard(DirectRuntime *p) : r(p) {
+            __atomic_add_fetch(&r->isrInFlight, 1u, __ATOMIC_ACQ_REL);
+        }
+        ~IsrGuard() {
+            __atomic_sub_fetch(&r->isrInFlight, 1u, __ATOMIC_ACQ_REL);
+        }
+    } guard(rt);
+    if (__atomic_load_n(&rt->active, __ATOMIC_ACQUIRE) == 0u || !rt->mdssVa || !rt->mdpVa) return;
 
     const uint32_t mdssSt = dpuRd32(rt->mdssVa + kMdssIntrStatus);
     if ((mdssSt & kMdssIntrMdpBit) != 0u) {
@@ -1096,6 +1107,10 @@ static __attribute__((noinline)) void stopIfRunning() {
         }
         if (__atomic_load_n(&rt.irqAttached, __ATOMIC_ACQUIRE) != 0u && &armcpu_spi_mask) {
             (void)armcpu_spi_mask(kIntidMdss, true);
+        }
+        elden_dpu_smmu::dsbSy();
+        for (unsigned w = 0u; w < 200u && __atomic_load_n(&rt.isrInFlight, __ATOMIC_ACQUIRE) != 0u; ++w) {
+            IODelay(100);
         }
         elden_dpu_smmu::teardown(rt.smmu);
         rt.mdssVa = 0;

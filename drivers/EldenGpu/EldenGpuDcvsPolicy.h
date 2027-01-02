@@ -291,6 +291,7 @@ struct elden_gpu_r3b_thermal_state {
     uint64_t last_ns;
     uint64_t down_at_ns;
     uint64_t cool_since_ns;
+    uint64_t filter_at_ns;
 };
 
 static inline void elden_gpu_r3b_init(struct elden_gpu_r3b_thermal_state *st, uint8_t top_level)
@@ -320,6 +321,7 @@ static inline void elden_gpu_r3b_resume_after(struct elden_gpu_r3b_thermal_state
     if (st->last_ns && st->last_ns <= at) st->last_ns += asleep_ns;
     if (st->down_at_ns && st->down_at_ns <= at) st->down_at_ns += asleep_ns;
     if (st->cool_since_ns && st->cool_since_ns <= at) st->cool_since_ns += asleep_ns;
+    if (st->filter_at_ns && st->filter_at_ns <= at) st->filter_at_ns += asleep_ns;
 }
 
 static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_state *st,
@@ -382,13 +384,14 @@ static inline uint8_t elden_gpu_r3b_thermal_tick(struct elden_gpu_r3b_thermal_st
     }
     st->ready = (entry && st->entry_rounds >= 2U) ? 1U : 0U;
 
-    if (temp_ok && (!st->last_ns || (now_ns >= st->last_ns && now_ns - st->last_ns >= ELDEN_GPU_R3B_PERIOD_NS))) {
+    if (temp_ok && (!st->filter_at_ns || (now_ns >= st->filter_at_ns && now_ns - st->filter_at_ns >= ELDEN_GPU_R3B_PERIOD_NS))) {
         if (!st->filter_valid) {
             st->filter16 = st->raw_deci * 16;
             st->filter_valid = 1U;
         } else {
             st->filter16 += (st->raw_deci * 16 - st->filter16) / 4;
         }
+        st->filter_at_ns = now_ns;
     }
 
     /* R2-THM-01: Decouple missing skin/XO sensors from die TSENS ladder climb eligibility;

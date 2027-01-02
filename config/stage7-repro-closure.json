@@ -108,12 +108,12 @@
     }
   },
   "wave47_scalar_hygiene_sources": {
-    "patches/xnu/EldenWatchdogPolicy.inc": "42f1cb532f67d38d753bfc67d0c9f1f57e8f8ce8f454971a4e5d0ab9ddaf77c7",
+    "patches/xnu/EldenWatchdogPolicy.inc": "3ffcd26b539442701d78d7822cce3032723abe3d38fd7eb139d8d390bd6b64a5",
     "scripts/elden_hygiene_flags.py": "1bb3c36bf4598b355c08de03cc65c3b4587696a7c36064d72030d180dc2f6149",
     "drivers/EldenWifi/portable/l45/EldenWifiDeepPs.h": "565b2cc0777576db743c08e7b0de4bd088748f34572265024f7b21c93a1006df",
     "profiles/v104-display-cache/sources/EldenDpuPanelSleep.h": "ad1fb7f77ecce21e2cfd4bb20ef1adfc409ceb4e500aff80033e8d46a39c9278",
-    "profiles/v104-display-cache/sources/EldenDpuDarkVfp.h": "c931007606544aece2c116ef9c40fc88d30c4550bcec7538ac3994b2321822c8",
-    "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h": "7af465f4d1902354fd84f06c2c0a5733977f20ac65768afa98e4c986b38293ad",
+    "profiles/v104-display-cache/sources/EldenDpuDarkVfp.h": "0dc0b7e661d19ff6397bac0195a991a4606b13a00ce93220b820bf4dca9a77fe",
+    "profiles/v104-display-cache/sources/EldenDpuDirectScanout.h": "42bd303832d2c08b0aeed597a89b37810fa72ca5d83ecb244ef974564447d0e7",
     "profiles/v104-display-cache/sources/EldenDpuPcc.h": "0ce0e0fd49aa6441fad215844d9756b62fc4f1c570e3576d79ff3cc0b50a0c40",
     "profiles/v91/sources/cpu/EldenLlccIsland.h": "aa8c526ddf2f7ab8f33fcbbfd82e0f60934a665515802decdcd6ae0f7093b0c4",
     "scripts/driver-patches/EldenUsbDebugXnu.inc": "08bb45df444e352463afa26f8e780cde560a17835509c823d89f05e1de7c94c8"

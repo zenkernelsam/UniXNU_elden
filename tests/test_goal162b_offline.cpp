@@ -289,7 +289,8 @@ static void test_wave1_offline_contracts() {
                              "com.apple.sharingd", "com.apple.nearbyd"}) {
         assert(safe_block.find(keep) == std::string::npos);
     }
-    assert(wdp.find("int clean_opt = 0;") != std::string::npos);
+    assert(wdp.find("elden_smoba_metal_cache_clean_g162") == std::string::npos);
+    assert(wdp.find("elden_smoba_metal_ctx") == std::string::npos);
     assert(wdp.find("(audiomxd_en ? 15u : 16u) : 15u") != std::string::npos);
     const auto lpol = read_text("scripts/h36b_launchd_policy.py");
     assert(lpol.find("com.apple.backupd.plist") != std::string::npos);
@@ -329,15 +330,20 @@ static void test_wave1_offline_contracts() {
     assert(lan.find("strcmp(target, \"/signal\")") != std::string::npos);
     assert(lan.find("if (g_iokit_h && (!g_hid_client || !g_hid_dispatch || !g_hid_finger))") != std::string::npos);
 
-    /* Option B: One-shot pure-scalar smoba Metal cache cleaner */
-    for (const char *tok : {"elden_smoba_metal_cache_clean_g162", "ELDEN_SMOBA_METAL_CLEAN",
-                            "NativeAdrenoMetalV2-msl-cache", "metalib_",
-                            ".elden_smoba_metal_clean_g162", "com.tencent.smoba",
-                            "elden-smoba-metal-clean"}) {
-        assert(wdp.find(tok) != std::string::npos);
-    }
-    assert(wdp.find("char meta[2048];") != std::string::npos);
-    std::printf("PASS all Wave 1 (W1-A/B/C) offline contracts\n");
+    /* Wave C1 offline contracts */
+    const auto nvt_rt = read_text("drivers/EldenNvt36536/Runtime.cpp");
+    assert(nvt_rt.find("(tl_state.armed&&irq==0u)") != std::string::npos);
+    const auto dcvs_h = read_text("drivers/EldenGpu/EldenGpuDcvsPolicy.h");
+    assert(dcvs_h.find("filter_at_ns") != std::string::npos);
+    const auto dscan = read_text("profiles/v104-display-cache/sources/EldenDpuDirectScanout.h");
+    assert(dscan.find("isrInFlight") != std::string::npos);
+    const auto dvfp = read_text("profiles/v104-display-cache/sources/EldenDpuDarkVfp.h");
+    assert(dvfp.find("gDarkVfpLock") != std::string::npos);
+    const auto hglue = read_text("scripts/driver-patches/EldenHidGlue.cpp");
+    assert(hglue.find("publishLock") != std::string::npos);
+    const auto acb = read_text("drivers/EldenAppleIdCompat/EldenAppCodeBlob.h");
+    assert(acb.find("memset((void *)memory, 0, allocation);") != std::string::npos);
+    std::printf("PASS all Wave 1 (W1-A/B/C) + Wave C1 offline contracts\n");
 }
 
 int main() {

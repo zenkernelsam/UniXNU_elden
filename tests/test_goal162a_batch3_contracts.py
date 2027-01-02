@@ -22,7 +22,8 @@ class Goal162ABatch3Contracts(unittest.TestCase):
 
     def test_haptics_native_idle_backoff(self) -> None:
         text = (REPO / "drivers/EldenHaptics/Native.cpp").read_text(encoding="utf-8")
-        self.assertIn("IOSleep(work?1:(screenOff?250:50));", text)
+        self.assertIn("work?1:(screenOff?250:50)", text)
+        self.assertIn("assert_wait_timeout((event_t)&c->wake_seq,THREAD_UNINT,sleepMs,kMillisecondScale)", text)
         self.assertIn("ELDEN_HAPTICS_HAS_LIMITS", text)
 
     def test_wifinet_traffic_log_stop_and_screenoff(self) -> None:

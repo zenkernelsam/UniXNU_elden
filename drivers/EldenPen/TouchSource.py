@@ -4,7 +4,7 @@ changing controller, SMMU, finger decoder or acknowledged finger delivery.
 from pathlib import Path
 import hashlib
 ROOT=Path(__file__).resolve().parents[2]
-EXPECTED='f64df1baeed801ea9df4fcf720f8df9d7759ea6420b26bf9fd203aec940ab540'
+EXPECTED='bf1f93157d2dbf4c883e7787fd9cfc304cdeb424f4cc2ca09eb6ad1154e6de70'
 def derive():
     data=(ROOT/'drivers/EldenNvt36536/Runtime.cpp').read_bytes()
     if hashlib.sha256(data).hexdigest()!=EXPECTED:raise ValueError('Current touch worker changed; review integration')

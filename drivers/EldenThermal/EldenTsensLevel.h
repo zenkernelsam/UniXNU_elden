@@ -197,8 +197,9 @@ static inline unsigned elden_level_step_ext(struct elden_thermal_level_state *s,
     if (ext->other_crossed > level) level = ext->other_crossed;
 
     int32_t batt_mc = ELDEN_THERMAL_NONE;
-    if (in && in->batt_valid && in->batt_centi_c > -4000 && in->batt_centi_c < 9000) {
-        batt_mc = in->batt_centi_c * 10;
+    if (in && in->batt_valid && in->batt_centi_c > -4000) {
+        /* X-03: Clamp >= 90.0 C readings to 90000 mC (fail-closed batt_crit=1) instead of dropping. */
+        batt_mc = (in->batt_centi_c >= 9000) ? 90000 : (in->batt_centi_c * 10);
     }
     ext->batt_mc = batt_mc;
     if (batt_mc != ELDEN_THERMAL_NONE) {

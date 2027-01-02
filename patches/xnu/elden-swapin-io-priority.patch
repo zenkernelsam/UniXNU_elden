@@ -36,17 +36,28 @@
  #if RECORD_THE_COMPRESSED_DATA
  	vm_size_t       c_compressed_record_sbuf_size = 0;
  #endif /* RECORD_THE_COMPRESSED_DATA */
-@@ -4461,6 +4474,12 @@
+@@ -4461,6 +4474,23 @@
  	kernel_memory_populate(addr, io_size, KMA_NOFAIL | KMA_COMPRESSOR,
  	    VM_KERN_MEMORY_COMPRESSOR);
  
-+	/* G15-A3: Operation-scoped grant cleared on next user abort or syscall. */
+-	if (vm_swap_get(c_seg, f_offset, io_size) != KERN_SUCCESS) {
++	/* G15-A3 / C-13: Scope transient TIER0 boost strictly to vm_swap_get().
++	 * set_thread_iotier_override() takes MIN(), so restore via atomic store. */
++	thread_t self = current_thread();
++	int prev_iotier = THROTTLE_LEVEL_NONE;
++	bool boosted = false;
 +	if (vm_swapin_iotier_boost_enabled && current_task() != kernel_task) {
-+		set_thread_iotier_override(current_thread(), THROTTLE_LEVEL_TIER0);
++		prev_iotier = __atomic_load_n(&self->iotier_override, __ATOMIC_RELAXED);
++		set_thread_iotier_override(self, THROTTLE_LEVEL_TIER0);
 +		counter_inc(&vm_swapin_iotier_grants);
++		boosted = true;
 +	}
 +
- 	if (vm_swap_get(c_seg, f_offset, io_size) != KERN_SUCCESS) {
++	kern_return_t swap_kr = vm_swap_get(c_seg, f_offset, io_size);
++	if (boosted) {
++		__atomic_store_n(&self->iotier_override, prev_iotier, __ATOMIC_RELEASE);
++	}
++	if (swap_kr != KERN_SUCCESS) {
  		PAGE_REPLACEMENT_DISALLOWED(TRUE);
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c

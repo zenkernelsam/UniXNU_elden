@@ -53,6 +53,7 @@ inline thread_t current_thread() {return nullptr;}
 inline void thread_terminate(thread_t) {}
 inline void thread_deallocate(thread_t) {}
 inline kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *t) {*t = nullptr; return KERN_SUCCESS;}
+inline kern_return_t kernel_thread_start_priority(void (*)(void *, wait_result_t), void *, int, thread_t *t) {*t = nullptr; return KERN_SUCCESS;}
 inline thread_call_t thread_call_allocate(void (*f)(void *, void *), void *) {thread_call_t c = new thread_call; c->function = f; return c;}
 inline bool thread_call_enter_delayed(thread_call_t c, uint64_t) {world.delayed = c; return false;}
 inline void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *at) {*at = 0;}

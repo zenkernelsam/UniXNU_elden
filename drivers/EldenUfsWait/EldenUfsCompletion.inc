@@ -49,14 +49,14 @@ static void eldenUfsIrqStart(){
     if((readback&7)!=3||((readback>>8)&255)!=0xa0||router!=0){
         eldenUfsIrqStop();IOLog("ELDEN_UFS_IRQ readback refused=%x router=%llx\n",readback,router);return;
     }
-    nanoseconds_to_absolutetime(200000,&eldenUfsSpinTicks);
+    nanoseconds_to_absolutetime(60000,&eldenUfsSpinTicks);
     hostWrite(0x20,1);hostWrite(0x24,1);
     if(read32(gHost.hc,0x24)!=1){eldenUfsIrqStop();IOLog("ELDEN_UFS_IRQ IE refused; polling retained\n");return;}
     expected=EldenIrqStarting;
     if(!__atomic_compare_exchange_n(&eldenUfsIrqState,&expected,EldenIrqRunning,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
         eldenUfsIrqStop();return;
     }
-    IOLog("ELDEN_UFS_IRQ configured intid=297 readback=%x router=%llx spin-us=200; delivery unverified\n",readback,router);
+    IOLog("ELDEN_UFS_IRQ configured intid=297 readback=%x router=%llx spin-us=60; delivery unverified\n",readback,router);
 }
 static bool eldenUfsCompletionWait(uint32_t seen,uint64_t started,uint64_t deadline){
     // Unlike sheng, no one-microsecond event-stream qualification exists for all

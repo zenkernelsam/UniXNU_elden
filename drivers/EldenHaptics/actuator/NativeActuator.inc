@@ -85,6 +85,7 @@ static int actuator_open(Context *c,uint64_t *owner,uint64_t *epoch){
     bool active_phase=__atomic_load_n(&c->phase,__ATOMIC_ACQUIRE)==2&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE);
     if(active_phase)__atomic_store_n(&c->actuator,s,__ATOMIC_RELEASE);
     IOLockUnlock(c->lock);
+    if(active_phase)signal_worker(c);
     if(!active_phase){(void)elden_broker_close(&c->broker,who,generation);return -125;}
     for(unsigned i=0;i<500;i++){
         uint32_t state=__atomic_load_n(&s->prepared,__ATOMIC_ACQUIRE);
@@ -106,7 +107,7 @@ static int actuator_close(Context *c,uint64_t owner,uint64_t epoch){
     IOLockLock(c->lock);__atomic_store_n(&s->desired,0u,__ATOMIC_RELEASE);
     uint32_t sequence=__atomic_load_n(&s->request_seq,__ATOMIC_RELAXED);
     if(sequence!=UINT32_MAX)__atomic_store_n(&s->request_seq,sequence+1,__ATOMIC_RELEASE);
-    IOLockUnlock(c->lock);return elden_broker_close(&c->broker,owner,epoch);
+    IOLockUnlock(c->lock);signal_worker(c);return elden_broker_close(&c->broker,owner,epoch);
 }
 static int actuator_request(Context *c,uint64_t owner,uint64_t epoch,int start){
     if(start!=0&&start!=1)return -22;ActuatorSession *s=actuator_find(c,owner,epoch);
@@ -117,6 +118,7 @@ static int actuator_request(Context *c,uint64_t owner,uint64_t epoch,int start){
     if(__atomic_load_n(&s->closing,__ATOMIC_ACQUIRE)||__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){IOLockUnlock(c->lock);return -125;}
     s->control_busy=1;
     sequence++;__atomic_store_n(&s->desired,(uint32_t)start,__ATOMIC_RELEASE);__atomic_store_n(&s->request_seq,sequence,__ATOMIC_RELEASE);IOLockUnlock(c->lock);
+    signal_worker(c);
     // A bounded worker acknowledgment proves new generation/STOP, not a
     // future waveform outcome. Timeout also withdraws requested playback.
     for(unsigned i=0;i<500;i++){

@@ -31,15 +31,21 @@ def source():
     text=(ROOT/'upstream17/WifiNet.cpp').read_text(encoding='utf-8')
     text=replace(text,'#include "nw_abi.h"',
         '#include "nw_abi.h"\n#include "EldenNet17.h"\n#include "EldenWifiDatapathWave33a.c"\n#include <kern/clock.h>\n#include <sys/errno.h>\n'
+        '#ifndef MINPRI_KERNEL\n#define MINPRI_KERNEL 80\n#endif\n'
         'extern "C" void elden_wifi_station_set_powersave(int) __attribute__((weak_import));\n'
         'extern "C" int elden_wifi_station_get_powersave(void) __attribute__((weak_import));\n'
         'extern "C" volatile uint32_t elden_screen_off_state __attribute__((weak_import));')
+    text=replace(text,'#include <kern/thread.h>','#include <kern/thread.h>\n#ifdef KERNEL\nextern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);\n#endif')
     text=replace(text,'kEvAssocDone = 9, kEvScanDone = 10 };',
         'kEvAssocDone = 9, kEvScanDone = 10, kEvRssiChanged = 39 };')
     # Wave 40 #04: WPA3-SAE / PMF Apple80211 IOCTL constants & 21H461 assoc_request layout
     # Wave 52-S13: 21H461 IOCTL parity (6,18,25,102,104,115,207,255,256,365,383,470,471,473)
     text=replace(text,'kPowerSave = 5, kTxPower = 7,',
         'kPowerSave = 5, kProtMode = 6, kTxPower = 7,')
+    text=replace(text,'kernel_thread_start(autoJoin, nullptr, &t)',
+        'kernel_thread_start_priority(autoJoin, nullptr, MINPRI_KERNEL, &t)')
+    text=replace(text,'kernel_thread_start(trafficLog, nullptr, &t)',
+        'kernel_thread_start_priority(trafficLog, nullptr, MINPRI_KERNEL, &t)')
     text=replace(text,'kNoise = 17, kPower = 19,',
         'kNoise = 17, kIntMit = 18, kPower = 19,')
     text=replace(text,'kDisassociate = 22, kSupportedChannels = 27,',

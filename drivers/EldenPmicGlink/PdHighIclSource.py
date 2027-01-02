@@ -68,7 +68,7 @@ def client():
     from BatteryAdmissionSource import client as wifi_client
 
     text = wifi_client().decode("utf-8")
-    text = replace(text, '#include "ChargePolicy.h"', '#include "ChargePolicy.h"\n#include "EldenChargerEfccFsm.h"')
+    text = replace(text, '#include "ChargePolicy.h"', '#include "ChargePolicy.h"\n#include "EldenChargerEfccFsm.h"\n#ifndef MINPRI_KERNEL\n#define MINPRI_KERNEL 80\n#endif\nextern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);')
     text = replace(
         text,
         'unsigned elden_recovery_deadline_remaining(void) __attribute__((weak_import));',
@@ -365,6 +365,7 @@ def client():
                 poll.committed.value[EldenChargeWlsVoltage].raw<=10000000){
                 EldenPdContract pdc={};const auto &pd2=ucsi.committed.port[1];
                 if(!elden_pd_contract(pd2.source_pdos,pd2.pdo_count,pd2.rdo,&pdc)&&
+                    pd2.pdos_consistent&&
                     (pdc.type==0||pdc.type==3)&&pdc.exact_voltage&&!pdc.capability_mismatch&&!pdc.give_back&&
                     pdc.requested_mv>=8000&&pdc.requested_mv<=10000&&pdc.requested_ma>=2000){
                     iclBudget=1500000;
@@ -428,13 +429,13 @@ def client():
     text = replace(
         text,
         "                if(result==EldenUcsiCycle){publishUcsi(ucsi);clock_interval_to_deadline(3000,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}",
-        "                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u))?7500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}",
+        "                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u))?5500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}",
     )
     text = replace(
         text,
         "                clock_interval_to_deadline(3000,kMillisecondScale,&nextRefresh);",
         "                /* Keep >=3000 ms headroom before committedExpiry (10000 - ageMs) including 500 ms idle sleep. */\n"
-        "                const uint32_t pollGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u)&&ageMs<1000u)?6000u:3000u;\n"
+        "                const uint32_t pollGapMs=((&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u)&&ageMs<500u)?5500u:3000u;\n"
         "                clock_interval_to_deadline(pollGapMs,kMillisecondScale,&nextRefresh);",
     )
     text = replace(
@@ -442,6 +443,11 @@ def client():
         "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready))?5:50,kMillisecondScale);",
         "        const bool pmicBusy=(poll.pending||healthProbe.pending||healthProbe.active||ucsi.pending||ucsi.polling||notify.pending||icl.pending||fccLimPending||prop28RestorePending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready));\n"
         "        const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);\n"
-        "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?5:(screenOff?500:50),kMillisecondScale);",
+        "        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?10:(screenOff?500:50),kMillisecondScale);",
+    )
+    text = replace(
+        text,
+        "if(!lock || kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS)",
+        "if(!lock || kernel_thread_start_priority(worker,nullptr,MINPRI_KERNEL,&thread)!=KERN_SUCCESS)",
     )
     return text.encode("utf-8")

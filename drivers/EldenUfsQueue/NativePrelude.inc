@@ -93,8 +93,10 @@ static bool nativeSlotTake(UfsSlot &out){
 static void nativeSlotGive(const UfsSlot &slot){
     if(panic_active())return; /* R2-UFS-05: never block on IOLock during panic */
     IOLockLock(gHost.lock);queueApplyStopLocked();
+    const bool hadWaiter=(gQueuePool.queued!=0u);
     (void)elden_ufs_pool_release(&gQueuePool,&slot.lease);
-    IOLockUnlock(gHost.lock);thread_wakeup((event_t)&gQueuePool);
+    IOLockUnlock(gHost.lock);
+    if(hadWaiter)thread_wakeup((event_t)&gQueuePool);
 }
 struct NativeSlotGuard {
     UfsSlot slot={};bool valid;

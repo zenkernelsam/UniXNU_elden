@@ -22,7 +22,7 @@ class Goal162ABatch4Contracts(unittest.TestCase):
 
     def test_dpu_dark_vfp_verify_cadence_first_only(self) -> None:
         text = (REPO / "profiles/v104-display-cache/sources/EldenDpuDarkVfp.h").read_text(encoding="utf-8")
-        self.assertIn("executeSwitch(gDarkVfp, gDarkVfp.currentHz, gDarkVfp.darkHz, gDarkVfp.downCount == 0u);", text)
+        self.assertIn("executeSwitch(gDarkVfp, curHz, gDarkVfp.darkHz, gDarkVfp.downCount == 0u);", text)
 
     def test_gpu_runtime_source_hardening(self) -> None:
         text = (REPO / "drivers/EldenGpu/RuntimeSource.py").read_text(encoding="utf-8")

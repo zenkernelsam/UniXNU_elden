@@ -24,6 +24,10 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#ifndef MINPRI_KERNEL
+#define MINPRI_KERNEL 80
+#endif
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 #include <kern/clock.h>
 #include <kern/task.h>
 struct proc;
@@ -83,6 +87,7 @@ struct Context {
     uint32_t actuator_enabled=0,actuator_opens=0;
     uint64_t cleanup_deadline=0;
     uint32_t phase=0,ready_mask=0,queue_ready=0,stopped=0,thermal_ready=0;
+    uint32_t wake_seq=0;
     int error=0;bool maps_ready=false;
     bool map(){
         return windows[EldenHapticsGcc].map(ELDEN_HAPTICS_GCC_BASE,ELDEN_HAPTICS_GCC_BYTES)&&
@@ -97,6 +102,11 @@ struct Context {
 static Context *active;
 static uint32_t started,stop_requested,worker_finished;
 static int startup_error;
+static void signal_worker(Context *c){
+    if(!c)return;
+    __atomic_add_fetch(&c->wake_seq,1u,__ATOMIC_RELEASE);
+    thread_wakeup((event_t)&c->wake_seq);
+}
 static void finish_without_hardware(int error){
     __atomic_store_n(&startup_error,error,__ATOMIC_RELEASE);__atomic_store_n(&worker_finished,1u,__ATOMIC_RELEASE);
 }
@@ -255,9 +265,22 @@ static void worker(void *,wait_result_t){
     else{__atomic_store_n(&c->error,rc,__ATOMIC_RELEASE);log("\nELDEN_HAPTICS initialization refused; retained to reset\n");}
     while(!rc&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
         if(!process(c))break;
+        const uint32_t seen=__atomic_load_n(&c->wake_seq,__ATOMIC_ACQUIRE);
         bool work=elden_broker_work(&c->broker)!=0||__atomic_load_n(&c->actuator,__ATOMIC_ACQUIRE)!=nullptr;
         const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
-        IOSleep(work?1:(screenOff?250:50));
+        const unsigned sleepMs=work?1:(screenOff?250:50);
+        if(!work&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)){
+            if(assert_wait_timeout((event_t)&c->wake_seq,THREAD_UNINT,sleepMs,kMillisecondScale)==THREAD_WAITING){
+                if(__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)||
+                   __atomic_load_n(&c->wake_seq,__ATOMIC_ACQUIRE)!=seen){
+                    clear_wait(current_thread(),THREAD_AWAKENED);
+                }else{
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+            }
+        }else{
+            IOSleep(sleepMs);
+        }
     }
     IOLockLock(c->lock);__atomic_store_n(&c->phase,3u,__ATOMIC_RELEASE);IOLockUnlock(c->lock);
     int stopped=stop(c);
@@ -273,11 +296,12 @@ extern "C" void elden_haptics_native_start(void){
     PE_parse_boot_argn("elden-haptics",&mode,sizeof(mode));
     PE_parse_boot_argn("eha",&alias,sizeof(alias));if(mode!=1&&alias!=1)return;
     uint32_t empty=0;if(!__atomic_compare_exchange_n(&started,&empty,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
-    thread_t t=nullptr;if(kernel_thread_start(worker,nullptr,&t)==KERN_SUCCESS)thread_deallocate(t);
+    thread_t t=nullptr;if(kernel_thread_start_priority(worker,nullptr,MINPRI_KERNEL,&t)==KERN_SUCCESS)thread_deallocate(t);
     else{__atomic_store_n(&stop_requested,1u,__ATOMIC_RELEASE);finish_without_hardware(-12);}
 }
 extern "C" int elden_haptics_stop_for_reboot(void){
     __atomic_store_n(&stop_requested,1u,__ATOMIC_RELEASE);
+    signal_worker(__atomic_load_n(&active,__ATOMIC_ACQUIRE));
     if(!__atomic_load_n(&started,__ATOMIC_ACQUIRE))return 0;
     if(ml_at_interrupt_context())return -16;
     for(unsigned i=0;i<1200;i++){
@@ -295,17 +319,21 @@ extern "C" int elden_haptics_native_open(uint64_t *owner,uint64_t *epoch){
 }
 extern "C" int elden_haptics_native_close(uint64_t owner,uint64_t epoch){
     Context *c=__atomic_load_n(&active,__ATOMIC_ACQUIRE);if(!c)return -19;
-    return elden_broker_close(&c->broker,owner,epoch);
+    int rc=elden_broker_close(&c->broker,owner,epoch);signal_worker(c);return rc;
 }
 extern "C" int elden_haptics_native_submit(uint64_t owner,uint64_t epoch,uint64_t id,uint64_t delay,uint32_t duration,uint8_t mask,uint8_t wave,uint16_t intensity){
     Context *c=__atomic_load_n(&active,__ATOMIC_ACQUIRE);
     if(!c||__atomic_load_n(&c->phase,__ATOMIC_ACQUIRE)!=2||__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE))return -13;
-    return elden_broker_submit_ram(&c->broker,owner,epoch,id,delay,duration,mask,wave,intensity);
+    int rc=elden_broker_submit_ram(&c->broker,owner,epoch,id,delay,duration,mask,wave,intensity);
+    if(!rc)signal_worker(c);
+    return rc;
 }
 extern "C" int elden_haptics_native_submit_effect(uint64_t owner,uint64_t epoch,uint64_t id,uint32_t effect,uint64_t delay,uint16_t intensity){
     Context *c=__atomic_load_n(&active,__ATOMIC_ACQUIRE);
     if(!c||__atomic_load_n(&c->phase,__ATOMIC_ACQUIRE)!=2||__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE))return -13;
-    return elden_broker_submit_effect(&c->broker,owner,epoch,id,effect,delay,intensity);
+    int rc=elden_broker_submit_effect(&c->broker,owner,epoch,id,effect,delay,intensity);
+    if(!rc)signal_worker(c);
+    return rc;
 }
 extern "C" int elden_haptics_native_effect_info(uint32_t id,uint64_t output[4]){
     if(!output)return -22;
@@ -314,7 +342,9 @@ extern "C" int elden_haptics_native_effect_info(uint32_t id,uint64_t output[4]){
 }
 extern "C" int elden_haptics_native_cancel(uint64_t owner,uint64_t epoch,uint64_t id){
     Context *c=__atomic_load_n(&active,__ATOMIC_ACQUIRE);if(!c)return -19;
-    return elden_broker_cancel(&c->broker,owner,epoch,id);
+    int rc=elden_broker_cancel(&c->broker,owner,epoch,id);
+    if(!rc)signal_worker(c);
+    return rc;
 }
 extern "C" int elden_haptics_native_result(uint64_t owner,uint64_t epoch,uint64_t id,EldenHapticsResult *result){
     Context *c=__atomic_load_n(&active,__ATOMIC_ACQUIRE);if(!c)return -19;

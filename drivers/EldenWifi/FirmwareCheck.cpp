@@ -5,6 +5,10 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#ifndef MINPRI_KERNEL
+#define MINPRI_KERNEL 80
+#endif
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 #include <pexpert/pexpert.h>
 #include <libkern/crypto/sha2.h>
 #include "ModemFiles.h"
@@ -44,7 +48,7 @@ void worker(void *,wait_result_t) {
         const auto &expected=elden_wifi_firmware_inputs[i];EldenWifiFile file={};
         int rc=elden_wifi_file_open(fs,expected.path,&file);
         /* Goal 13 redline: explicitly ban OnePlus 6,840,384 B amss.bin; require Lenovo TB322FC 6,959,168 B. */
-        if(!rc && strstr(expected.path,"amss20.bin")!=nullptr &&
+        if(!rc && strnstr(expected.path,"amss20.bin",strlen(expected.path))!=nullptr &&
            (file.file.size==6840384u || file.file.size!=6959168u))rc=-22;
         if(!rc && file.file.size!=expected.bytes)rc=-20;
         SHA256_CTX hash;SHA256_Init(&hash);
@@ -74,6 +78,6 @@ extern "C" void elden_wifi_fw_check_start(void) {
     unsigned mode=0;PE_parse_boot_argn("elden-wifi-fw-check",&mode,sizeof(mode));
     if(mode!=1 || __atomic_exchange_n(&attempted,1u,__ATOMIC_ACQ_REL))return;
     thread_t thread=nullptr;
-    if(kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS){elden_wifi_fw_stats[0]=-2;return;}
+    if(kernel_thread_start_priority(worker,nullptr,MINPRI_KERNEL,&thread)!=KERN_SUCCESS){elden_wifi_fw_stats[0]=-2;return;}
     thread_deallocate(thread);
 }

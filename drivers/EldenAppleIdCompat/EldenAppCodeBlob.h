@@ -61,6 +61,8 @@ elden_app_code_blob(struct vnode *vp, int64_t slice)
         error = ENOMEM;
         goto out;
     }
+    /* X-06b: Zero allocated CS_BLOB buffer so padding/reserved fields never leak kernel heap. */
+    memset((void *)memory, 0, allocation);
     CS_CodeDirectory *cd = (CS_CodeDirectory *)memory;
     cd->magic = htonl(CSMAGIC_CODEDIRECTORY);
     cd->length = htonl((uint32_t)cd_size);

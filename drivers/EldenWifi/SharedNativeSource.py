@@ -16,7 +16,8 @@ def source():
         nonlocal text
         if text.count(old)!=1:raise ValueError('Ambiguous native anchor: '+old[:90])
         text=text.replace(old,new,1)
-    replace('#include "WcnPower.h"','#include "WcnPower.h"\n#include "WcnSharedPower.h"\n#include "WlanPower.h"\n#include "WlanGpio.h"\n#include "EldenWifiResources.h"')
+    replace('#include "WcnPower.h"','#include "WcnPower.h"\n#include "WcnSharedPower.h"\n#include "WlanPower.h"\n#include "WlanGpio.h"\n#include "EldenWifiResources.h"\n#ifndef MINPRI_KERNEL\n#define MINPRI_KERNEL 80\n#endif')
+    replace('#include <kern/sched_prim.h>','#include <kern/sched_prim.h>\nextern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);')
     replace('EldenWcnPower power={};EldenWcnStartup startup={};EldenWcnHci hci={};',
             'EldenWcnSharedPower shared={};EldenWcnPower &power=shared.supply;\n    EldenWlanGpio wlan_gpio={};uint64_t bt_epoch=0;unsigned bt_state=EldenWcnPowerIdle;\n    EldenWcnStartup startup={};EldenWcnHci hci={};')
     marker='static void publish(Context *c){'
@@ -45,6 +46,8 @@ def source():
     if text.count('if(!active||epoch!=')!=2:raise ValueError('Lease readers changed')
     text=text.replace('if(!active||epoch!=','if(!c||epoch!=')
     replace('if(parents(active,&main,&even))','if(parents(c,&main,&even))')
+    replace('if(kernel_thread_start(worker,(void *)(uintptr_t)mode,&t)==KERN_SUCCESS)thread_deallocate(t);',
+            'if(kernel_thread_start_priority(worker,(void *)(uintptr_t)mode,MINPRI_KERNEL,&t)==KERN_SUCCESS)thread_deallocate(t);')
     replace('extern "C" int elden_wcn_request_stop(void){','extern "C" int elden_wcn_request_stop(void){\n    __atomic_store_n(&platform_stopping,1,__ATOMIC_RELEASE);')
     replace('    return state==EldenWcnStopped;','    uint64_t wlan_deadline=now_us(nullptr)+9000000;\n    int wlan_result=wlan_shutdown(wlan_deadline);\n    return state==EldenWcnStopped&&!wlan_result;')
     text+='\n'+(ROOT/'drivers/EldenWifi/WlanPowerExports.inc').read_text(encoding='utf-8')

@@ -30,7 +30,7 @@ int elden_battery_snapshot(const EldenChargeRawSnapshot *r,
     const int64_t current=signed_raw(r->value[EldenChargeCurrent].raw)*c->current_multiplier;
     const int64_t temp=signed_raw(r->value[EldenChargeTemperature].raw);
     if(status<1 || status>4 || soc>10000 || voltage<500000 || voltage>20000000 ||
-        current<-50000000 || current>50000000 || temp<-4000 || temp>9000 ||
+        current<-50000000 || current>50000000 || temp<-4000 || temp>15000 ||
         !boolean(r->value[EldenChargePresent].raw) || !boolean(r->value[EldenChargeUsbOnline].raw) ||
         !boolean(r->value[EldenChargeWlsOnline].raw) ||
         !boolean(r->value[EldenChargeInputSuspended].raw) || !boolean(r->value[EldenChargeEnabled].raw))
@@ -79,7 +79,11 @@ static bool gauges_agree(const EldenChargeRawSnapshot *r,const EldenBatterySnaps
     int64_t t1=signed_raw(r->value[EldenChargeFg1Temperature].raw),t2=signed_raw(r->value[EldenChargeFg2Temperature].raw);
     int64_t i1=signed_raw(r->value[EldenChargeFg1Current].raw),i2=signed_raw(r->value[EldenChargeFg2Current].raw);
     if(soc1<0||soc1>100||soc2<0||soc2>100||v1<2000000||v1>5000000||v2<2000000||v2>5000000||
-       t1<-400||t1>900||t2<-400||t2>900||i1<-50000||i1>50000||i2<-50000||i2>50000)return false;
+       t1<-400||t1>1500||t2<-400||t2>1500||i1<-50000||i1>50000||i2<-50000||i2>50000)return false;
+    /* X-03: Reject >20C cell divergence unless tmax>=60C and aggregate tracks tmax
+     * (never mask thermal runaway on one hot cell). */
+    const int64_t tmax=t1>t2?t1:t2;
+    if(difference(t1,t2)>200&&!(tmax>=600&&s->temperature_centi_c>=(int)tmax*10-500))return false;
     /* Independent scalars use the original OEM units: SOC%, uV, 0.1C, mA.
      * An envelope allows unequal cells, rounding and sequential sampling. */
     if(!within(s->percent,soc1,soc2,1)||!within(s->voltage_mv,(int)(v1/1000),(int)(v2/1000),150)||

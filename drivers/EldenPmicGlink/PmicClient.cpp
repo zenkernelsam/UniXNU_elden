@@ -6,6 +6,10 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#ifndef MINPRI_KERNEL
+#define MINPRI_KERNEL 80
+#endif
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 #include <pexpert/pexpert.h>
 #include "ShengAdsp.h"
 #include "ChargePoll.h"
@@ -410,7 +414,7 @@ static void worker(void *,wait_result_t) {
                     elden_charge_policy_observe(&chargePolicy,poll.committed.cycle,
                         poll.committed.value[EldenChargeCapacity].raw,poll.committed.value[EldenChargeEnabled].raw);
                 /* Keep >=3000 ms headroom before committedExpiry (10000 - ageMs). */
-                const uint32_t pollGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u) && ageMs<1000u)?6000u:3000u;
+                const uint32_t pollGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u) && ageMs<500u)?5500u:3000u;
                 clock_interval_to_deadline(pollGapMs,kMillisecondScale,&nextRefresh);
                 const uint32_t remaining=ageMs>=10000?0u:10000u-(uint32_t)ageMs;
                 clock_interval_to_deadline(remaining,kMillisecondScale,&committedExpiry);
@@ -842,7 +846,7 @@ static void worker(void *,wait_result_t) {
         /* R1-PM-03: Back off idle PMIC polling from 50 ms to 500 ms during screen-off idle. */
         const bool pmicBusy=(poll.pending||ucsi.pending||ucsi.polling||notify.pending||icl.pending||chargeVotes.pending||chargePolicy.pending||registers.pending||dcNoop.pending||logFilter.pending||(ulogEnable==3&&ulog.ready)||(nativeMode&&nativeDc.phase>EldenDcTrialOff&&nativeDc.phase<EldenDcTrialDone));
         const bool screenOff=(&elden_screen_off_state!=nullptr)&&((__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u)!=0u);
-        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?5:(screenOff?500:50),kMillisecondScale);
+        assert_wait_timeout((event_t)&linkEpoch,THREAD_UNINT,pmicBusy?10:(screenOff?500:50),kMillisecondScale);
         thread_block(THREAD_CONTINUE_NULL);
     }
 }
@@ -893,7 +897,7 @@ extern "C" void elden_pmic_client_start(void) {
     PE_parse_boot_argn("elden-ucsi-query",&ucsi,sizeof(ucsi));
     if(enable!=1 || adsp!=2 || ucsi>1 || __atomic_exchange_n(&attempted,1u,__ATOMIC_ACQ_REL))return;
     lock=IOLockAlloc();thread_t thread=nullptr;
-    if(!lock || kernel_thread_start(worker,nullptr,&thread)!=KERN_SUCCESS) {
+    if(!lock || kernel_thread_start_priority(worker,nullptr,MINPRI_KERNEL,&thread)!=KERN_SUCCESS) {
         report("\nELDEN_PMIC refused worker allocation\n");return;
     }
     thread_deallocate(thread);

@@ -5,6 +5,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "EldenTsensProbe.h"
 #include "EldenTsensSymbols.h"
@@ -33,6 +34,7 @@ Window gTm[ELDEN_TSENS_CONTROLLERS], gSrot[ELDEN_TSENS_CONTROLLERS];
 uint32_t gCtrl[ELDEN_TSENS_CONTROLLERS];
 bool gReady;
 volatile uint8_t gBusy;
+volatile uint64_t gLastSampleNs;
 
 void report(const char *fmt, ...) {
     char buf[256];
@@ -130,13 +132,31 @@ extern "C" void elden_tsens_probe(void) {
 
 extern "C" void elden_tsens_sample(void) {
     if (!gReady) return;
-    /* R2-THM-03: Bounded short spin-wait (<= 2 ms) instead of dropping samples on gBusy contention. */
+    /* C-14: 100 ms cache window + <=5x IOSleep(1) on gBusy contention (no IODelay spin). */
+    uint64_t nowNs = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t lastNs = __atomic_load_n(&gLastSampleNs, __ATOMIC_ACQUIRE);
+    if (elden_thermal_info[0] == 2u && lastNs != 0ULL && nowNs >= lastNs && (nowNs - lastNs) < 100000000ULL) {
+        return;
+    }
     unsigned waited = 0u;
     while (__atomic_exchange_n(&gBusy, 1u, __ATOMIC_ACQ_REL)) {
-        if (++waited > 200u) return;
-        IODelay(10);
+        if (elden_thermal_info[0] == 2u) {
+            const uint64_t freshNs = __atomic_load_n(&gLastSampleNs, __ATOMIC_ACQUIRE);
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            if (freshNs != 0ULL && nowNs >= freshNs && (nowNs - freshNs) < 100000000ULL) return;
+        }
+        if (++waited > 5u) return;
+        IOSleep(1);
+    }
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t prevNs = __atomic_load_n(&gLastSampleNs, __ATOMIC_ACQUIRE);
+    if (elden_thermal_info[0] == 2u && prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < 100000000ULL) {
+        __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);
+        return;
     }
     sampleTemperatures();
+    __atomic_store_n(&gLastSampleNs, nowNs, __ATOMIC_RELEASE);
     elden_thermal_info[0] = 2u;
     elden_thermal_info[1] = elden_thermal_info[1] + 1u;
     __atomic_store_n(&gBusy, 0u, __ATOMIC_RELEASE);

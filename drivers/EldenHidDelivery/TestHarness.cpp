@@ -30,7 +30,7 @@ static unsigned actionCalls;
 static bool driverReady=true;
 static std::vector<std::vector<uint8_t>> accepted;
 static std::vector<int> observed;
-static void IOSleep(unsigned milliseconds){assert(milliseconds==8);++sleeps;}
+static void IOSleep(unsigned milliseconds){assert(milliseconds==2);++sleeps;}
 static void native_hid_input_observed(unsigned event,int result){assert(event==6);observed.push_back(result);}
 static volatile uint32_t native_touch_seq,native_touch_count,native_touch_hid_reports;
 static volatile int native_touch_ids[12],native_touch_xs[12],native_touch_ys[12];
@@ -142,7 +142,7 @@ int main(){
     {
         NativeHidInput device;setup(device);driverReady=false;
         assert(elden_touch_hid_publish(&contact)==kIOReturnNotReady);
-        assert(sleeps==3 && actionCalls==4 && allocations==0 && device.lastSeq==0);
+        assert(sleeps==0 && actionCalls==1 && allocations==0 && device.lastSeq==0);
         driverReady=true;assert(elden_touch_hid_publish(&contact)==0 && accepted.size()==1);
         assert(elden_touch_hid_publish(&empty)==0);isLift(accepted.back());
     }

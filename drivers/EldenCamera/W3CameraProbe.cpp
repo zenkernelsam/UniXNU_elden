@@ -9,6 +9,10 @@
 #include "../EldenSmmu/SharedNative.h"
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#ifndef MINPRI_KERNEL
+#define MINPRI_KERNEL 80
+#endif
+extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 
@@ -217,7 +221,7 @@ extern "C" void elden_camera_w3_start(void) {
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     thread_t th = THREAD_NULL;
-    kern_return_t kr = kernel_thread_start(camera_w3_worker, nullptr, &th);
+    kern_return_t kr = kernel_thread_start_priority(camera_w3_worker, nullptr, MINPRI_KERNEL, &th);
     if (kr == KERN_SUCCESS && th) {
         thread_deallocate(th);
     } else {

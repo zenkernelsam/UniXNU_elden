@@ -63,18 +63,23 @@ uint64_t nowNs() {
 unsigned currentLevel(bool initial) {
     if (!initial && elden_tsens_sample) elden_tsens_sample();
     int32_t groups[ELDEN_THERMAL_GROUPS];
+    bool snapshotOk = true;
     if (&elden_thermal_seq != nullptr) {
-        /* R2-THM-03: Seqlock-consistent snapshot of all thermal groups. */
+        /* R2-THM-03 / C-14: Seqlock-consistent snapshot of all thermal groups. */
+        snapshotOk = false;
         for (unsigned attempt = 0; attempt < 8u; ++attempt) {
             const uint32_t s0 = __atomic_load_n(&elden_thermal_seq, __ATOMIC_ACQUIRE);
             if (s0 & 1u) continue;
             for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = elden_thermal_now[g];
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             const uint32_t s1 = __atomic_load_n(&elden_thermal_seq, __ATOMIC_ACQUIRE);
-            if (s0 == s1) break;
+            if (s0 == s1) { snapshotOk = true; break; }
         }
     } else {
         for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = elden_thermal_now[g];
+    }
+    if (!snapshotOk) {
+        for (unsigned g = 0; g < ELDEN_THERMAL_GROUPS; ++g) groups[g] = ELDEN_THERMAL_NONE;
     }
     elden_thermal_level_ext_input extIn = {};
     if (&elden_battery_stats[0] && (elden_battery_stats[0] == 2 || elden_battery_stats[0] == 4)) {

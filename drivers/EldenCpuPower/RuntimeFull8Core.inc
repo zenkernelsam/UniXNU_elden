@@ -859,10 +859,19 @@ static void governorFull8Worker(void) {
                                 &govTouchBurst, wakeAt, hz, seqAfter, activeContacts,
                                 govTouchBurstMs, 250u, &filteredTouch);
                             if (shouldBoost && canTouchWake && !__atomic_load_n(&governorStop, __ATOMIC_ACQUIRE)) {
+                                const uint64_t wakeMs = (wakeAt - started) / (hz / 1000ULL);
+                                const uint64_t wakeUs = wakeMs * 1000ULL;
+                                int32_t lastMax = govLastCpuMc[0];
+                                if (govLastCpuMc[1] > lastMax) lastMax = govLastCpuMc[1];
+                                if (govLastCpuMc[2] > lastMax) lastMax = govLastCpuMc[2];
+                                const uint64_t tsensMaxAgeUs = (lastMax >= 78000) ? 20000ULL : 60000ULL;
                                 uint32_t tcapEarly[2] = { govLastThermalCapKhz[0], govLastThermalCapKhz[1] };
-                                (void)governorThermalCap(tcapEarly, (wakeAt - started) / (hz / 1000ULL));
+                                if (!govLastTsensSampleUs || wakeUs < govLastTsensSampleUs ||
+                                    (wakeUs - govLastTsensSampleUs) >= tsensMaxAgeUs) {
+                                    (void)governorThermalCap(tcapEarly, wakeMs);
+                                }
                                 if ((govFcReady[0] || govFcReady[1]) && governorControl.fcSet) {
-                                    ScmiCl5Guard scmiGuard;
+                                    elden_cpufreq::ScmiGuardScope scmiGuard(&governorControl);
                                     for (unsigned d = 0u; d < 2u; ++d) {
                                         if (!govFcReady[d] || wakeAt < governorControl.nextSet[d]) continue;
                                         uint32_t tgt = governorControl.governor.domain[d].touch;
@@ -875,9 +884,18 @@ static void governorFull8Worker(void) {
                                             governorControl.fcSet(governorControl.fcCtx, d,
                                                                   governorControl.perf.domain[d].levels[tgt].value);
                                             governorControl.governor.domain[d].level = tgt;
+                                            governorControl.requested[d] = tgt;
+                                            governorControl.dirty[d] = true;
+                                            governorControl.sets++;
+                                            governorControl.fcSets++;
                                             governorControl.nextSet[d] = wakeAt +
                                                 ((uint64_t)governorControl.perf.domain[d].rateLimitUs * hz / 1000000ULL);
                                         }
+                                    }
+                                    governorControl.governor.touchSeen = filteredTouch;
+                                    const uint64_t until = wakeAt + cpufreq::ticks(hz, governorControl.governor.touchMs);
+                                    if (governorControl.governor.touchUntil < until) {
+                                        governorControl.governor.touchUntil = until;
                                     }
                                 }
                             }
@@ -908,7 +926,7 @@ static void governorFull8Worker(void) {
                 input.ready = governorFull8Ready(epoch);
                 input.stop = __atomic_load_n(&governorStop, __ATOMIC_ACQUIRE) || !sampled;
                 uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_ACQUIRE);
-                if (!(seq & 1)) {
+                if (!(seq & 1) && seq != touch) {
                     touch = seq;
                     const uint32_t activeContacts = (&native_touch_count != nullptr)
                         ? __atomic_load_n(&native_touch_count, __ATOMIC_ACQUIRE) : 1u;
