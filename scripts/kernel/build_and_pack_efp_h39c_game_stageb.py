@@ -56,12 +56,12 @@ CHAMPION_METAL_CDH = "45cc2a56e1dffe692626a8583848211812289151"
 
 FPDEC_BIN = EDL / "fpdec_y700-ios-arm64-r7"
 LAN_BIN = EDL / "elden-laninstalld-h39c-game-arm64"
-DYLIB_R29 = ST / "libunixnu_apple_auth_store-r29b-ios17-arm64-4k-diag.dylib"
+DYLIB_R29 = ST / "libunixnu_apple_auth_store-pr12-ios17-arm64-4k.dylib"
 STORE_R29 = ST / "libredwood26_store-r29-ios17-arm64-4k.dylib"
 ANISETTED_BIN = ST / "unixnu-anisetted-v016-ios17-arm64-4k"
 ANISETTED_PLIST = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/research/AppleAuthStore/anisetted/org.unixnu.anisetted.plist")
-SAPD_BIN = ST / "unixnu-sapd-s2-ios17-arm64-4k"
-SAPD_PLIST = ST / "org.unixnu.sapd.plist"
+SAPD_BIN = ST / "unixnu-sapd-pr8-ios17-arm64-4k"
+SAPD_PLIST = ST / "org.unixnu.sapd-pr8.plist"
 
 sys.path[:0] = [
     str(WT / "drivers/EldenGpu"),
@@ -1292,10 +1292,22 @@ def main() -> int:
     if mod_init_size(new_hid_o) != 0:
         raise RuntimeError(f"NativeHidInput.late.o unexpected mod_init={mod_init_size(new_hid_o)}")
     shutil.copy2(new_hid_o, disp_ar_dir / "NativeHidInput.late.o")
+    # G16.1-FP-04: Swap EldenDisplayGlue.o with verified gb6w77 copy (0 FP/SIMD, mod_init=0)
+    # so COM13 frame-hd reads live DPU Direct (stride 7680) / rot-ring instead of stale GOP vramBase.
+    live_glue_o = GB6W77_DIR / "EldenDisplayGlue.o"
+    if not live_glue_o.is_file():
+        raise RuntimeError(f"missing live DPU preview EldenDisplayGlue.o: {live_glue_o}")
+    assert_zero_fp_simd_obj(live_glue_o, "EldenDisplayGlue.gb6w77.o")
+    if mod_init_size(live_glue_o) != 0:
+        raise RuntimeError(f"EldenDisplayGlue.gb6w77.o unexpected mod_init={mod_init_size(live_glue_o)}")
+    glue_undef = subprocess.check_output([LLVM_NM, "-u", str(live_glue_o)], text=True)
+    if "_elden_dpu_copy_last_direct_rgb565" not in glue_undef or "_elden_dpu_last_rot_va" not in glue_undef:
+        raise RuntimeError("EldenDisplayGlue.gb6w77.o missing live DPU readback imports")
+    shutil.copy2(live_glue_o, disp_ar_dir / "EldenDisplayGlue.o")
     disp_members = sorted(p.name for p in disp_ar_dir.iterdir() if p.is_file() and not p.name.startswith("__.SYMDEF"))
     new_disp_ar = disp_ar_dir / "libNativeLegacyDisplay.late.a"
     run([LLVM_AR, "--format=darwin", "rcs", str(new_disp_ar), *disp_members], cwd=disp_ar_dir, env=env)
-    print(f"[PASS] libNativeLegacyDisplay.late.a rebuilt (NativeHidInput InRange+118x190mm+ScanTime+Pencil80B, 0 FP/SIMD)", flush=True)
+    print(f"[PASS] libNativeLegacyDisplay.late.a rebuilt (NativeHidInput + live DPU frame-hd EldenDisplayGlue.o, 0 FP/SIMD)", flush=True)
 
     # 5. Relink native.macho atop H39c link_cmd.json + H39b link.filelist
     lc = json.loads((H39C_DIR / "link_cmd.json").read_text(encoding="utf-8"))
@@ -1351,9 +1363,31 @@ def main() -> int:
         raise RuntimeError(f"expected exactly 1 libNativeLegacyDisplay.late.a swap, got {disp_swapped}")
     src_fl = (H39B_DIR / "link.filelist").read_text(encoding="utf-8").splitlines()
     out_fl = []
-    replaced = {"264": 0, "564": 0, "594": 0, "584": 0}
+    obj_mac_base = WORK / "obj/mac_base_c321.o"
+    replaced = {"264": 0, "564": 0, "594": 0, "584": 0, "mac_base": 0}
     for ln in src_fl:
         if not ln.strip():
+            continue
+        if ln.endswith("/mac_base.o"):
+            run([
+                LLVM_OBJCOPY,
+                "--redefine-sym",
+                "_elden_compat_apply_amfi_dyld_flags=_elden_compat_apply_amfi_dyld_flags_c321",
+                ln,
+                str(obj_mac_base),
+            ], cwd=WORK, env=env)
+            # Fix static MAC policy loop in ___mac_syscall: AMFI is a static policy,
+            # and mac_base.o branched directly to return (+0x1dc, 0x14000077) bypassing
+            # the AMFI-90 ELDEN_P_LCOMPAT hook at +0xa8 (0x1400002a).
+            mb_bytes = bytearray(obj_mac_base.read_bytes())
+            pat_old = struct.pack("<III", 0xd63f0120, 0xaa0003f6, 0x14000077)
+            pat_new = struct.pack("<III", 0xd63f0120, 0xaa0003f6, 0x1400002a)
+            if mb_bytes.count(pat_old) != 1:
+                raise RuntimeError(f"expected 1 static-policy bypass branch in mac_base_c321.o, found {mb_bytes.count(pat_old)}")
+            mb_off = mb_bytes.index(pat_old)
+            mb_bytes[mb_off:mb_off + len(pat_old)] = pat_new
+            obj_mac_base.write_bytes(bytes(mb_bytes))
+            out_fl.append(str(obj_mac_base)); replaced["mac_base"] += 1
             continue
         if ln.endswith("/264-attempt1.o"):
             out_fl.append(str(obj_264)); replaced["264"] += 1
@@ -1365,7 +1399,7 @@ def main() -> int:
             out_fl.append(str(obj_ke)); replaced["584"] += 1
         else:
             out_fl.append(ln)
-    if replaced != {"264": 1, "564": 1, "594": 1, "584": 1}:
+    if replaced != {"264": 1, "564": 1, "594": 1, "584": 1, "mac_base": 1}:
         raise RuntimeError(f"unexpected filelist replacement counts: {replaced}")
     out_fl.append(str(obj_efp))
     out_fl.append(str(obj_c321))

@@ -167,6 +167,8 @@ const char *elden_compat_library_for_path(const char *path,
                                             location_disabled, appleid_disabled, false);
 }
 
+extern int printf(const char *, ...);
+
 bool elden_compat_apply_amfi_dyld_flags(uint32_t p_lflag,
                                         const char *policy,
                                         int call,
@@ -181,7 +183,14 @@ bool elden_compat_apply_amfi_dyld_flags(uint32_t p_lflag,
     if (call != ELDEN_AMFI_DYLD_CALL_21H461 || !cstr_eq(policy, "AMFI")) {
         return false;
     }
+    uint64_t before = *inout_flags;
     *inout_flags |= ELDEN_AMFI_DYLD_FLAGS_21H461;
+    static int s_amfi90_log_count = 0;
+    int n = __atomic_fetch_add(&s_amfi90_log_count, 1, __ATOMIC_RELAXED);
+    if (n < 25) {
+        printf("ELDEN_AMFI90_HIT n=%d lflag=0x%x before=0x%llx after=0x%llx\n",
+               n, p_lflag, (unsigned long long)before, (unsigned long long)*inout_flags);
+    }
     return true;
 }
 

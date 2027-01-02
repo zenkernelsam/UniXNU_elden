@@ -70,6 +70,35 @@ static void append_fmt(char *out, size_t cap, size_t *pos, const char *fmt, ...)
     *pos += ((size_t)n > avail) ? avail : (size_t)n;
 }
 
+static pthread_mutex_t g_store_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_store_log_ring[65536];
+static size_t g_store_log_len = 0;
+
+static const char *const kStoreLogRedactTokens[] = {
+    "passwordToken", "X-Apple-GS-Token", "X-Token",
+    "Cookie", "Set-Cookie", "Authorization",
+    "dsid", "X-Dsid", "pwd",
+};
+
+static void store_log_ring_append_bytes(const char *s, size_t n) {
+    if (!s || n == 0) return;
+    if (n > sizeof(g_store_log_ring)) {
+        s += (n - sizeof(g_store_log_ring));
+        n = sizeof(g_store_log_ring);
+    }
+    if (g_store_log_len + n > sizeof(g_store_log_ring)) {
+        size_t drop = (g_store_log_len + n) - sizeof(g_store_log_ring);
+        if (drop >= g_store_log_len) {
+            g_store_log_len = 0;
+        } else {
+            memmove(g_store_log_ring, g_store_log_ring + drop, g_store_log_len - drop);
+            g_store_log_len -= drop;
+        }
+    }
+    memcpy(g_store_log_ring + g_store_log_len, s, n);
+    g_store_log_len += n;
+}
+
 #define APPS_ROOT "/private/var/containers/Bundle/Application"
 #define LEGACY_APPS_ROOT "/private/var/elden/Apps"
 #define USER_CRED_PATH "/private/var/db/elden-user.cred"
@@ -2143,6 +2172,264 @@ static void handle_client(int cfd) {
             r_pl, r_adi, spawn_rc, (int)spawn_pid,
             ani_err, ani_esc, log_esc);
         send_http_json(cfd, 200, "OK", resp);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/proc-env") == 0 && strcmp(method, "GET") == 0) {
+        int pid = 0;
+        const char *pp = strstr(query, "pid=");
+        if (pp) pid = atoi(pp + 4);
+        char out[8192];
+        size_t opos = 0;
+        struct stat st_dis;
+        int r_dis = stat("/private/var/db/unixnu-auth/disable_auth_compat", &st_dis);
+        append_fmt(out, sizeof(out), &opos, "disable_sentinel=%d\n", r_dis);
+        if (strstr(query, "dltest=1") != NULL) {
+            (void)dlerror();
+            void *h = dlopen("/usr/lib/libunixnu_apple_auth_store.dylib", RTLD_LAZY);
+            if (h != NULL) {
+                append_fmt(out, sizeof(out), &opos, "dlopen=OK\n");
+            } else {
+                const char *e = dlerror();
+                append_fmt(out, sizeof(out), &opos, "dlopen=FAIL err=%s\n", e ? e : "(null)");
+            }
+        }
+        if (pid > 0) {
+            int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+            size_t sz = 0;
+            if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz == 0 || sz > 65536) {
+                append_fmt(out, sizeof(out), &opos, "sysctl size err=%d sz=%zu\n", errno, sz);
+            } else {
+                char *buf = (char *)malloc(sz);
+                if (!buf) {
+                    append_fmt(out, sizeof(out), &opos, "oom\n");
+                } else if (sysctl(mib, 3, buf, &sz, NULL, 0) != 0) {
+                    append_fmt(out, sizeof(out), &opos, "sysctl read err=%d\n", errno);
+                    free(buf);
+                } else {
+                    int argc = 0;
+                    if (sz >= sizeof(int)) memcpy(&argc, buf, sizeof(int));
+                    size_t off = sizeof(int);
+                    append_fmt(out, sizeof(out), &opos, "pid=%d argc=%d sz=%zu\n", pid, argc, sz);
+                    while (off < sz && buf[off] != '\0') off++;
+                    if (off > sizeof(int)) append_fmt(out, sizeof(out), &opos, "exec=%.*s\n", (int)(off - sizeof(int)), buf + sizeof(int));
+                    while (off < sz && buf[off] == '\0') off++;
+                    for (int a = 0; a < argc && off < sz; a++) {
+                        while (off < sz && buf[off] != '\0') off++;
+                        while (off < sz && buf[off] == '\0') off++;
+                    }
+                    while (off < sz && opos + 128 < sizeof(out)) {
+                        if (buf[off] == '\0') { off++; continue; }
+                        const char *kv = buf + off;
+                        size_t klen = strnlen(kv, sz - off);
+                        if (strncmp(kv, "DYLD_", 5) == 0 || strncmp(kv, "TMPDIR=", 7) == 0 ||
+                            strncmp(kv, "HOME=", 5) == 0 || strncmp(kv, "CFFIXED_", 8) == 0 ||
+                            strncmp(kv, "RW_", 3) == 0 || strncmp(kv, "UNIXNU_", 7) == 0 ||
+                            strncmp(kv, "XPC_", 4) == 0) {
+                            append_fmt(out, sizeof(out), &opos, "ENV: %.*s\n", (int)klen, kv);
+                        }
+                        off += klen + 1;
+                    }
+                    free(buf);
+                }
+            }
+            if (strstr(query, "regions=1") != NULL) {
+                typedef int (*fn_ppi_t)(int, int, uint64_t, void *, int);
+                fn_ppi_t ppi = (fn_ppi_t)dlsym(RTLD_DEFAULT, "proc_pidinfo");
+                if (!ppi) {
+                    append_fmt(out, sizeof(out), &opos, "regions: no proc_pidinfo\n");
+                } else {
+                    unsigned char rbuf[1272];
+                    uint64_t addr = 0;
+                    int rcnt = 0, hits = 0, lib_shown = 0;
+                    for (int iter = 0; iter < 1024 && opos + 256 < sizeof(out); iter++) {
+                        memset(rbuf, 0, sizeof(rbuf));
+                        int rn = ppi(pid, 8 /* PROC_PIDREGIONPATHINFO */, addr, rbuf, (int)sizeof(rbuf));
+                        if (rn <= 0) break;
+                        uint64_t raddr = 0, rsize = 0;
+                        memcpy(&raddr, rbuf + 80, sizeof(raddr));
+                        memcpy(&rsize, rbuf + 88, sizeof(rsize));
+                        const char *rpath = (const char *)(rbuf + 248);
+                        rbuf[sizeof(rbuf) - 1] = '\0';
+                        rcnt++;
+                        if (rpath[0] == '/' && (strstr(rpath, "unixnu") || strstr(rpath, "Elden") || strstr(rpath, "auth_store"))) {
+                            append_fmt(out, sizeof(out), &opos, "MAP_HIT: 0x%llx %s\n", (unsigned long long)raddr, rpath);
+                            hits++;
+                        } else if (rpath[0] == '/' && lib_shown < 5 && strstr(rpath, "/usr/lib/")) {
+                            append_fmt(out, sizeof(out), &opos, "MAP_LIB: 0x%llx %s\n", (unsigned long long)raddr, rpath);
+                            lib_shown++;
+                        }
+                        if (rsize == 0 || raddr + rsize <= addr) break;
+                        addr = raddr + rsize;
+                    }
+                    append_fmt(out, sizeof(out), &opos, "regions_scanned=%d map_hits=%d\n", rcnt, hits);
+                }
+            }
+        }
+        char hdr_out[256];
+        int hlen = snprintf(hdr_out, sizeof(hdr_out),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", opos);
+        if (hlen > 0) (void)write_all(cfd, hdr_out, (size_t)hlen);
+        (void)write_all(cfd, out, opos);
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/store-log-ingest") == 0 && strcmp(method, "POST") == 0) {
+        size_t blen = (content_len > 0) ? (size_t)content_len : 0;
+        if (blen > 4096) blen = 4096;
+        char body[4097];
+        if (blen > 0 && read_exact(cfd, (uint8_t *)body, blen) != 0) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"read body failed\"}\n");
+            close(cfd);
+            return;
+        }
+        body[blen] = '\0';
+        pthread_mutex_lock(&g_store_log_mu);
+        char *p = body;
+        while (*p) {
+            char *nl = strchr(p, '\n');
+            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+            char saved = p[llen];
+            p[llen] = '\0';
+            int redact = 0;
+            for (size_t k = 0; k < sizeof(kStoreLogRedactTokens) / sizeof(kStoreLogRedactTokens[0]); k++) {
+                if (strcasestr(p, kStoreLogRedactTokens[k]) != NULL) { redact = 1; break; }
+            }
+            if (redact) {
+                store_log_ring_append_bytes("[REDACTED]\n", 11);
+            } else {
+                store_log_ring_append_bytes(p, llen);
+                store_log_ring_append_bytes("\n", 1);
+            }
+            p[llen] = saved;
+            if (!nl) break;
+            p = nl + 1;
+        }
+        pthread_mutex_unlock(&g_store_log_mu);
+        send_http_json(cfd, 200, "OK", "{\"ok\":true}\n");
+        close(cfd);
+        return;
+    }
+
+    if (strcmp(target, "/store-log") == 0 && strcmp(method, "GET") == 0) {
+        static const unsigned char g_laninstalld_apfs_pad[40960] __attribute__((used)) = { 1, 2, 3, 4 };
+        const size_t kOutCap = 98304;
+        char *out = (char *)malloc(kOutCap);
+        if (!out) {
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        size_t opos = 0;
+        pthread_mutex_lock(&g_store_log_mu);
+        if (g_store_log_len > 0) {
+            append_fmt(out, kOutCap, &opos, "=== RING (%zu B) ===\n", g_store_log_len);
+            size_t cpy = g_store_log_len;
+            if (opos + cpy >= kOutCap) cpy = kOutCap - opos - 1;
+            memcpy(out + opos, g_store_log_ring, cpy);
+            opos += cpy;
+            out[opos] = '\0';
+        }
+        pthread_mutex_unlock(&g_store_log_mu);
+        static const char *const kFixedFiles[] = {
+            "/private/var/tmp/unixnu_store.log",
+            "/tmp/unixnu_store.log",
+            "/private/var/tmp/store_console.log",
+            "/private/var/mobile/Library/Caches/com.apple.appstored/unixnu_store.log",
+            "/private/var/mobile/tmp/unixnu_store.log",
+        };
+        for (size_t fi = 0; fi < sizeof(kFixedFiles) / sizeof(kFixedFiles[0]) && opos + 256 < kOutCap; fi++) {
+            const char *full = kFixedFiles[fi];
+            int fd = open(full, O_RDONLY | O_NOFOLLOW);
+            if (fd >= 0) {
+                if (fd < 0) continue;
+                struct stat st;
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    char raw[8193];
+                    off_t off = st.st_size > 8192 ? st.st_size - 8192 : 0;
+                    if (off > 0) (void)lseek(fd, off, SEEK_SET);
+                    ssize_t r = read(fd, raw, 8192);
+                    if (r > 0) {
+                        raw[r] = '\0';
+                        append_fmt(out, kOutCap, &opos, "=== %s (%lld B) ===\n", full, (long long)st.st_size);
+                        char *p = raw;
+                        while (*p && opos + 64 < kOutCap) {
+                            char *nl = strchr(p, '\n');
+                            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+                            char sv = p[llen]; p[llen] = '\0';
+                            int red = 0;
+                            for (size_t k = 0; k < sizeof(kStoreLogRedactTokens)/sizeof(kStoreLogRedactTokens[0]); k++) {
+                                if (strcasestr(p, kStoreLogRedactTokens[k]) != NULL) { red = 1; break; }
+                            }
+                            append_fmt(out, kOutCap, &opos, "%s\n", red ? "[REDACTED]" : p);
+                            p[llen] = sv;
+                            if (!nl) break;
+                            p = nl + 1;
+                        }
+                    }
+                }
+                close(fd);
+            }
+        }
+        static const char *const kScanRoots[] = {
+            "/private/var/mobile/Containers/Data/InternalDaemon",
+            "/private/var/mobile/Containers/Data/Application",
+            "/private/var/mobile/Containers/Data/PluginKitPlugin",
+            "/private/var/containers/Data/System",
+            "/private/var/containers/Data/InternalDaemon",
+            "/private/var/containers/Data/Application",
+        };
+        for (size_t ri = 0; ri < sizeof(kScanRoots) / sizeof(kScanRoots[0]); ri++) {
+            DIR *d = opendir(kScanRoots[ri]);
+            if (!d) continue;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && opos + 256 < kOutCap) {
+                if (de->d_name[0] == '.') continue;
+                char full[512];
+                snprintf(full, sizeof(full), "%s/%s/tmp/unixnu_store.log", kScanRoots[ri], de->d_name);
+                int fd = open(full, O_RDONLY | O_NOFOLLOW);
+                if (fd < 0) continue;
+                struct stat st;
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                    char raw[8193];
+                    off_t off = st.st_size > 8192 ? st.st_size - 8192 : 0;
+                    if (off > 0) (void)lseek(fd, off, SEEK_SET);
+                    ssize_t r = read(fd, raw, 8192);
+                    if (r > 0) {
+                        raw[r] = '\0';
+                        append_fmt(out, kOutCap, &opos, "=== %s (%lld B) ===\n", full, (long long)st.st_size);
+                        char *p = raw;
+                        while (*p && opos + 64 < kOutCap) {
+                            char *nl = strchr(p, '\n');
+                            size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+                            char sv = p[llen]; p[llen] = '\0';
+                            int red = 0;
+                            for (size_t k = 0; k < sizeof(kStoreLogRedactTokens)/sizeof(kStoreLogRedactTokens[0]); k++) {
+                                if (strcasestr(p, kStoreLogRedactTokens[k]) != NULL) { red = 1; break; }
+                            }
+                            append_fmt(out, kOutCap, &opos, "%s\n", red ? "[REDACTED]" : p);
+                            p[llen] = sv;
+                            if (!nl) break;
+                            p = nl + 1;
+                        }
+                    }
+                }
+                close(fd);
+            }
+            closedir(d);
+        }
+        if (opos == 0) append_fmt(out, kOutCap, &opos, "[empty]\n");
+
+        char hdr_out[256];
+        int hlen = snprintf(hdr_out, sizeof(hdr_out),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", opos);
+        if (hlen > 0) (void)write_all(cfd, hdr_out, (size_t)hlen);
+        (void)write_all(cfd, out, opos);
+        free(out);
         close(cfd);
         return;
     }
