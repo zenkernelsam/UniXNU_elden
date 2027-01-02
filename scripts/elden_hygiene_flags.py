@@ -8,8 +8,17 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import sys
 from pathlib import Path
 from typing import Iterable, List, Tuple
+
+if sys.flags.optimize:
+    raise SystemExit("elden_hygiene_flags.py must not run under Python -O/--optimize")
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1] / "tools")
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from ci_kernel_check import FORBIDDEN_BOOT_ARGS  # noqa: E402
 
 # 25 verified kernel-only (PE_parse_boot_argn) board-static tokens migrated to
 # PE_builtin_boot_args[] in patches/xnu/EldenWatchdogPolicy.inc.
@@ -83,15 +92,37 @@ def prune_builtin_boot_args(tokens: Iterable[str]) -> List[str]:
     kept = [t for t in tokens if t not in builtin_exact]
     kept_set = set(kept)
     for must in MANDATORY_EXTERNAL_BOOT_ARGS:
-        assert must in kept_set, f"Mandatory redline boot-arg missing after A9 prune: {must}"
-    assert "elden-audio=1" not in kept_set, "Forbidden elden-audio=1 in boot-args"
-    assert not any(t.startswith("elden-l3-llcc") for t in kept), "Forbidden elden-l3-llcc* in boot-args"
-    for t in kept:
-        if t.startswith("debug="):
-            dv = int(t.split("=", 1)[1], 0)
-            assert (dv & 0x200) == 0, f"Forbidden 0x200 bit in {t}"
+        if must not in kept_set:
+            raise RuntimeError(f"Mandatory redline boot-arg missing after A9 prune: {must}")
+    # Ordered token checks matching tools/ci_kernel_check.py (last occurrence wins).
+    for tok in kept:
+        key, sep, val = tok.partition("=")
+        for ftok in FORBIDDEN_BOOT_ARGS:
+            if "=" in ftok:
+                if tok == ftok:
+                    raise RuntimeError(f"Forbidden boot-arg token present: {tok}")
+            elif key == ftok:
+                raise RuntimeError(f"Forbidden boot-arg key present: {tok}")
+        if key == "efcc":
+            if not sep:
+                raise RuntimeError(f"Invalid efcc boot-arg token: {tok}")
+            try:
+                ev = int(val, 0)
+            except ValueError as exc:
+                raise RuntimeError(f"Non-integer efcc boot-arg token: {tok}") from exc
+            if ev != 0:
+                raise RuntimeError(f"Forbidden nonzero efcc boot-arg token: {tok}")
+        if tok == "elden-audio=1":
+            raise RuntimeError("Forbidden elden-audio=1 in boot-args")
+        if tok.startswith("elden-l3-llcc"):
+            raise RuntimeError(f"Forbidden elden-l3-llcc* in boot-args: {tok}")
+        if key == "debug" and sep:
+            dv = int(val, 0)
+            if (dv & 0x200) != 0:
+                raise RuntimeError(f"Forbidden 0x200 bit in {tok}")
     joined = " ".join(kept).replace("@SESSION@", "0" * 16)
-    assert len(joined.encode("ascii")) <= 1023, f"boot-args exceeds 1023 B: {len(joined)}"
+    if len(joined.encode("ascii")) > 1023:
+        raise RuntimeError(f"boot-args exceeds 1023 B: {len(joined)}")
     return kept
 
 
@@ -105,5 +136,6 @@ def sync_watchdog_policy_to_xnu(worktree: Path | str, xnu_bsd_kern_dir: Path | s
     if not dst.exists() or hashlib.sha256(dst.read_bytes()).hexdigest() != expected_sha:
         shutil.copyfile(src, dst)
     actual_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
-    assert actual_sha == expected_sha, f"EldenWatchdogPolicy.inc sync mismatch: {actual_sha} != {expected_sha}"
+    if actual_sha != expected_sha:
+        raise RuntimeError(f"EldenWatchdogPolicy.inc sync mismatch: {actual_sha} != {expected_sha}")
     return actual_sha, len(src_bytes)

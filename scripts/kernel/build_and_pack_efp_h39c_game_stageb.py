@@ -21,6 +21,9 @@ import sys
 import zlib
 from pathlib import Path
 
+if sys.flags.optimize:
+    raise SystemExit("build_and_pack_efp_h39c_game_stageb.py must not run under Python -O/--optimize")
+
 WT = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/worktrees/y700-fairplay-pager-spike")
 EDL = Path("/mnt/d/Desktop/Git/Patch/Y700-Elden/edl_work/efp-b1-20261219")
 ST = EDL / "stage-b-appleauthstore"
@@ -95,7 +98,7 @@ def mod_init_size(obj_path: Path) -> int:
             for _ in range(nsects):
                 sectname = b[soff : soff + 16].split(b"\0", 1)[0]
                 size = struct.unpack_from("<Q", b, soff + 40)[0]
-                if segname == b"__DATA_CONST" and sectname == b"__mod_init_func":
+                if segname in (b"__DATA", b"__DATA_CONST") and sectname == b"__mod_init_func":
                     total += size
                 soff += 80
         off += cmdsize
@@ -108,7 +111,10 @@ def assert_zero_fp_simd_obj(obj_path: Path, label: str) -> None:
         objdump = "llvm-objdump"
     res = subprocess.run([objdump, "-d", str(obj_path)], capture_output=True, text=True, check=True)
     bad = []
-    fp_re = re.compile(r"\b([vqdsb]\d+\b|fmov|fadd|fsub|fmul|fdiv|scvtf|ucvtf|fcvtz|ldp\s+q|stp\s+q|ldr\s+q|str\s+q)", re.I)
+    fp_re = re.compile(
+        r"\b(?:[bhsdqv]\d+|fmadd|fmsub|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf|fcvtz|ld1|st1|dup|eor\s+v|and\s+v|orr\s+v)\b",
+        re.I,
+    )
     for ln in res.stdout.splitlines():
         m = re.match(r"^\s*[0-9a-f]+:\s+[0-9a-f ]+\s+(\S.*)$", ln)
         if not m:
@@ -746,7 +752,7 @@ def main() -> int:
     pcie_cmd[pcie_cmd.index("-ivfsoverlay") + 1] = str(pcie_ov_path)
     pcie_cmd[pcie_cmd.index("-o") + 1] = str(new_nat_obj)
     ins_pcie = pcie_cmd.index("-cc1") + 1
-    pcie_cmd = pcie_cmd[:ins_pcie] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8"] + pcie_cmd[ins_pcie:]
+    pcie_cmd = pcie_cmd[:ins_pcie] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float"] + pcie_cmd[ins_pcie:]
     run(pcie_cmd, cwd=CLEAN_BT_BASE / "units/working/WcnPowerNative", env=env)
     assert_zero_fp_simd_obj(new_nat_obj, "Native.o(rebuilt)")
     if mod_init_size(new_nat_obj) != 0:
@@ -794,7 +800,7 @@ def main() -> int:
     wcn_cmd[wcn_cmd.index("-ivfsoverlay") + 1] = str(wcn_ov_path)
     wcn_cmd[wcn_cmd.index("-o") + 1] = str(new_wcn_obj)
     ins_wcn = wcn_cmd.index("-cc1") + 1
-    wcn_cmd = wcn_cmd[:ins_wcn] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8"] + wcn_cmd[ins_wcn:]
+    wcn_cmd = wcn_cmd[:ins_wcn] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float"] + wcn_cmd[ins_wcn:]
     run(wcn_cmd, cwd=CLEAN_BT_BASE / "units/working/WcnPowerNative", env=env)
     assert_zero_fp_simd_obj(new_wcn_obj, "WcnPowerNative.o(rebuilt)")
     if mod_init_size(new_wcn_obj) != 0:
@@ -870,7 +876,7 @@ def main() -> int:
     raw_n17 = net_out / "EldenWifiNet17.o"
     ncmd[ncmd.index("-o") + 1] = str(raw_n17)
     ins_n = ncmd.index("-cc1") + 1
-    ncmd = ncmd[:ins_n] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8"] + ncmd[ins_n:]
+    ncmd = ncmd[:ins_n] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float"] + ncmd[ins_n:]
     run(ncmd, cwd=CLEAN_BT_BASE / "units/working/WcnPowerNative", env=env)
     listed = subprocess.check_output([LLVM_NM, str(raw_n17)], text=True)
     inits = re.findall(r"\b[ts] (__GLOBAL__sub_I_[^\s]+)$", listed, re.M)
@@ -1009,7 +1015,7 @@ def main() -> int:
     ]
     gcmd = gcmd[:ins_g] + gpu_inc + gcmd[ins_g:]
     ins_o = gcmd.index("-o")
-    gcmd = gcmd[:ins_o] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8"] + gcmd[ins_o:]
+    gcmd = gcmd[:ins_o] + ["-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float"] + gcmd[ins_o:]
     run(gcmd, cwd=gpu_cwd, env=env)
     assert_zero_fp_simd_obj(new_gpu_rt_o, "EldenGpuRuntime.o(v4)")
     old_gpu_rt_o = H39B_DIR / "EldenGpuRuntime.o"
@@ -1170,7 +1176,7 @@ def main() -> int:
         "-I", str(WT / "drivers/EldenUsbXdci"),
         "-I", str(WT / "drivers"),
         "-I", str(WT / "package"),
-        "-target-feature", "-neon", "-target-feature", "-fp-armv8",
+        "-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float",
         "-fwarn-stack-size=512",
     ] + ucmd[ins_u:]
     ufs_cwd = CLEAN_BT_BASE / "units/working/ShengUfs"
@@ -1278,7 +1284,7 @@ def main() -> int:
     hcmd[hcmd.index("-o") + 1] = str(raw_hid_o)
     hcmd = [a for a in hcmd if a not in ("-vectorize-loops", "-vectorize-slp")]
     ins_h = hcmd.index("-cc1") + 1
-    hcmd = hcmd[:ins_h] + [*macro_prefix, "-target-feature", "-neon", "-target-feature", "-fp-armv8"] + hcmd[ins_h:]
+    hcmd = hcmd[:ins_h] + [*macro_prefix, "-target-feature", "-neon", "-target-feature", "-fp-armv8", "-no-implicit-float"] + hcmd[ins_h:]
     run(hcmd, cwd=gpu_cwd, env=env)
     run([
         LLVM_OBJCOPY, "--remove-section=__DATA,__mod_init_func",
@@ -1437,7 +1443,9 @@ def main() -> int:
         "--output", str(k_macho),
     ]
     roots = list(plan["roots"])
-    assert len(roots) == 31, f"expected 31 prelink roots (plan.json), got {len(roots)}"
+    # plan.json lists 31 roots = 30 original executable components + 1 codeless com.apple.iokit.IOHIDEventDriver.
+    if len(roots) != 31 or "com.apple.iokit.IOHIDEventDriver" not in roots:
+        raise RuntimeError(f"expected 31 prelink roots (30 exec + IOHIDEventDriver), got {len(roots)}")
     for n in roots:
         pre += ["--root", n]
     for n in plan.get("early-security-initializers", plan.get("early_security_initializers", [])):
@@ -1451,7 +1459,7 @@ def main() -> int:
         "--output", str(entry_dir),
     ], cwd=WORK, env=env)
     ek_b = (entry_dir / "kernel.macho").read_bytes()
-    print(f"[PASS] entry/kernel.macho ({len(ek_b)} B, Prelink 30/30)", flush=True)
+    print(f"[PASS] entry/kernel.macho ({len(ek_b)} B, Prelink 30/30 + IOHIDEventDriver)", flush=True)
 
     # 7. Package atop boot-signed-h39c-110g-165hz-full.img
     raw = H39C_IMG.read_bytes()
@@ -1626,6 +1634,15 @@ def main() -> int:
     chk = check_image(OUT_IMG, "boot_a")
     if dict(chk.props) != stock_meta["props"]:
         raise RuntimeError("AVB props differ from stock")
+    ci_objdump = "/root/llvm-20/bin/llvm-objdump"
+    if not Path(ci_objdump).exists():
+        ci_objdump = "llvm-objdump"
+    run([
+        sys.executable, str(WT / "tools/ci_kernel_check.py"),
+        "--macho", str(native), "--expect-mod-init", "824",
+        "--boot-img", str(OUT_IMG), "--max-boot-args", "1023",
+        "--require-avb", "--llvm-objdump", ci_objdump,
+    ], cwd=WORK, env=env)
 
     manifest = {
         "image": str(OUT_IMG),
