@@ -823,6 +823,22 @@ def build_all() -> None:
     _sd_t = _sd_p.read_text('utf-8')
     _sd_t = rep_once(
         _sd_t,
+        'extern "C" int elden_rtc_stop_for_reboot(void);',
+        'extern "C" int elden_rtc_stop_for_reboot(void);\n'
+        'extern "C" int elden_video_stop_for_reboot(void) __attribute__((weak_import));\n'
+        'extern "C" int elden_audio_stop_for_reboot(void) __attribute__((weak_import));',
+        'EldenSdamRecovery.inc weak video/audio stop decls',
+    )
+    _sd_t = rep_once(
+        _sd_t,
+        '  (void)elden_camera_stop_for_reboot();\n',
+        '  if(elden_video_stop_for_reboot){(void)elden_video_stop_for_reboot();}\n'
+        '  if(elden_audio_stop_for_reboot){(void)elden_audio_stop_for_reboot();}\n'
+        '  (void)elden_camera_stop_for_reboot();\n',
+        'EldenSdamRecovery.inc call weak video/audio stop hooks',
+    )
+    _sd_t = rep_once(
+        _sd_t,
         '  int derr=eldenUnmountMountPath("/private/var","apfs",true);',
         '  (void)eldenUnmountMountPath("/usr/lib","bindfs",true);\n'
         '  int derr=eldenUnmountMountPath("/private/var","apfs",true);',
@@ -2414,8 +2430,33 @@ def build_all() -> None:
     shim_b = decomp_v4d[:0x1000]
     uefi_b = decomp_v4d[0x1000:fat_off]
 
-    # Verify StageB FairPlay assets + XR10 Metal bundle inside v4d gpuaddon
+    # Verify StageB FairPlay assets + XR10 (or swapped W1-D) Metal bundle inside v4d gpuaddon
     gpu_list = parse_gpuaddon_ngpuadd2(gpu_v4d)
+    metal_swap_bin = OUT_WIN / 'NativeAdrenoMetalV2-g162-w1d-arm64'
+    metal_swap_cdh_p = OUT_WIN / 'NativeAdrenoMetalV2-g162-w1d-arm64.cdhash'
+    metal_swap_cdh_hex = ''
+    metal_swap_sha_hex = ''
+    if metal_swap_bin.is_file() and metal_swap_cdh_p.is_file():
+        metal_swap_cdh_hex = metal_swap_cdh_p.read_text('utf-8').strip().lower()
+        _require(re.fullmatch(r'[0-9a-f]{40}', metal_swap_cdh_hex) is not None, f'bad metal cdhash: {metal_swap_cdh_hex!r}')
+        m_bytes = metal_swap_bin.read_bytes()
+        for mtok in (b'1425-c123-lmwld', b'-sccpfull1', b'rpso boimp ok'):
+            _require(mtok in m_bytes, f'swapped Metal bundle missing required marker {mtok!r}')
+        metal_swap_sha_hex = hashlib.sha256(m_bytes).hexdigest()
+        m_packed = zlib.compress(m_bytes, level=9)
+        m_swapped = 0
+        new_gpu_list = []
+        for rel, mode, rs, packed in gpu_list:
+            if rel == 'addons/NativeAdrenoMetalV2.bundle/NativeAdrenoMetalV2':
+                new_gpu_list.append((rel, mode, len(m_bytes), m_packed))
+                m_swapped += 1
+            else:
+                new_gpu_list.append((rel, mode, rs, packed))
+        _require(m_swapped == 1, f'expected 1 NativeAdrenoMetalV2 in gpuaddon, got {m_swapped}')
+        gpu_v4d = build_gpuaddon_ngpuadd2(new_gpu_list)
+        gpu_list = new_gpu_list
+        tc_v4d = patch_trustcache_add(tc_v4d, [bytes.fromhex(metal_swap_cdh_hex)])
+        print(f'[PASS] 13a-metal. NativeAdrenoMetalV2 -> {len(m_bytes)} B sha256={metal_swap_sha_hex[:16]}... CDHash={metal_swap_cdh_hex} (trustcache updated)', flush=True)
     if lan_swap_cdh_hex:
         lan_bytes = lan_swap_bin.read_bytes()
         _require(b'/kthreads' in lan_bytes and b'buffered_bytes=0' in lan_bytes, 'swapped laninstalld missing /kthreads or bare /gpu-diag fix')
@@ -2445,8 +2486,9 @@ def build_all() -> None:
     ):
         _require(req_rel in gpu_entries, f'v4d gpuaddon missing StageB asset: {req_rel}')
     v4d_metal_sha = hashlib.sha256(zlib.decompress(gpu_entries['addons/NativeAdrenoMetalV2.bundle/NativeAdrenoMetalV2'][1])).hexdigest()
-    _require(v4d_metal_sha == EXPECTED_METAL_SHA, f'v4d Metal XR10 SHA mismatch: {v4d_metal_sha}')
-    print(f'[PASS] 13a. StageB v4d gpuaddon verified ({len(gpu_entries)} entries, Metal XR10 SHA OK)', flush=True)
+    expected_m_sha = metal_swap_sha_hex if metal_swap_sha_hex else EXPECTED_METAL_SHA
+    _require(v4d_metal_sha == expected_m_sha, f'Metal SHA mismatch: {v4d_metal_sha} != {expected_m_sha}')
+    print(f'[PASS] 13a. StageB v4d gpuaddon verified ({len(gpu_entries)} entries, Metal SHA={v4d_metal_sha[:16]}... OK)', flush=True)
 
     base_toml = fat_v4d.read('EFI/UniXNU/unixnu.toml').decode('utf-8')
     base_tpl = re.sub(r'elden-debug-session=[0-9a-f]{16}', 'elden-debug-session=@SESSION@', base_toml)
@@ -2542,6 +2584,35 @@ def build_all() -> None:
     images = [
         make_img('boot-signed-g162ab-stageb-110g-120hz-full.img', args_stageb_p0, tc_v4d, gpu_v4d, max_args=1023),
     ]
+    # Also build matching 120hz-pixreg-bench image using h39c-pixreg's adrenoprobed (198688 B) + same Metal bundle
+    pixreg_ref_img = EDL_WORK / 'stage7-fullstack-h39c-110g/boot-signed-h39c-110g-120hz-pixreg-bench.img'
+    if pixreg_ref_img.is_file():
+        _, _, _, fat_pr = extract_fat(pixreg_ref_img)
+        pr_entries = parse_gpuaddon_ngpuadd2(fat_pr.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon'))
+        pr_probe = next((e for e in pr_entries if e[0] == 'bin/adrenoprobed'), None)
+        _require(pr_probe is not None and pr_probe[2] == 198688, f'unexpected pixreg adrenoprobed in {pixreg_ref_img}')
+        pr_raw = zlib.decompress(pr_probe[3])
+        _ncmds = struct.unpack_from('<I', pr_raw, 16)[0]
+        _co = 32
+        _cso = _css = 0
+        for _ in range(_ncmds):
+            _cmd, _csz = struct.unpack_from('<II', pr_raw, _co)
+            if _cmd == 0x1d:
+                _cso, _css = struct.unpack_from('<II', pr_raw, _co + 8)
+            _co += _csz
+        _sb = pr_raw[_cso:_cso + _css]
+        _, _, _bcnt = struct.unpack_from('>III', _sb, 0)
+        _pr_cdh = b''
+        for _bi in range(_bcnt):
+            _bt, _bo = struct.unpack_from('>II', _sb, 12 + _bi * 8)
+            if _bt == 0:
+                _bl = struct.unpack_from('>I', _sb, _bo + 4)[0]
+                _pr_cdh = hashlib.sha256(_sb[_bo:_bo + _bl]).digest()[:20]
+                break
+        _require(len(_pr_cdh) == 20, 'failed to extract adrenoprobed bench CDHash')
+        gpu_pr = build_gpuaddon_ngpuadd2([pr_probe if e[0] == 'bin/adrenoprobed' else e for e in gpu_list])
+        tc_pr = patch_trustcache_add(tc_v4d, [_pr_cdh])
+        images.append(make_img('boot-signed-g162ab-stageb-110g-120hz-pixreg-bench.img', args_stageb_p0, tc_pr, gpu_pr, max_args=1023))
 
     git_head = os.environ.get('G162AB_GIT_HEAD', '').strip()
     if not git_head:
@@ -2561,6 +2632,8 @@ def build_all() -> None:
         'base_image_sha256': v4d_img_sha,
         'native_macho_sha256': sha_file(native_macho),
         'native_macho_bytes': native_macho.stat().st_size,
+        'metal_bundle_sha256': v4d_metal_sha,
+        'metal_bundle_cdhash': metal_swap_cdh_hex or '45cc2a56e1dffe692626a8583848211812289151',
         'mod_init_bytes': mi,
         'prelink_components_verified': 30,
         'prelink_codeless_components': meta.get('codeless_components', []),

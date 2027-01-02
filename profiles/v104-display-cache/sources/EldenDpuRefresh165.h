@@ -51,9 +51,11 @@ static constexpr uint32_t kVact               = 3040u;
 
 static constexpr uint32_t kHtotal120          = 424u; // 16 + 16 + 254 + 138
 static constexpr uint32_t kVtotal120          = 3400u; // 4 + 330 + 3040 + 26
+static constexpr uint32_t kVtotal60           = 6800u; // 2 * 3400 -> 60.000 Hz @ 172.992 MHz (DSI_TOTAL=0x1a8f01a7)
 static constexpr uint32_t kVbp120             = 330u;
 static constexpr uint32_t kVfp120             = 26u;
 
+static constexpr uint32_t kHtotal90           = 616u; // 172.9728 MHz / (616 * 3120) = 90.000 Hz (DSI_TOTAL=0x0c2f0267)
 static constexpr uint32_t kHtotalHi           = 336u; // 16 + 16 + 254 + 50
 static constexpr uint32_t kVbpHi              = 50u;
 static constexpr uint32_t kVtotal144          = 3575u; // 4 + 50 + 3040 + 481
@@ -234,7 +236,11 @@ static inline bool makeTimingPlan(uint32_t hz, uint32_t progFetchEn,
                                   uint32_t fetchLines, uint32_t fetchOffset,
                                   TimingPlan &out) {
     uint32_t htotal = 0u, vbp = 0u, vtotal = 0u;
-    if (hz == 120u) {
+    if (hz == 60u) {
+        htotal = kHtotal120; vbp = kVbp120; vtotal = kVtotal60;
+    } else if (hz == 90u) {
+        htotal = kHtotal90;  vbp = kVbpHi;  vtotal = kVtotal165;
+    } else if (hz == 120u) {
         htotal = kHtotal120; vbp = kVbp120; vtotal = kVtotal120;
     } else if (hz == 144u) {
         htotal = kHtotalHi;  vbp = kVbpHi;  vtotal = kVtotal144;

@@ -53,6 +53,7 @@ volatile uint64_t elden_audio_dev_maps = 0ull;
 volatile int      elden_audio_dev_family_status = -1;
 volatile int      elden_audio_dev_hog_owner = -1;
 volatile int      elden_audio_dev_stage = 0;
+volatile uint32_t elden_audio_panic_muted = 0u;
 }
 
 namespace {
@@ -302,6 +303,9 @@ public:
     IOMemoryDescriptor *memory(uint32_t type);
     IOReturn startIO();
     IOReturn stopIO();
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
+    void forceMuteAndClearRings();
     void publish(IORegistryEntry *entry);
     OSArray *controls() const;
     IOReturn setProperties(OSObject *properties) override;
@@ -512,6 +516,36 @@ IOReturn EldenAudioDevice::startIO() {
     }
     IOLockUnlock(lock);
     return running ? kIOReturnSuccess : kIOReturnNoResources;
+}
+
+void EldenAudioDevice::forceMuteAndClearRings() {
+    __atomic_store_n(&elden_audio_panic_muted, 1u, __ATOMIC_RELEASE);
+    if (ring && ring->getBytesNoCopy()) {
+        bzero(ring->getBytesNoCopy(), ring->getLength());
+    }
+    if (tapRing && tapRing->getBytesNoCopy()) {
+        bzero(tapRing->getBytesNoCopy(), tapRing->getLength());
+    }
+    if (gTransport) {
+        auto fn = isInput ? gTransport->input_control : gTransport->control;
+        if (fn) fn(gTransport->context, 0, 1);
+    }
+    masterMute = true;
+}
+
+IOReturn EldenAudioDevice::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) {
+    (void)whatDevice;
+    if (powerStateOrdinal == 0ul) {
+        (void)stopIO();
+        forceMuteAndClearRings();
+    }
+    return kIOPMAckImplied;
+}
+
+void EldenAudioDevice::systemWillShutdown(IOOptionBits specifier) {
+    (void)stopIO();
+    forceMuteAndClearRings();
+    super::systemWillShutdown(specifier);
 }
 
 IOReturn EldenAudioDevice::stopIO() {
@@ -792,6 +826,22 @@ static bool publishEldenDevice(IOService *resources, bool input, const char *uid
 
 extern "C" int elden_audio_devices_stage(void) {
     return elden_audio_dev_stage;
+}
+
+/* R9-W5 hardware-unlock prerequisite: lock-free panic mute hook (keeps elden-audio=0 locked). */
+extern "C" void elden_audio_panic_mute(void) {
+    __atomic_store_n(&elden_audio_panic_muted, 1u, __ATOMIC_RELEASE);
+    if (gTransport && gTransport->control) {
+        gTransport->control(gTransport->context, 0, 1);
+    }
+    if (gTransport && gTransport->enable) {
+        gTransport->enable(gTransport->context, false);
+    }
+}
+
+extern "C" int elden_audio_stop_for_reboot(void) {
+    elden_audio_panic_mute();
+    return 0;
 }
 
 extern "C" int elden_audio_devices_attach(const EldenPcmTransport *transport) {

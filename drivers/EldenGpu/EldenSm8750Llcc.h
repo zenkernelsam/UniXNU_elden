@@ -262,9 +262,9 @@ static inline EldenLlccStatus elden_llcc_poll(const EldenLlccIo *io, EldenLlccSt
 static inline EldenLlccStatus elden_llcc_activate_slice(const EldenLlccIo *io, EldenLlccState *st,
                                                         const EldenLlccSliceConfig *cfg) {
     const uint32_t s = cfg->slice;
-    const uint64_t bit = 1ull << s;
     if (s == EldenLlccSliceIsland1 || s > EldenLlccMaxSlice)
         return elden_llcc_fail(st, EldenLlccArgument, s, 0u, 0u, 0u);
+    const uint64_t bit = 1ull << s;
     if ((st->abandoned & bit) != 0ull) return EldenLlccReadback;
 
     if ((st->configured & bit) == 0ull) {

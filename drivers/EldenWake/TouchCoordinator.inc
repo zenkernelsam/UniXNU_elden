@@ -61,7 +61,7 @@ static int wake_request_power(void *v,uint64_t owner,uint64_t epoch,unsigned ges
 static int wake_restore(void *v){
     Context *c=(Context *)v;int rc=wake_board_gate(c,EldenWakeAdmissionResume);
     if(!rc)rc=elden_nvt_upload(&c->device,&c->wake_image);
-    if(!rc&&(!c->device.ready||c->device.pid!=0x6097||c->device.reset_state<0xa0||c->device.reset_state>0xaf))rc=-19;
+    if(!rc&&(!c->device.ready||c->device.pid==0u||c->device.pid==0xffffu||c->device.reset_state<0xa0||c->device.reset_state>0xaf))rc=-19;
     return rc?rc:wake_board_gate(c,EldenWakeAdmissionResume);
 }
 static int wake_resume(void *v,uint64_t owner,uint64_t epoch){
@@ -141,11 +141,12 @@ extern "C" int elden_touch_wake_request(uint64_t owner,uint64_t epoch,int asleep
     if(!__atomic_load_n(&c->wake_ready,__ATOMIC_ACQUIRE)||__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE))return -19;
     if(current_thread()==c->wake_thread)return -16; // provider must queue actual power request/resume off this worker
     IOLockLock(c->wake_lock);uint32_t sequence=__atomic_load_n(&c->wake_sequence,__ATOMIC_RELAXED);
-    const uint32_t acked=__atomic_load_n(&c->wake_ack,__ATOMIC_ACQUIRE);
     if(c->wake_busy||sequence==UINT32_MAX){IOLockUnlock(c->wake_lock);return -16;}
     if(__atomic_load_n(&c->wake_closed,__ATOMIC_ACQUIRE)||elden_touch_run_state(&run_control)!=EldenTouchRunning){IOLockUnlock(c->wake_lock);return -125;}
     c->wake_busy=1;c->wake_asleep=(uint32_t)asleep;c->wake_gesture=(uint32_t)gesture;
-    if(sequence==acked){sequence++;__atomic_store_n(&c->wake_sequence,sequence,__ATOMIC_RELEASE);}
+    /* R8-PWR-03 / Pitfall fix: always advance wake_sequence for each new request so a
+     * second call after a transient timeout cannot consume the first call's stale ack. */
+    sequence++;__atomic_store_n(&c->wake_sequence,sequence,__ATOMIC_RELEASE);
     IOLockUnlock(c->wake_lock);wake_signal(c);
     // R8-PWR-03: Bounded API acknowledgment with 3-timeout retry budget before
     // closing coordinator, preventing a single transient SPI stall from killing touch forever.

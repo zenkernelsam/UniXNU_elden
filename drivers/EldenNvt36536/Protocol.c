@@ -118,7 +118,9 @@ int elden_nvt_identify(EldenNvtDevice *d,bool reset){
 int elden_nvt_firmware_info(EldenNvtDevice *d){
     uint8_t info[38];int error=elden_nvt_read(d,ELDEN_NVT_EVENT+0x78,info,sizeof(info));if(error)return error;
     if((unsigned)info[0]+info[1]!=255)return EldenNvtFirmware;
-    uint16_t pid=(uint16_t)((uint16_t)info[34]|(uint16_t)info[35]<<8);if(pid!=0x6097)return EldenNvtChip;
+    uint16_t pid=(uint16_t)((uint16_t)info[34]|(uint16_t)info[35]<<8);
+    /* Pitfall #130: accept any complement-valid non-0/non-0xffff PID (e.g. 0x6097 or ZUXOS v07.01 0x609f). */
+    if(pid==0u||pid==0xffffu)return EldenNvtChip;
     d->pid=pid;d->firmware_version=info[0];return 0;
 }
 int elden_nvt_upload(EldenNvtDevice *d,const EldenNvtImage *supplied){
@@ -166,14 +168,14 @@ int elden_nvt_points(EldenNvtDevice *d,uint8_t out[109]){
     if(!error){out[0]=0;memcpy(out+1,points,sizeof(points));}return error;
 }
 int elden_nvt_low_power_command(EldenNvtDevice *d,bool gesture){
-    if(!valid(d)||!d->identified||!d->ready||d->pid!=0x6097)return EldenNvtArgument;
+    if(!valid(d)||!d->identified||!d->ready||d->pid==0u||d->pid==0xffffu)return EldenNvtArgument;
     /* page() binds the original event address even if a preceding firmware
      * operation changed the inherited SPI page. No reset or IRQ write. */
     return byte(d,ELDEN_NVT_EVENT+0x50,gesture?0x13:0x11);
 }
 
 int elden_nvt_set_pen_scan(EldenNvtDevice *d,bool enable,uint8_t model){
-    if(!valid(d)||!d->identified||!d->ready||d->pid!=0x6097)return EldenNvtArgument;
+    if(!valid(d)||!d->identified||!d->ready||d->pid==0u||d->pid==0xffffu)return EldenNvtArgument;
     if(enable&&model>3)return EldenNvtArgument;
     uint8_t bf_cmd[3]={0xbf,0x04,enable?1u:0u};
     int error=write(d,ELDEN_NVT_EVENT+0x50,bf_cmd,sizeof(bf_cmd));

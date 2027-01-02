@@ -66,6 +66,8 @@ int elden_aw99706_check_health(EldenAw99706 *s){
 int elden_aw99706_set_level(EldenAw99706 *s,unsigned level){
     if(!s||level>4095)return EldenBlArgument;
     if(!s->ready||s->failed)return EldenBlConfiguration;
+    /* G16.2-BL: Enforce minimum non-zero brightness floor (raw >= 10) for both direct and fade writes. */
+    if(level>0u&&level<10u)level=10u;
     if(level==s->level&&(level!=0||!s->enabled))return 0;
     if(check_health_ex(s,level==0))return s->error;
     uint8_t before;
