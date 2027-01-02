@@ -40,8 +40,29 @@
 #ifndef NET_RT_DUMP
 #define NET_RT_DUMP 1
 #endif
+#ifndef RTM_VERSION
+#define RTM_VERSION 5
+#endif
+#ifndef RTM_ADD
+#define RTM_ADD 0x1
+#endif
 #ifndef RTF_UP
 #define RTF_UP 0x1
+#endif
+#ifndef RTF_GATEWAY
+#define RTF_GATEWAY 0x2
+#endif
+#ifndef RTF_STATIC
+#define RTF_STATIC 0x800
+#endif
+#ifndef RTA_DST
+#define RTA_DST 0x1
+#endif
+#ifndef RTA_GATEWAY
+#define RTA_GATEWAY 0x2
+#endif
+#ifndef RTA_NETMASK
+#define RTA_NETMASK 0x4
 #endif
 #define RTAX_DST 0
 #define RTAX_GATEWAY 1
@@ -58,6 +79,9 @@ typedef const void *EldenSCDynamicStoreRef;
 typedef EldenSCDynamicStoreRef (*fn_SCDynamicStoreCreate)(CFAllocatorRef, CFStringRef, void *, void *);
 typedef CFPropertyListRef (*fn_SCDynamicStoreCopyValue)(EldenSCDynamicStoreRef, CFStringRef);
 typedef CFArrayRef (*fn_SCDynamicStoreCopyKeyList)(EldenSCDynamicStoreRef, CFStringRef);
+typedef Boolean (*fn_SCDynamicStoreSetValue)(EldenSCDynamicStoreRef, CFStringRef, CFPropertyListRef);
+typedef Boolean (*fn_SCDynamicStoreNotifyValue)(EldenSCDynamicStoreRef, CFStringRef);
+typedef Boolean (*fn_SCDynamicStoreRemoveValue)(EldenSCDynamicStoreRef, CFStringRef);
 
 static void append_fmt(char *out, size_t cap, size_t *pos, const char *fmt, ...) {
     if (!out || !pos || *pos + 1 >= cap) return;
@@ -1504,26 +1528,293 @@ static void handle_open_url(int cfd, const char *query) {
     send_http_json(cfd, opened ? 200 : 500, opened ? "OK" : "Internal Server Error", resp);
 }
 
+struct elden_sc_api {
+    void *h;
+    fn_SCDynamicStoreCreate create;
+    fn_SCDynamicStoreCopyValue copy;
+    fn_SCDynamicStoreCopyKeyList keys;
+    fn_SCDynamicStoreSetValue set;
+    fn_SCDynamicStoreNotifyValue notify;
+    fn_SCDynamicStoreRemoveValue remove;
+};
+
+static int elden_sc_load(struct elden_sc_api *api) {
+    static struct elden_sc_api s_api;
+    static int s_loaded = 0;
+    if (!s_loaded) {
+        s_api.h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+        if (s_api.h) {
+            s_api.create = (fn_SCDynamicStoreCreate)dlsym(s_api.h, "SCDynamicStoreCreate");
+            s_api.copy = (fn_SCDynamicStoreCopyValue)dlsym(s_api.h, "SCDynamicStoreCopyValue");
+            s_api.keys = (fn_SCDynamicStoreCopyKeyList)dlsym(s_api.h, "SCDynamicStoreCopyKeyList");
+            s_api.set = (fn_SCDynamicStoreSetValue)dlsym(s_api.h, "SCDynamicStoreSetValue");
+            s_api.notify = (fn_SCDynamicStoreNotifyValue)dlsym(s_api.h, "SCDynamicStoreNotifyValue");
+            s_api.remove = (fn_SCDynamicStoreRemoveValue)dlsym(s_api.h, "SCDynamicStoreRemoveValue");
+        }
+        s_loaded = 1;
+    }
+    if (api) *api = s_api;
+    return (s_api.create && s_api.copy && s_api.keys && s_api.set && s_api.notify) ? 0 : -1;
+}
+
+static int elden_en0_has_non_ll_ipv4(void) {
+    struct ifaddrs *ifa = NULL;
+    int has = 0;
+    if (getifaddrs(&ifa) == 0 && ifa) {
+        for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+            if (p->ifa_name && strcmp(p->ifa_name, "en0") == 0 &&
+                p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
+                uint32_t ip = ntohl(((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr);
+                if (ip != 0u && (ip & 0xFFFF0000u) != 0xA9FE0000u) {
+                    has = 1;
+                    break;
+                }
+            }
+        }
+        freeifaddrs(ifa);
+    }
+    return has;
+}
+
+static int elden_global_route_reachable(int *out_errno) {
+    struct sockaddr_in probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.sin_family = AF_INET;
+    probe.sin_port = htons(443);
+    (void)inet_pton(AF_INET, "1.1.1.1", &probe.sin_addr);
+    int ps = socket(AF_INET, SOCK_STREAM, 0);
+    int ok = 0, err = 0;
+    if (ps >= 0) {
+        struct timeval tv = { 1, 0 };
+        setsockopt(ps, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(ps, (struct sockaddr *)&probe, sizeof(probe)) == 0) {
+            ok = 1;
+        } else {
+            err = errno;
+            if (err != ENETUNREACH && err != EHOSTUNREACH) ok = 1;
+        }
+        close(ps);
+    } else {
+        err = errno;
+    }
+    if (out_errno) *out_errno = err;
+    return ok;
+}
+
+static int elden_global_ipv4_present(struct elden_sc_api *sc, EldenSCDynamicStoreRef store) {
+    if (!sc || !sc->copy || !store) return 0;
+    CFPropertyListRef g4 = sc->copy(store, CFSTR("State:/Network/Global/IPv4"));
+    if (!g4) return 0;
+    int ok = (CFGetTypeID(g4) == CFDictionaryGetTypeID()) ? 1 : 0;
+    CFRelease(g4);
+    return ok;
+}
+
+static int elden_pf_route_add_default(const char *router_ip, int *out_errno) {
+    struct in_addr gw;
+    if (!router_ip || inet_pton(AF_INET, router_ip, &gw) != 1) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+    }
+    int rs = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+    if (rs < 0) {
+        if (out_errno) *out_errno = errno;
+        return -1;
+    }
+    struct {
+        struct elden_rt_msghdr rtm;
+        struct sockaddr_in dst;
+        struct sockaddr_in gw;
+        struct sockaddr_in mask;
+    } msg;
+    static int s_seq = 1;
+    memset(&msg, 0, sizeof(msg));
+    msg.rtm.rtm_msglen = (uint16_t)sizeof(msg);
+    msg.rtm.rtm_version = RTM_VERSION;
+    msg.rtm.rtm_type = RTM_ADD;
+    msg.rtm.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC;
+    msg.rtm.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+    msg.rtm.rtm_seq = s_seq++;
+    msg.rtm.rtm_pid = getpid();
+    msg.dst.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    msg.dst.sin_family = AF_INET;
+    msg.gw.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    msg.gw.sin_family = AF_INET;
+    msg.gw.sin_addr = gw;
+    msg.mask.sin_len = (uint8_t)sizeof(struct sockaddr_in);
+    msg.mask.sin_family = AF_INET;
+    ssize_t nw = write(rs, &msg, sizeof(msg));
+    int e = (nw < 0) ? errno : 0;
+    close(rs);
+    if (out_errno) *out_errno = e;
+    return (nw > 0 || e == EEXIST) ? 0 : -1;
+}
+
 static int do_net_renew(char *out, size_t cap) {
-    struct stat st;
-    if (stat("/usr/sbin/ipconfig", &st) != 0) {
-        if (out && cap) snprintf(out, cap, "missing_ipconfig errno=%d", errno);
+    struct elden_sc_api sc;
+    if (elden_sc_load(&sc) != 0) {
+        if (out && cap) snprintf(out, cap, "sc_load_failed");
+        return -1;
+    }
+    EldenSCDynamicStoreRef store = sc.create(NULL, CFSTR("elden-net-selfheal"), NULL, NULL);
+    if (!store) {
+        if (out && cap) snprintf(out, cap, "sc_create_failed");
+        return -1;
+    }
+    char sid[128] = {0}, router_ip[64] = {0};
+    CFArrayRef arr = sc.keys(store, CFSTR("State:/Network/Service/.*/IPv4"));
+    if (arr) {
+        CFIndex cnt = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < cnt && !sid[0]; i++) {
+            CFStringRef k = (CFStringRef)CFArrayGetValueAtIndex(arr, i);
+            if (!k || CFGetTypeID(k) != CFStringGetTypeID()) continue;
+            char kbuf[256] = {0};
+            if (!CFStringGetCString(k, kbuf, sizeof(kbuf), kCFStringEncodingUTF8)) continue;
+            const char *prefix = "State:/Network/Service/";
+            size_t plen = strlen(prefix);
+            if (strncmp(kbuf, prefix, plen) != 0) continue;
+            const char *end = strstr(kbuf + plen, "/IPv4");
+            if (!end || end == kbuf + plen || (size_t)(end - (kbuf + plen)) >= sizeof(sid)) continue;
+            CFPropertyListRef pl = sc.copy(store, k);
+            if (!pl || CFGetTypeID(pl) != CFDictionaryGetTypeID()) {
+                if (pl) CFRelease(pl);
+                continue;
+            }
+            CFDictionaryRef d = (CFDictionaryRef)pl;
+            CFStringRef ifn = (CFStringRef)CFDictionaryGetValue(d, CFSTR("InterfaceName"));
+            CFStringRef rtr = (CFStringRef)CFDictionaryGetValue(d, CFSTR("Router"));
+            CFArrayRef addrs = (CFArrayRef)CFDictionaryGetValue(d, CFSTR("Addresses"));
+            char ifbuf[32] = {0}, rbuf[64] = {0}, abuf[64] = {0};
+            int valid = 0;
+            if (ifn && CFGetTypeID(ifn) == CFStringGetTypeID() &&
+                CFStringGetCString(ifn, ifbuf, sizeof(ifbuf), kCFStringEncodingUTF8) &&
+                strcmp(ifbuf, "en0") == 0 &&
+                rtr && CFGetTypeID(rtr) == CFStringGetTypeID() &&
+                CFStringGetCString(rtr, rbuf, sizeof(rbuf), kCFStringEncodingUTF8) &&
+                rbuf[0] &&
+                addrs && CFGetTypeID(addrs) == CFArrayGetTypeID() &&
+                CFArrayGetCount(addrs) > 0) {
+                CFStringRef a0 = (CFStringRef)CFArrayGetValueAtIndex(addrs, 0);
+                if (a0 && CFGetTypeID(a0) == CFStringGetTypeID() &&
+                    CFStringGetCString(a0, abuf, sizeof(abuf), kCFStringEncodingUTF8) &&
+                    strncmp(abuf, "169.254.", 8) != 0 && abuf[0]) {
+                    valid = 1;
+                }
+            }
+            if (valid) {
+                size_t slen = (size_t)(end - (kbuf + plen));
+                memcpy(sid, kbuf + plen, slen);
+                sid[slen] = '\0';
+                snprintf(router_ip, sizeof(router_ip), "%s", rbuf);
+            }
+            CFRelease(pl);
+        }
+        CFRelease(arr);
+    }
+    if (!sid[0] || !router_ip[0]) {
+        CFRelease(store);
+        if (out && cap) snprintf(out, cap, "no_en0_service_ipv4");
         return -2;
     }
-    char *argv[] = { "/usr/sbin/ipconfig", "set", "en0", "DHCP", NULL };
-    pid_t pid = -1;
-    int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, NULL);
-    int wstatus = -1;
-    if (rc == 0 && pid > 0) {
-        (void)waitpid(pid, &wstatus, 0);
-        int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
-        if (out && cap) snprintf(out, cap, "ipconfig_dhcp spawn=0 exit=%d", exit_code);
-        console_log("ELDEN_LANINSTALLD net_renew ipconfig_dhcp exit=%d\n", exit_code);
-        return exit_code;
+
+    char svc_key[192], ip4_key[192], dns_key[192];
+    snprintf(svc_key, sizeof(svc_key), "State:/Network/Service/%s", sid);
+    snprintf(ip4_key, sizeof(ip4_key), "State:/Network/Service/%s/IPv4", sid);
+    snprintf(dns_key, sizeof(dns_key), "State:/Network/Service/%s/DNS", sid);
+    CFStringRef cf_svc_key = CFStringCreateWithCString(NULL, svc_key, kCFStringEncodingUTF8);
+    CFStringRef cf_ip4_key = CFStringCreateWithCString(NULL, ip4_key, kCFStringEncodingUTF8);
+    CFStringRef cf_dns_key = CFStringCreateWithCString(NULL, dns_key, kCFStringEncodingUTF8);
+    CFStringRef cf_sid = CFStringCreateWithCString(NULL, sid, kCFStringEncodingUTF8);
+    CFStringRef cf_rtr = CFStringCreateWithCString(NULL, router_ip, kCFStringEncodingUTF8);
+
+    /* Phase 1: clear Scoped PrimaryRank (if present) and kick IPMonitor via NotifyValue. */
+    int kicked = 0;
+    if (cf_svc_key && sc.remove) {
+        CFPropertyListRef sv = sc.copy(store, cf_svc_key);
+        if (sv && CFGetTypeID(sv) == CFDictionaryGetTypeID()) {
+            CFStringRef pr = (CFStringRef)CFDictionaryGetValue((CFDictionaryRef)sv, CFSTR("PrimaryRank"));
+            if (pr && CFGetTypeID(pr) == CFStringGetTypeID() &&
+                CFStringCompare(pr, CFSTR("Scoped"), 0) == kCFCompareEqualTo) {
+                (void)sc.remove(store, cf_svc_key);
+                kicked = 1;
+            }
+        }
+        if (sv) CFRelease(sv);
     }
-    if (out && cap) snprintf(out, cap, "ipconfig_dhcp spawn_rc=%d errno=%d", rc, errno);
-    console_log("ELDEN_LANINSTALLD net_renew spawn_rc=%d\n", rc);
-    return rc ? rc : -1;
+    if (cf_ip4_key) {
+        (void)sc.notify(store, cf_ip4_key);
+        kicked = 1;
+    }
+    sleep(1);
+
+    int g4_ok = elden_global_ipv4_present(&sc, store);
+    int rerr = 0;
+    int reach_ok = elden_global_route_reachable(&rerr);
+    int rtm_ok = reach_ok ? 1 : 0, rtm_err = 0, dns_ok = 0, promoted = 0;
+
+    /* Phase 2: deterministic native promotion if still missing Global/IPv4 or ENETUNREACH. */
+    if (!g4_ok || !reach_ok) {
+        promoted = 1;
+        if (cf_sid && cf_rtr) {
+            CFMutableDictionaryRef g4 = CFDictionaryCreateMutable(
+                NULL, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            if (g4) {
+                CFDictionarySetValue(g4, CFSTR("PrimaryInterface"), CFSTR("en0"));
+                CFDictionarySetValue(g4, CFSTR("PrimaryService"), cf_sid);
+                CFDictionarySetValue(g4, CFSTR("Router"), cf_rtr);
+                if (sc.set(store, CFSTR("State:/Network/Global/IPv4"), g4)) {
+                    (void)sc.notify(store, CFSTR("State:/Network/Global/IPv4"));
+                    g4_ok = 1;
+                }
+                CFRelease(g4);
+            }
+        }
+        if (cf_dns_key) {
+            CFPropertyListRef dpl = sc.copy(store, cf_dns_key);
+            if (dpl && CFGetTypeID(dpl) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef dd = (CFDictionaryRef)dpl;
+                CFArrayRef saddrs = (CFArrayRef)CFDictionaryGetValue(dd, CFSTR("ServerAddresses"));
+                if (saddrs && CFGetTypeID(saddrs) == CFArrayGetTypeID() && CFArrayGetCount(saddrs) > 0) {
+                    CFMutableDictionaryRef gd = CFDictionaryCreateMutable(
+                        NULL, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                    if (gd) {
+                        CFDictionarySetValue(gd, CFSTR("ServerAddresses"), saddrs);
+                        CFTypeRef sd = CFDictionaryGetValue(dd, CFSTR("SearchDomains"));
+                        if (sd) CFDictionarySetValue(gd, CFSTR("SearchDomains"), sd);
+                        CFTypeRef dn = CFDictionaryGetValue(dd, CFSTR("DomainName"));
+                        if (dn) CFDictionarySetValue(gd, CFSTR("DomainName"), dn);
+                        if (sc.set(store, CFSTR("State:/Network/Global/DNS"), gd)) {
+                            (void)sc.notify(store, CFSTR("State:/Network/Global/DNS"));
+                            dns_ok = 1;
+                        }
+                        CFRelease(gd);
+                    }
+                }
+            }
+            if (dpl) CFRelease(dpl);
+        }
+        if (!reach_ok) {
+            rtm_ok = (elden_pf_route_add_default(router_ip, &rtm_err) == 0) ? 1 : 0;
+            reach_ok = elden_global_route_reachable(&rerr);
+        }
+    } else {
+        dns_ok = 1;
+    }
+
+    if (cf_svc_key) CFRelease(cf_svc_key);
+    if (cf_ip4_key) CFRelease(cf_ip4_key);
+    if (cf_dns_key) CFRelease(cf_dns_key);
+    if (cf_sid) CFRelease(cf_sid);
+    if (cf_rtr) CFRelease(cf_rtr);
+    CFRelease(store);
+
+    console_log("ELDEN_LANINSTALLD net_selfheal sid=%s router=%s kick=%d prom=%d g4=%d dns=%d rtm=%d rtm_err=%d reach=%d reach_err=%d\n",
+                sid, router_ip, kicked, promoted, g4_ok, dns_ok, rtm_ok, rtm_err, reach_ok, rerr);
+    if (out && cap) {
+        snprintf(out, cap, "sid=%s router=%s kick=%d prom=%d g4=%d dns=%d rtm=%d rtm_err=%d reach=%d reach_err=%d",
+                 sid, router_ip, kicked, promoted, g4_ok, dns_ok, rtm_ok, rtm_err, reach_ok, rerr);
+    }
+    return (g4_ok && reach_ok) ? 0 : -3;
 }
 
 static void handle_unlock(int cfd, const char *query) {
@@ -4443,40 +4734,44 @@ static void *boot_sync_thread(void *arg) {
     int rc = run_sync_apps(sout, sizeof(sout));
     pthread_mutex_unlock(&g_install_mu);
     console_log("ELDEN_LANINSTALLD boot_sync rc=%d detail=%s\n", rc, sout);
-    /* G16.1-NET-01: Nudge DHCP once if en0 stays without a default IPv4 route / Global/IPv4. */
-    for (int try_n = 0; try_n < 12; try_n++) {
-        sleep(2);
-        struct ifaddrs *ifa = NULL;
-        int has_en0 = 0;
-        if (getifaddrs(&ifa) == 0 && ifa) {
-            for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
-                if (p->ifa_name && strcmp(p->ifa_name, "en0") == 0 &&
-                    p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
-                    has_en0 = 1;
-                    break;
-                }
+    /* G16.1-NET-01: Persistent lightweight monitor that promotes en0 via native
+     * SCDynamicStore + PF_ROUTE whenever configd leaves Global/IPv4 NULL or ENETUNREACH. */
+    struct elden_sc_api sc;
+    int sc_ok = (elden_sc_load(&sc) == 0);
+    unsigned elapsed = 0u, unreach_streak = 0u, heal_try = 0u;
+    time_t last_heal = 0;
+    for (;;) {
+        unsigned step = (elapsed < 120u) ? 2u : 15u;
+        sleep(step);
+        elapsed += step;
+        if (!elden_en0_has_non_ll_ipv4()) {
+            unreach_streak = 0u;
+            continue;
+        }
+        int g4_ok = 1;
+        if (sc_ok) {
+            EldenSCDynamicStoreRef store = sc.create(NULL, CFSTR("elden-netmon"), NULL, NULL);
+            if (store) {
+                g4_ok = elden_global_ipv4_present(&sc, store);
+                CFRelease(store);
             }
-            freeifaddrs(ifa);
         }
-        if (!has_en0) continue;
-        struct sockaddr_in probe;
-        memset(&probe, 0, sizeof(probe));
-        probe.sin_family = AF_INET;
-        probe.sin_port = htons(443);
-        (void)inet_pton(AF_INET, "1.1.1.1", &probe.sin_addr);
-        int ps = socket(AF_INET, SOCK_STREAM, 0);
-        int ok = 0;
-        if (ps >= 0) {
-            struct timeval tv = { 1, 0 };
-            setsockopt(ps, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(ps, (struct sockaddr *)&probe, sizeof(probe)) == 0) ok = 1;
-            else if (errno != ENETUNREACH && errno != EHOSTUNREACH) ok = 1;
-            close(ps);
+        int rerr = 0;
+        int reach_ok = elden_global_route_reachable(&rerr);
+        if (g4_ok && reach_ok) {
+            unreach_streak = 0u;
+            heal_try = 0u;
+            continue;
         }
-        if (ok) break;
-        if (try_n == 4 || try_n == 8) {
-            char nd[128] = {0};
-            (void)do_net_renew(nd, sizeof(nd));
+        unreach_streak++;
+        time_t now = time(NULL);
+        if (unreach_streak >= 2u && (last_heal == 0 || (now - last_heal) >= 10)) {
+            char nd[256] = {0};
+            heal_try++;
+            int hrc = do_net_renew(nd, sizeof(nd));
+            last_heal = now;
+            console_log("ELDEN_LANINSTALLD net_selfheal try=%u rc=%d detail=%s\n", heal_try, hrc, nd);
+            if (hrc == 0) unreach_streak = 0u;
         }
     }
     return NULL;
