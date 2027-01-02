@@ -176,18 +176,23 @@ static void test_phase2_source_contracts() {
     assert(disp.find("EffSurfGuard") != std::string::npos);
     assert(disp.find("elden_dpu_panel_scanout_stopped") != std::string::npos);
 
-    /* G16.1-UX-02 source contracts */
+    /* G16.1-UX-02 + Wave 1 P0 soft-keyboard restore contracts */
     const auto armdt = read_text("drivers/EldenRtc/upstream/ArmDTPlatform.cpp");
-    assert(armdt.find("scArg == 14u") == std::string::npos);
-    assert(armdt.find("stVal = 2388u;") != std::string::npos);
+    assert(armdt.find("scArg == 14u") != std::string::npos);
+    assert(armdt.find("stVal = (scArg == 14u) ? 2732u : 2388u;") != std::string::npos);
     assert(armdt.find("elden-dyn-dispmode") != std::string::npos);
     assert(armdt.find("elden-app-variant") != std::string::npos);
     assert(armdt.find("elden-thin-bezel") != std::string::npos);
+
+    const auto ld_src = read_text("userland/laninstalld/elden_laninstalld.c");
+    assert(ld_src.find("ok=1 buffered_bytes=0 vm.swapin_iotier_boost=%d") != std::string::npos);
+    assert(ld_src.find("strcmp(target, \"/kthreads\") == 0") != std::string::npos);
+    assert(ld_src.find("kFlavorListThreads = 6, kFlavorThreadInfo = 5") != std::string::npos);
     assert(armdt.find("subtype=%u") != std::string::npos);
     assert(armdt.find("\"H14G\"") != std::string::npos);
 
     const auto wdp = read_text("patches/xnu/EldenWatchdogPolicy.inc");
-    assert(wdp.find("ipad13,4-v8") != std::string::npos);
+    assert(wdp.find("ipad13,4-v9") != std::string::npos);
     assert(wdp.find(":st%u") != std::string::npos);
     assert(wdp.find("char want_model[64]") != std::string::npos);
     assert(wdp.find("char prev_model[64]") != std::string::npos);

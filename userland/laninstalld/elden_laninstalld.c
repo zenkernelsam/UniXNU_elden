@@ -1773,13 +1773,38 @@ static void handle_gpu_diag(int cfd, const char *query) {
         g_diag_len = 0;
     }
     if (!want_perfetto) {
-        char hdr[256];
-        int hlen = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-            "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-            g_diag_len);
-        if (hlen > 0) (void)write_all(cfd, hdr, (size_t)hlen);
-        if (g_diag_len > 0) (void)write_all(cfd, g_diag_buf, g_diag_len);
+        if (g_diag_len > 0) {
+            char hdr[256];
+            int hlen = snprintf(hdr, sizeof(hdr),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                g_diag_len);
+            if (hlen > 0) (void)write_all(cfd, hdr, (size_t)hlen);
+            (void)write_all(cfd, g_diag_buf, g_diag_len);
+        } else {
+            int boost = -1;
+            size_t blen = sizeof(boost);
+            if (sysctlbyname("vm.swapin_iotier_boost", &boost, &blen, NULL, 0) != 0 || blen != sizeof(boost)) {
+                boost = -1;
+            }
+            uint64_t grants = 0;
+            size_t glen = sizeof(grants);
+            if (sysctlbyname("vm.swapin_iotier_grants", &grants, &glen, NULL, 0) != 0 || glen != sizeof(grants)) {
+                grants = 0;
+            }
+            char body[256];
+            int bl = snprintf(body, sizeof(body),
+                "ok=1 buffered_bytes=0 vm.swapin_iotier_boost=%d vm.swapin_iotier_grants=%llu\n",
+                boost, (unsigned long long)grants);
+            if (bl < 0) bl = 0;
+            char hdr[256];
+            int hlen = snprintf(hdr, sizeof(hdr),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n\r\n",
+                bl);
+            if (hlen > 0) (void)write_all(cfd, hdr, (size_t)hlen);
+            if (bl > 0) (void)write_all(cfd, body, (size_t)bl);
+        }
         pthread_mutex_unlock(&g_diag_mu);
         return;
     }
@@ -3047,6 +3072,133 @@ static void handle_client(int cfd) {
     }
     if (strcmp(target, "/gpu-diag") == 0 && strcmp(method, "GET") == 0) {
         handle_gpu_diag(cfd, query);
+        close(cfd);
+        return;
+    }
+    if (strcmp(target, "/kthreads") == 0 && strcmp(method, "GET") == 0) {
+        char pid_s[32] = {0};
+        get_query_param(query, "pid", pid_s, sizeof(pid_s));
+        int pid = pid_s[0] ? atoi(pid_s) : 0;
+        if (pid < 0) pid = 0;
+        typedef int (*fn_proc_pidinfo)(int, int, uint64_t, void *, int);
+        static fn_proc_pidinfo s_kt_pidinfo = NULL;
+        static int s_kt_resolved = 0;
+        if (!s_kt_resolved) {
+            s_kt_pidinfo = (fn_proc_pidinfo)dlsym(RTLD_DEFAULT, "proc_pidinfo");
+            s_kt_resolved = 1;
+        }
+        if (!s_kt_pidinfo) {
+            send_http_json(cfd, 501, "Not Implemented", "{\"ok\":false,\"error\":\"no_proc_pidinfo\"}\n");
+            close(cfd);
+            return;
+        }
+        /* Match Darwin XNU <sys/proc_info.h> struct proc_threadinfo layout exactly. */
+        struct elden_proc_threadinfo {
+            uint64_t pth_user_time;
+            uint64_t pth_system_time;
+            int32_t  pth_cpu_usage;
+            int32_t  pth_policy;
+            int32_t  pth_run_state;
+            int32_t  pth_flags;
+            int32_t  pth_sleep_time;
+            int32_t  pth_curpri;
+            int32_t  pth_priority;
+            int32_t  pth_maxpriority;
+            char     pth_name[64];
+        };
+        enum { kMaxTids = 512, kFlavorListThreads = 6, kFlavorThreadInfo = 5 };
+        uint64_t tids[kMaxTids];
+        memset(tids, 0, sizeof(tids));
+        errno = 0;
+        int list_bytes = s_kt_pidinfo(pid, kFlavorListThreads, 0, tids, (int)sizeof(tids));
+        int list_errno = errno;
+        if (list_bytes <= 0) {
+            char err_buf[192];
+            snprintf(err_buf, sizeof(err_buf),
+                "{\"ok\":false,\"pid\":%d,\"error\":\"listthreads\",\"rc\":%d,\"errno\":%d}\n",
+                pid, list_bytes, list_errno);
+            send_http_json(cfd, 200, "OK", err_buf);
+            close(cfd);
+            return;
+        }
+        int ntids = list_bytes / (int)sizeof(uint64_t);
+        if (ntids > kMaxTids) ntids = kMaxTids;
+        mach_timebase_info_data_t tb = { 1, 1 };
+        (void)mach_timebase_info(&tb);
+        if (tb.denom == 0) { tb.numer = 1; tb.denom = 1; }
+        struct elden_kt_row {
+            uint64_t tid;
+            uint64_t user_ms;
+            uint64_t sys_ms;
+            uint64_t cpu_ms;
+            int32_t  cpu_usage;
+            int32_t  pri;
+            int32_t  run_state;
+            int32_t  flags;
+            char     name[64];
+        };
+        struct elden_kt_row *rows = (struct elden_kt_row *)calloc((size_t)ntids, sizeof(*rows));
+        char *out = (char *)calloc(1, 65536);
+        if (!rows || !out) {
+            free(rows);
+            free(out);
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        int nrows = 0, info_fails = 0, last_err = 0;
+        for (int i = 0; i < ntids; i++) {
+            struct elden_proc_threadinfo ti;
+            memset(&ti, 0, sizeof(ti));
+            errno = 0;
+            int got = s_kt_pidinfo(pid, kFlavorThreadInfo, tids[i], &ti, (int)sizeof(ti));
+            if (got != (int)sizeof(ti)) {
+                info_fails++;
+                last_err = errno;
+                continue;
+            }
+            struct elden_kt_row *r = &rows[nrows++];
+            r->tid = tids[i];
+            uint64_t u_ns = (uint64_t)((__uint128_t)ti.pth_user_time * tb.numer / tb.denom);
+            uint64_t s_ns = (uint64_t)((__uint128_t)ti.pth_system_time * tb.numer / tb.denom);
+            r->user_ms = u_ns / 1000000ULL;
+            r->sys_ms = s_ns / 1000000ULL;
+            r->cpu_ms = r->user_ms + r->sys_ms;
+            r->cpu_usage = ti.pth_cpu_usage;
+            r->pri = ti.pth_curpri;
+            r->run_state = ti.pth_run_state;
+            r->flags = ti.pth_flags;
+            memcpy(r->name, ti.pth_name, sizeof(r->name) - 1);
+            r->name[sizeof(r->name) - 1] = '\0';
+        }
+        for (int i = 1; i < nrows; i++) {
+            struct elden_kt_row cur = rows[i];
+            int j = i - 1;
+            while (j >= 0 && rows[j].cpu_ms < cur.cpu_ms) {
+                rows[j + 1] = rows[j];
+                j--;
+            }
+            rows[j + 1] = cur;
+        }
+        size_t pos = 0, cap = 65536;
+        append_fmt(out, cap, &pos,
+            "{\"ok\":true,\"pid\":%d,\"count\":%d,\"info_fails\":%d,\"last_errno\":%d,\"threads\":[",
+            pid, nrows, info_fails, last_err);
+        for (int i = 0; i < nrows && pos + 320 < cap; i++) {
+            char nesc[192];
+            json_escape(rows[i].name, nesc, sizeof(nesc));
+            append_fmt(out, cap, &pos,
+                "%s{\"tid\":%llu,\"name\":\"%s\",\"user_ms\":%llu,\"sys_ms\":%llu,"
+                "\"cpu_ms\":%llu,\"cpu_usage\":%d,\"pri\":%d,\"run_state\":%d,\"flags\":%d}",
+                i ? "," : "", (unsigned long long)rows[i].tid, nesc,
+                (unsigned long long)rows[i].user_ms, (unsigned long long)rows[i].sys_ms,
+                (unsigned long long)rows[i].cpu_ms, rows[i].cpu_usage,
+                rows[i].pri, rows[i].run_state, rows[i].flags);
+        }
+        append_fmt(out, cap, &pos, "]}\n");
+        send_http_json(cfd, 200, "OK", out);
+        free(rows);
+        free(out);
         close(cfd);
         return;
     }

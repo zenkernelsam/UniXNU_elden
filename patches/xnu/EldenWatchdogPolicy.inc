@@ -1421,7 +1421,7 @@ done:
                 if (strcmp(marg, "ipad8,9") == 0) {
                     memcpy(want_model, "ipad8,9", 8);
                 } else if (strcmp(marg, "ipad13,4") == 0) {
-                    memcpy(want_model, "ipad13,4-v8", 12);
+                    memcpy(want_model, "ipad13,4-v9", 12);
                 }
             }
             unsigned sc_arg = 1u;

@@ -400,8 +400,10 @@ bool ArmDTPlatform::configure (IOService *provider)
           if (PE_parse_boot_argn ("elden-subtype", &subTypeArg, sizeof (subTypeArg)) && subTypeArg > 0) {
             stVal = (uint32_t)subTypeArg;
           } else if (strcmp (modelArg, "ipad13,4") == 0) {
-            /* G16.1-UX-02: Decouple elden-screen-class=14 from 2732; default J517AP 11-inch subtype 2388. */
-            stVal = 2388u;
+            unsigned scArg = 1u;
+            (void)PE_parse_boot_argn ("elden-screen-class", &scArg, sizeof (scArg));
+            /* Restore sc14 -> 2732 alignment for iPadOS InputUI soft keyboard (4B pager handles fullscreen). */
+            stVal = (scArg == 14u) ? 2732u : 2388u;
           }
           if (stVal > 0) {
             if (OSData *stData = OSData::withBytes (&stVal, sizeof (stVal))) {
@@ -463,7 +465,9 @@ bool ArmDTPlatform::configure (IOService *provider)
         }
         unsigned logSubType = 0;
         if (!PE_parse_boot_argn ("elden-subtype", &logSubType, sizeof (logSubType)) || logSubType == 0) {
-          logSubType = (strcmp (modelArg, "ipad13,4") == 0) ? 2388u : 0u;
+          unsigned scLogArg = 1u;
+          (void)PE_parse_boot_argn ("elden-screen-class", &scLogArg, sizeof (scLogArg));
+          logSubType = (strcmp (modelArg, "ipad13,4") == 0) ? ((scLogArg == 14u) ? 2732u : 2388u) : 0u;
         }
         IOLog ("ELDEN_UX model_override=%s board=%s chip_id=0x%x board_id=0x%x subtype=%u soc_gen=%s (opt-in elden-model=%s)\n",
                mStr, boardStr, setIds ? chipId : 0u, setIds ? boardId : 0u, logSubType,

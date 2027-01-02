@@ -431,6 +431,44 @@ def parse_gpuaddon_ngpuadd2(gpu_b: bytes) -> list[tuple[str, int, int, bytes]]:
     return entries
 
 
+def build_gpuaddon_ngpuadd2(entries: list[tuple[str, int, int, bytes]]) -> bytes:
+    entries = sorted(entries, key=lambda x: x[0])
+    body = bytearray()
+    for rel, mode, rs, packed in entries:
+        enc = rel.encode('utf-8') + b'\0'
+        body += struct.pack('<IIQQ', len(enc), mode, rs, len(packed))
+        body += enc + bytes(-len(enc) % 8)
+        body += packed + bytes(-len(packed) % 8)
+    return b'NGPUADD2' + struct.pack('<IIQ', len(entries), 0, 24 + len(body)) + bytes(body)
+
+
+def patch_trustcache_add(tc: bytes, extra_hashes: list[bytes]) -> bytes:
+    mcnt = struct.unpack_from('<I', tc, 0)[0]
+    moffs = list(struct.unpack_from(f'<{mcnt}I', tc, 4))
+    mods = [tc[o:(moffs[i + 1] if i + 1 < mcnt else len(tc))] for i, o in enumerate(moffs)]
+    existing = set()
+    for mod in mods:
+        ver, _uuid, ecnt = struct.unpack_from('<I16sI', mod, 0)
+        esz = 22 if ver == 1 else 24
+        for j in range(ecnt):
+            existing.add(mod[24 + j * esz:24 + j * esz + 20])
+    new_hashes = sorted(set(h for h in extra_hashes if h not in existing))
+    if not new_hashes:
+        return tc
+    entry_tail = mods[-1][44:48]
+    uuid = hashlib.sha256(b'org.unixnu.elden.g162ab_stageb:' + b''.join(new_hashes)).digest()[:16]
+    mods.append(struct.pack('<I16sI', 2, uuid, len(new_hashes)) + b''.join(h + entry_tail for h in new_hashes))
+    new_cnt = len(mods)
+    hdr_sz = ((4 + 4 * new_cnt) + 15) & ~15
+    hdr = bytearray(hdr_sz)
+    struct.pack_into('<I', hdr, 0, new_cnt)
+    off = hdr_sz
+    for i, m in enumerate(mods):
+        struct.pack_into('<I', hdr, 4 + 4 * i, off)
+        off += len(m)
+    return bytes(hdr) + b''.join(mods)
+
+
 def build_all() -> None:
     if WORK.exists():
         shutil.rmtree(WORK)
@@ -638,10 +676,31 @@ def build_all() -> None:
     record('EldenBootDiagExport.o', 'xnu-obj', bde_obj, ['patches/xnu/EldenBootDiagExport.c'])
     print('[PASS] 1c. EldenBootDiagExport.o (0 FP/SIMD)', flush=True)
 
+    # Optional updated elden-laninstalld (bare /gpu-diag + /kthreads)
+    lan_swap_bin = OUT_WIN / 'elden-laninstalld-g162ab-arm64'
+    lan_swap_cdh_p = OUT_WIN / 'elden-laninstalld-g162ab-arm64.cdhash'
+    lan_swap_cdh_hex = ''
+    if lan_swap_bin.is_file() and lan_swap_cdh_p.is_file():
+        lan_swap_cdh_hex = lan_swap_cdh_p.read_text('utf-8').strip().lower()
+        _require(re.fullmatch(r'[0-9a-f]{40}', lan_swap_cdh_hex) is not None, f'bad laninstalld cdhash: {lan_swap_cdh_hex!r}')
+
     # 1d. kern_exec.o (job 584) atop StageB ke_bsd_dir (preserves FairPlay hooks) + fresh EldenWatchdogPolicy.inc from MAIN
     ke_dir = WORK / 'ke_bsd_dir'
     shutil.copytree(STAGEB_WORK / 'ke_bsd_dir', ke_dir)
     shutil.copy2(MAIN / 'patches/xnu/EldenWatchdogPolicy.inc', ke_dir / 'EldenWatchdogPolicy.inc')
+    if lan_swap_cdh_hex:
+        ic_path = ke_dir / 'EldenIconCpuCommon.inc'
+        ic_text = ic_path.read_text('utf-8')
+        new_c_bytes = ','.join(f'0x{lan_swap_cdh_hex[i:i+2]}' for i in range(0, 40, 2))
+        ic_new, ic_n = re.subn(
+            r'(static const unsigned char expected_laninstalld\[20\]=\{)[^}]+(\};)',
+            rf'\g<1>{new_c_bytes}\g<2>',
+            ic_text,
+            count=1,
+        )
+        _require(ic_n == 1, 'Failed to patch expected_laninstalld[20] in EldenIconCpuCommon.inc')
+        ic_path.write_text(ic_new, 'utf-8')
+        print(f'[INFO] 1d. Updated expected_laninstalld CDHash -> {lan_swap_cdh_hex}', flush=True)
     old_ke_ov = json.loads((STAGEB_WORK / 'kern_exec.overlay.json').read_text('utf-8'))
     for r in old_ke_ov.get('roots', []):
         ec = r.get('external-contents', '')
@@ -655,16 +714,18 @@ def build_all() -> None:
                     '/stage7-fullstack-g162ab-stageb-110g/ke_bsd_dir/',
                 )
     patch_vfs_overlay(old_ke_ov, {'EldenWatchdogPolicy.inc': str(ke_dir / 'EldenWatchdogPolicy.inc')})
+    if lan_swap_cdh_hex:
+        patch_vfs_overlay(old_ke_ov, {'EldenIconCpuCommon.inc': str(ke_dir / 'EldenIconCpuCommon.inc')})
     ke_ov_p = WORK / 'kern_exec.overlay.json'
     ke_ov_p.write_text(json.dumps(old_ke_ov), 'utf-8')
     ke_obj = WORK / 'kern_exec.o'
     compile_xnu_tu('584', ke_obj, 'compile-kern_exec-g162ab', ke_ov_p, xnu_bsd_cwd, [str(ke_dir), str(MAIN / 'patches/xnu')], rewrite_mac_root=True)
     assert_sym_parity(STAGEB_WORK / 'kern_exec.o', ke_obj, 'kern_exec.o')
     ke_bytes = ke_obj.read_bytes()
-    for tok in (b'ELDEN_FPDEC', b'ipad13,4-v8', b'elden-subtype'):
+    for tok in (b'ELDEN_FPDEC', b'ipad13,4-v9', b'elden-subtype'):
         _require(tok in ke_bytes, f'kern_exec.o missing expected StageB/UX token: {tok!r}')
     record('kern_exec.o', 'xnu-obj', ke_obj, ['StageB ke_bsd_dir', 'patches/xnu/EldenWatchdogPolicy.inc'])
-    print('[PASS] 1d. kern_exec.o (StageB FairPlay preserved + ipad13,4-v8, 0 FP/SIMD)', flush=True)
+    print('[PASS] 1d. kern_exec.o (StageB FairPlay preserved + ipad13,4-v9, 0 FP/SIMD)', flush=True)
 
     # 1e. vm_unix.o (job 677) with G16.1-UX-02 4B fullscreen pager patch directly from patches/xnu/elden-screen-class-21h461.patch
     v4d_vm_text = (V4D_WORK / 'vm_unix.c').read_text('utf-8')
@@ -2262,7 +2323,7 @@ def build_all() -> None:
     for tok in (
         b'ELDEN_FPDEC_LAUNCH', b'ELDEN_ANISETTED_LAUNCH', b'ELDEN_SAPD_LAUNCH', b'elden_fp',
         b'libunixnu_apple_auth_store.dylib', b'ELDEN_SB_FULLSCREEN', b'ELDEN_SCREEN_CLASS',
-        b'elden-sb-fullscreen', b'ipad13,4-v8', b'elden-gpu-max-opp', b'elden-gpu-idle-filter',
+        b'elden-sb-fullscreen', b'ipad13,4-v9', b'elden-gpu-max-opp', b'elden-gpu-idle-filter',
         b'late-attach KEV_DL_IF_ATTACHED', b'ELDEN_DATA RESET_FENCE_FROM_HALT',
     ):
         _require(tok in nb, f'native.macho missing required token: {tok!r}')
@@ -2326,7 +2387,25 @@ def build_all() -> None:
     uefi_b = decomp_v4d[0x1000:fat_off]
 
     # Verify StageB FairPlay assets + XR10 Metal bundle inside v4d gpuaddon
-    gpu_entries = {rel: (rs, packed) for rel, _mode, rs, packed in parse_gpuaddon_ngpuadd2(gpu_v4d)}
+    gpu_list = parse_gpuaddon_ngpuadd2(gpu_v4d)
+    if lan_swap_cdh_hex:
+        lan_bytes = lan_swap_bin.read_bytes()
+        _require(b'/kthreads' in lan_bytes and b'buffered_bytes=0' in lan_bytes, 'swapped laninstalld missing /kthreads or bare /gpu-diag fix')
+        lan_packed = zlib.compress(lan_bytes, level=9)
+        swapped = 0
+        new_gpu_list = []
+        for rel, mode, rs, packed in gpu_list:
+            if rel == 'bin/elden-laninstalld':
+                new_gpu_list.append((rel, mode, len(lan_bytes), lan_packed))
+                swapped += 1
+            else:
+                new_gpu_list.append((rel, mode, rs, packed))
+        _require(swapped == 1, f'expected 1 bin/elden-laninstalld in gpuaddon, got {swapped}')
+        gpu_v4d = build_gpuaddon_ngpuadd2(new_gpu_list)
+        gpu_list = new_gpu_list
+        tc_v4d = patch_trustcache_add(tc_v4d, [bytes.fromhex(lan_swap_cdh_hex)])
+        print(f'[PASS] 13a-swap. bin/elden-laninstalld -> {len(lan_bytes)} B CDHash={lan_swap_cdh_hex} (trustcache updated)', flush=True)
+    gpu_entries = {rel: (rs, packed) for rel, _mode, rs, packed in gpu_list}
     for req_rel in (
         'addons/NativeAdrenoMetalV2.bundle/NativeAdrenoMetalV2',
         'bin/fpdec_y700',
