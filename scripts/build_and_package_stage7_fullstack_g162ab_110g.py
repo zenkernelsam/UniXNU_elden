@@ -2139,12 +2139,29 @@ def build_all() -> None:
     assert_sym_parity(w142_ar_dir / 'AudioReachTopology.o', new_art_o, 'AudioReachTopology.o')
     record('AudioReachTopology.o', 'libEldenWave142Hw2Guards.a', new_art_o, ['drivers/EldenAudio/AudioReachTopology.c', 'drivers/EldenAudio/EldenAudioSafetyGate.h'])
 
+    new_tl_o = WORK / 'EldenTouchLatch.o'
+    tl_dir = MAIN / 'drivers/EldenNvt36536'
+    run([
+        CLANG, '-target', 'arm64-apple-ios17.0', '-std=c11', '-O2',
+        '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-mgeneral-regs-only',
+        *MACRO_PREFIX_FLAGS, '-I', str(tl_dir),
+        '-c', str(tl_dir / 'EldenTouchLatch.c'), '-o', str(new_tl_o),
+    ], 'compile-EldenTouchLatch-g162ab', WORK)
+    assert_zero_fp(new_tl_o, 'EldenTouchLatch.o')
+    _require(mod_init_size(new_tl_o) == 0, 'EldenTouchLatch mod_init != 0')
+    assert_sym_parity(w142_ar_dir / 'EldenTouchLatch.o', new_tl_o, 'EldenTouchLatch.o')
+    record('EldenTouchLatch.o', 'libEldenWave142Hw2Guards.a', new_tl_o, [
+        'drivers/EldenNvt36536/EldenTouchLatch.c',
+        'drivers/EldenNvt36536/EldenTouchLatch.h',
+    ])
+
     new_w142_ar = repack_archive(w142_ar_dir, 'libEldenWave142Hw2Guards.a', {
         'EldenWifiR159Keepalive.o': new_r159_o,
         'AudioPcm.o': new_aud_o,
         'AudioReachTopology.o': new_art_o,
+        'EldenTouchLatch.o': new_tl_o,
     }, 'libEldenWave142Hw2Guards-g162ab')
-    print('[PASS] 11. libEldenWave142Hw2Guards.a rebuilt (R159+11d + AudioPcm + AudioReachTopology, 0 FP/SIMD)', flush=True)
+    print('[PASS] 11. libEldenWave142Hw2Guards.a rebuilt (R159+11d + AudioPcm + AudioReachTopology + EldenTouchLatch, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
     # 11c. libEldenRtc.a: Native.o (includes EldenAudioSafetyGate.c per-channel DC fix)

@@ -190,12 +190,23 @@ static void test_touch_latch(void) {
     elden_touch_latch_restore(&st, &io);
     assert(!st.armed && mc.cfg == 0x00000200U);
 
-    /* Stuck-latch fallback after 64 empty reads */
+    assert(sizeof(EldenTouchLatchState) == 20U);
+    /* Idle polls without a latched falling edge must NOT disarm the latch. */
     assert(elden_touch_latch_arm(&st, &io));
-    for (uint32_t i = 0U; i < 63U; ++i) assert(elden_touch_latch_note_read(&st, &io, false));
+    for (uint32_t i = 0U; i < 200U; ++i) assert(elden_touch_latch_note_read(&st, &io, false));
+    assert(st.armed && !st.disabled_stuck && st.empty_edges == 0U && mc.cfg == 0x00000218U);
+
+    /* Stuck-latch fallback after 64 consecutive latched-edge + empty-read pairs. */
+    for (uint32_t i = 0U; i < 63U; ++i) {
+        mc.sts = 1U;
+        assert(elden_touch_latch_take_edge(&st, &io));
+        assert(elden_touch_latch_note_read(&st, &io, false));
+    }
+    mc.sts = 1U;
+    assert(elden_touch_latch_take_edge(&st, &io));
     assert(!elden_touch_latch_note_read(&st, &io, false));
-    assert(st.disabled_stuck && mc.cfg == 0x00000200U);
-    printf("PASS EldenTouchLatch (GPIO 162 falling 0x18 + <=30ms + DT2W restore)\n");
+    assert(st.disabled_stuck && !st.armed && mc.cfg == 0x00000200U);
+    printf("PASS EldenTouchLatch (GPIO 162 falling 0x18 + <=30ms + DT2W restore + idle-safe)\n");
 }
 
 static void test_ufs_ah8_screen(void) {

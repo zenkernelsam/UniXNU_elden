@@ -27,6 +27,7 @@ bool elden_touch_latch_arm(EldenTouchLatchState *st, const EldenTouchLatchIo *io
     io->write32(io->ctx, ELDEN_TOUCH_LATCH_INTR_STS_OFF, 0U);
     st->saved_intr_cfg = old_cfg;
     st->armed = true;
+    st->edge_pending = false;
     st->empty_edges = 0U;
     return true;
 }
@@ -38,6 +39,7 @@ void elden_touch_latch_restore(EldenTouchLatchState *st, const EldenTouchLatchIo
         io->write32(io->ctx, ELDEN_TOUCH_LATCH_INTR_STS_OFF, 0U);
     }
     st->armed = false;
+    st->edge_pending = false;
     st->empty_edges = 0U;
 }
 
@@ -48,6 +50,7 @@ bool elden_touch_latch_take_edge(EldenTouchLatchState *st, const EldenTouchLatch
     /* Clear BEFORE SPI read so an edge arriving mid-SPI stays latched. */
     io->write32(io->ctx, ELDEN_TOUCH_LATCH_INTR_STS_OFF, 0U);
     st->latch_wakes++;
+    st->edge_pending = true;
     return true;
 }
 
@@ -57,8 +60,14 @@ bool elden_touch_latch_note_read(EldenTouchLatchState *st,
     if (!st || !st->armed) return false;
     if (had_data) {
         st->empty_edges = 0U;
+        st->edge_pending = false;
         return true;
     }
+    if (!st->edge_pending) {
+        /* Idle poll without a latched falling edge must not trip stuck-latch fallback. */
+        return true;
+    }
+    st->edge_pending = false;
     st->empty_edges++;
     if (st->empty_edges >= ELDEN_TOUCH_STUCK_EMPTY_LIMIT) {
         elden_touch_latch_restore(st, io);

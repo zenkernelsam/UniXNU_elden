@@ -35,11 +35,15 @@ extern "C" {
 typedef struct {
     bool     armed;
     bool     disabled_stuck;
+    bool     edge_pending;
     uint32_t saved_intr_cfg;
     uint32_t empty_edges;
     uint32_t latch_wakes;
     uint32_t latch_refused;
 } EldenTouchLatchState;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+_Static_assert(sizeof(EldenTouchLatchState) == 20U, "EldenTouchLatchState ABI size must remain 20 B");
+#endif
 
 typedef struct {
     void *ctx;
