@@ -187,7 +187,8 @@ static void test_phase2_source_contracts() {
     const auto ld_src = read_text("userland/laninstalld/elden_laninstalld.c");
     assert(ld_src.find("ok=1 buffered_bytes=0 vm.swapin_iotier_boost=%d") != std::string::npos);
     assert(ld_src.find("strcmp(target, \"/kthreads\") == 0") != std::string::npos);
-    assert(ld_src.find("kFlavorListThreads = 6, kFlavorThreadInfo = 5") != std::string::npos);
+    assert(ld_src.find("kFlavorThreadId64Info = 15") != std::string::npos);
+    assert(ld_src.find("kFlavorListThreadIds = 28") != std::string::npos);
     assert(armdt.find("subtype=%u") != std::string::npos);
     assert(armdt.find("\"H14G\"") != std::string::npos);
 

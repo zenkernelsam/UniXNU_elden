@@ -3106,12 +3106,28 @@ static void handle_client(int cfd) {
             int32_t  pth_maxpriority;
             char     pth_name[64];
         };
-        enum { kMaxTids = 512, kFlavorListThreads = 6, kFlavorThreadInfo = 5 };
+        enum {
+            kMaxTids = 512,
+            kFlavorThreadInfo = 5,
+            kFlavorListThreads = 6,
+            kFlavorThreadId64Info = 15,
+            kFlavorListThreadIds = 28
+        };
         uint64_t tids[kMaxTids];
         memset(tids, 0, sizeof(tids));
+        int list_flavor = kFlavorListThreadIds;
+        int info_flavor = kFlavorThreadId64Info;
         errno = 0;
-        int list_bytes = s_kt_pidinfo(pid, kFlavorListThreads, 0, tids, (int)sizeof(tids));
+        int list_bytes = s_kt_pidinfo(pid, list_flavor, 0, tids, (int)sizeof(tids));
         int list_errno = errno;
+        if (list_bytes <= 0) {
+            list_flavor = kFlavorListThreads;
+            info_flavor = kFlavorThreadInfo;
+            memset(tids, 0, sizeof(tids));
+            errno = 0;
+            list_bytes = s_kt_pidinfo(pid, list_flavor, 0, tids, (int)sizeof(tids));
+            list_errno = errno;
+        }
         if (list_bytes <= 0) {
             char err_buf[192];
             snprintf(err_buf, sizeof(err_buf),
@@ -3151,7 +3167,7 @@ static void handle_client(int cfd) {
             struct elden_proc_threadinfo ti;
             memset(&ti, 0, sizeof(ti));
             errno = 0;
-            int got = s_kt_pidinfo(pid, kFlavorThreadInfo, tids[i], &ti, (int)sizeof(ti));
+            int got = s_kt_pidinfo(pid, info_flavor, tids[i], &ti, (int)sizeof(ti));
             if (got != (int)sizeof(ti)) {
                 info_fails++;
                 last_err = errno;
