@@ -663,6 +663,9 @@ static __attribute__((noinline)) bool runStep2Shift64(FlipRuntime &rt) {
 }
 
 static void dpuFlipWorker(void * /*arg*/, wait_result_t /*wr*/) {
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-dpu-flip");
+#endif
     FlipRuntime &rt = gFlip;
     __atomic_store_n(&rt.running, 1u, __ATOMIC_RELEASE);
 

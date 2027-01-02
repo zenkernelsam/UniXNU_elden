@@ -1301,10 +1301,14 @@ static constexpr EldenGpuBootLogProvider boot_log_export_put=nullptr;''')
                       (g.submit&&g.submit->poisoned())?1u:0u,(g.ring&&g.ring->poisoned())?1u:0u);
             }''')
     s=once(s,'        IOSleep(1);\n        if(!gMailboxOwner',
+        '        static uint32_t mbIdleStreak=0u;\n'
         '        const uint32_t mbScreenOff=(&elden_screen_off_state!=nullptr)?(__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u):0u;\n'
-        '        const unsigned mbSleepMs=mbScreenOff?100u:((!gMailboxOwner||!gMailboxWords)?20u:1u);\n'
+        '        const unsigned mbSleepMs=mbScreenOff?100u:((!gMailboxOwner||!gMailboxWords)?20u:((mbIdleStreak<20u)?1u:((mbIdleStreak<60u)?5u:25u)));\n'
         '        IOSleep(mbSleepMs);\n'
         '        if(eldenGpuClosed(&eldenGate)){thread_terminate(current_thread());return;}\n        if(!gMailboxOwner')
+    s=once(s,'        if(request==last || request==gMailboxWords[2])continue;\n        last=request;',
+        '        if(request==last || request==gMailboxWords[2]){if(mbIdleStreak<100u)mbIdleStreak++;continue;}\n'
+        '        mbIdleStreak=0u;\n        last=request;')
     # Gate complete calls, including sections where existing code drops g.lock.
     for signature,refusal in [('bool AGXDeviceUserClient::mount(', 'false'),
         ('static IOReturn runCore(AGXDeviceUserClient *connection,', 'kIOReturnNotReady'),

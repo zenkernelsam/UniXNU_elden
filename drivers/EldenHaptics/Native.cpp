@@ -211,6 +211,9 @@ static bool process(Context *c){
 }
 static bool publish(Context *);
 static void worker(void *,wait_result_t){
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-haptics");
+#endif
     for(unsigned i=0;i<3000&&!__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)&&
         (!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted);i++)IOSleep(10);
     if(__atomic_load_n(&stop_requested,__ATOMIC_ACQUIRE)||!elden_recovery_armed()||native_owner_data_status||!elden_init_exec_accepted){finish_without_hardware(-19);thread_terminate(current_thread());return;}

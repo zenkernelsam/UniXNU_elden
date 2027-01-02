@@ -248,6 +248,9 @@ static bool prepare_firmware(Context *c,unsigned mode){
 static void worker(void *arg,wait_result_t){
     unsigned mode=(unsigned)(uintptr_t)arg;
     bool retained=false;
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-bt-host");
+#endif
     unsigned boot_state=EldenBtBootUnavailable;
     uint64_t boot_epoch=0;uint16_t boot_manufacturer=0,boot_patch=0;
     uint8_t boot_address[6]={};

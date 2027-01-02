@@ -615,6 +615,9 @@ static void governorFull8Report(const char *phase, uint64_t started, uint64_t hz
         govTouchBurst.bursts, govTouchBurst.suppressed);
 }
 static void governorFull8Worker(void) {
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-cpu-gov");
+#endif
     unsigned idle = 0;
     if (!__atomic_compare_exchange_n(&governorRun, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     bool owned = false, clean = true; uint32_t epoch = 0;

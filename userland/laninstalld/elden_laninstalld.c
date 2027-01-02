@@ -3139,9 +3139,6 @@ static void handle_client(int cfd) {
         }
         int ntids = list_bytes / (int)sizeof(uint64_t);
         if (ntids > kMaxTids) ntids = kMaxTids;
-        mach_timebase_info_data_t tb = { 1, 1 };
-        (void)mach_timebase_info(&tb);
-        if (tb.denom == 0) { tb.numer = 1; tb.denom = 1; }
         struct elden_kt_row {
             uint64_t tid;
             uint64_t user_ms;
@@ -3175,10 +3172,9 @@ static void handle_client(int cfd) {
             }
             struct elden_kt_row *r = &rows[nrows++];
             r->tid = tids[i];
-            uint64_t u_ns = (uint64_t)((__uint128_t)ti.pth_user_time * tb.numer / tb.denom);
-            uint64_t s_ns = (uint64_t)((__uint128_t)ti.pth_system_time * tb.numer / tb.denom);
-            r->user_ms = u_ns / 1000000ULL;
-            r->sys_ms = s_ns / 1000000ULL;
+            /* XNU bsd_kern.c:1094-1095 already returns pth_user_time/pth_system_time in ns. */
+            r->user_ms = ti.pth_user_time / 1000000ULL;
+            r->sys_ms = ti.pth_system_time / 1000000ULL;
             r->cpu_ms = r->user_ms + r->sys_ms;
             r->cpu_usage = ti.pth_cpu_usage;
             r->pri = ti.pth_curpri;

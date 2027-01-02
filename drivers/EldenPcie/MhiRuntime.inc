@@ -107,6 +107,9 @@ static int runtime_finish(Context *c){
     return rc;
 }
 static void runtime_run(Context *c){
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-wifi-pcie");
+#endif
     c->runtime_stage=1;int rc=transport_msi_admit(c);
     if(!rc&&elden_recovery_deadline_remaining()<60)rc=-11;
     static const char *const files[]={"amss.bin","m3.bin","aux_ucode.bin","tmel.bin","regdb.bin","board.bin"};

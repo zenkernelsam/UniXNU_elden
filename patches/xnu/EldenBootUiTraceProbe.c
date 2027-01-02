@@ -242,11 +242,20 @@ static __attribute__((noinline)) int elden_kthread_format(
     return 0;
 }
 
-/* Phase 1: Match kernel_task threads by exact/substring name, or kernel_task itself. */
+/* Phase 1: Match kernel_task threads by exact #<tid>, exact/substring name, or kernel_task itself. */
 static __attribute__((noinline)) int elden_kthread_scan_kernel(
     const char *needle, int want_ktask, char *out, unsigned size)
 {
     if (!kernel_task || !task_lock_try(kernel_task)) return -1;
+    uint64_t target_tid = 0ull;
+    if (needle[0] == '#' && needle[1] >= '0' && needle[1] <= '9') {
+        uint64_t parsed = 0ull;
+        unsigned i = 1u;
+        for (; needle[i] >= '0' && needle[i] <= '9' && i < 21u; ++i) {
+            parsed = parsed * 10ull + (uint64_t)(needle[i] - '0');
+        }
+        if (needle[i] == 0) target_tid = parsed;
+    }
     uint64_t best_frames[6] = {0};
     char tn[48];
     char best_name[48];
@@ -262,11 +271,13 @@ static __attribute__((noinline)) int elden_kthread_scan_kernel(
         tn[0] = 0;
         thread_get_thread_name(thread, tn);
         int rank = 0;
-        if (tn[0] && strcmp(tn, needle) == 0) {
+        if (target_tid != 0ull && thread->thread_id == target_tid) {
+            rank = 4; /* exact kernel thread_id */
+        } else if (target_tid == 0ull && tn[0] && strcmp(tn, needle) == 0) {
             rank = 3; /* exact kernel thread name */
-        } else if (tn[0] && elden_str_contains_ci(tn, needle)) {
+        } else if (target_tid == 0ull && tn[0] && elden_str_contains_ci(tn, needle)) {
             rank = 2; /* substring kernel thread name */
-        } else if (want_ktask && best_rank == 0) {
+        } else if (target_tid == 0ull && want_ktask && best_rank == 0) {
             rank = 1; /* kernel_task representative thread */
         }
         if (rank <= best_rank) continue;
@@ -293,9 +304,11 @@ static __attribute__((noinline)) int elden_kthread_scan_kernel(
         best_pri = pri;
         best_event = event;
         memcpy(best_frames, frames, sizeof(best_frames));
-        strlcpy(best_name, (rank == 1 && !tn[0]) ? "kernel_task" : (tn[0] ? tn : "kernel_task"),
+        strlcpy(best_name,
+                (rank == 4) ? (tn[0] ? tn : needle) :
+                ((rank == 1 && !tn[0]) ? "kernel_task" : (tn[0] ? tn : "kernel_task")),
                 sizeof(best_name));
-        if (best_rank == 3) break;
+        if (best_rank >= 3) break;
     }
     task_unlock(kernel_task);
 

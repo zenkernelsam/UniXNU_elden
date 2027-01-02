@@ -650,6 +650,33 @@ def build_all() -> None:
     record('sched_clutch.o', 'xnu-obj', sc_obj, ['patches/xnu/EldenBaldurEdge.h', 'patches/xnu/EldenSchedEdge6Plus2.h'])
     print('[PASS] 1b. sched_clutch.o (0 FP/SIMD)', flush=True)
 
+    # 1f. EldenBootUiTraceProbe.o (#<tid> exact kernel_task lookup)
+    uit_obj = WORK / 'EldenBootUiTraceProbe.o'
+    uit_ov = json.loads((REC_WORK / 'xnu_objs/sched_clutch.overlay.json').read_text('utf-8'))
+    uit_ov_p = WORK / 'EldenBootUiTraceProbe.overlay.json'
+    uit_ov_p.write_text(json.dumps(uit_ov), 'utf-8')
+    uit_cmd = strip_ubsan_and_fp(list(xres['106']['command']))
+    uit_cmd[uit_cmd.index('-ivfsoverlay') + 1] = str(uit_ov_p)
+    for i in range(len(uit_cmd) - 1, -1, -1):
+        if uit_cmd[i] == '-o':
+            uit_cmd[i + 1] = str(uit_obj)
+        elif uit_cmd[i].endswith('sched_clutch.c'):
+            uit_cmd[i] = str(MAIN / 'patches/xnu/EldenBootUiTraceProbe.c')
+        elif uit_cmd[i] == '-MF':
+            del uit_cmd[i:i + 2]
+        elif uit_cmd[i] in ('-MD', '-MMD', '-MT'):
+            if uit_cmd[i] == '-MT':
+                del uit_cmd[i:i + 2]
+            else:
+                del uit_cmd[i]
+    inso = uit_cmd.index('-o')
+    uit_cmd = uit_cmd[:inso] + ['-target-feature', '-neon', '-target-feature', '-fp-armv8', '-I', str(MAIN / 'patches/xnu')] + uit_cmd[inso:]
+    run(uit_cmd, 'compile-EldenBootUiTraceProbe-g162ab', xnu_osfmk_cwd)
+    assert_zero_fp(uit_obj, 'EldenBootUiTraceProbe.o')
+    _require(mod_init_size(uit_obj) == 0, 'EldenBootUiTraceProbe mod_init != 0')
+    record('EldenBootUiTraceProbe.o', 'xnu-obj', uit_obj, ['patches/xnu/EldenBootUiTraceProbe.c'])
+    print('[PASS] 1f. EldenBootUiTraceProbe.o (#<tid>, 0 FP/SIMD)', flush=True)
+
     # 1c. EldenBootDiagExport.o
     bde_obj = WORK / 'EldenBootDiagExport.o'
     bde_ov = json.loads((REC_WORK / 'xnu_objs/master_standalone.overlay.json').read_text('utf-8'))
@@ -970,7 +997,7 @@ def build_all() -> None:
     run(dcmd, 'compile-NativeLegacyDisplay-g162ab', gpu_cwd)
     strip_mod_init_if_needed(raw_disp_o, new_disp_o, 'NativeLegacyDisplay')
     assert_zero_fp(new_disp_o, 'NativeLegacyDisplay.late.o')
-    assert_sym_parity(disp_ar_dir / 'NativeLegacyDisplay.late.o', new_disp_o, 'NativeLegacyDisplay.late.o')
+    assert_sym_parity(disp_ar_dir / 'NativeLegacyDisplay.late.o', new_disp_o, 'NativeLegacyDisplay.late.o', allow_added_undef={'_thread_set_thread_name'})
     record('NativeLegacyDisplay.late.o', 'libNativeLegacyDisplay.late.a', new_disp_o, [
         'profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp',
         'profiles/v104-display-cache/sources/EldenDpuRefresh165.h',
@@ -1208,7 +1235,7 @@ def build_all() -> None:
     pmic_incs = [pmic_src_dir, src_pmic_dir, therm_dir, utherm_dir, wifi_repo_dir, MAIN / 'drivers/EldenPmicTransport', MAIN / 'soc/sm8750/include']
     new_pmic_o = WORK / 'PmicClient.o'
     compile_pmic_job('/PmicClient.cpp', pmic_src_dir / 'PmicClient.cpp', new_pmic_o, 'compile-PmicClient-g162ab', pmic_incs, ['-DELDEN_BATTERY_RUNTIME=1'])
-    assert_sym_parity(pmic_ar_dir / 'PmicClient.o', new_pmic_o, 'PmicClient.o')
+    assert_sym_parity(pmic_ar_dir / 'PmicClient.o', new_pmic_o, 'PmicClient.o', allow_added_undef={'_thread_set_thread_name'})
     record('PmicClient.o', 'libEldenPmicClient.a', new_pmic_o, ['drivers/EldenPmicGlink/PdHighIclSource.py', 'soc/sm8750/include/EldenAdcResources.h'])
 
     new_bat_o = WORK / 'BatteryRuntime.late.o'
@@ -1434,7 +1461,7 @@ def build_all() -> None:
         'compile-WcnPowerNative-g162ab',
         extra_incs=[wcn_hdrs, MAIN / 'soc/sm8750/include'],
     )
-    assert_sym_parity(bt_ar_dir / 'WcnPowerNative.o', new_wcn_o, 'WcnPowerNative.o')
+    assert_sym_parity(bt_ar_dir / 'WcnPowerNative.o', new_wcn_o, 'WcnPowerNative.o', allow_added_undef={'_thread_set_thread_name'})
     assert_battery_temp_ceiling_45c(new_wcn_o, '__ZN12_GLOBAL__N_116root_power_freshEjPj')
     record('WcnPowerNative.o', 'libEldenBluetooth.a', new_wcn_o, [
         'drivers/EldenWifi/SidebandSource.py',
@@ -1566,7 +1593,7 @@ def build_all() -> None:
     assert_zero_fp(new_nat_o, 'Native.o')
     _require(mod_init_size(new_nat_o) == 0, 'rebuilt Native.o has mod_init')
     _require(b'mac-address-wifi0' not in new_nat_o.read_bytes(), 'rebuilt Native.o contains forbidden mac-address-wifi0!')
-    assert_sym_parity(stageb_nat_obj, new_nat_o, 'Native.o')
+    assert_sym_parity(stageb_nat_obj, new_nat_o, 'Native.o', allow_added_undef={'_thread_set_thread_name'})
     assert_battery_temp_ceiling_45c(new_nat_o, '__ZN12_GLOBAL__N_15freshEjPj')
     record('Native.o', 'libEldenPcie.a', new_nat_o, ['drivers/EldenPcie/NativeRuntime.inc', 'drivers/EldenWifi/FactoryMacRuntime.inc'])
     print('[PASS] 7a. Native.o rebuilt clean (zero mac-address-wifi0, 45.0C fresh, 0 FP/SIMD)', flush=True)
@@ -1966,7 +1993,7 @@ def build_all() -> None:
     run(hcmd, 'compile-hap_EldenHapticsNative-g162ab', disp_cwd)
     strip_mod_init_if_needed(raw_hap_o, new_hap_o, 'hap_EldenHapticsNative')
     assert_zero_fp(new_hap_o, 'hap_EldenHapticsNative.late.o')
-    assert_sym_parity(hap_ar_dir / 'hap_EldenHapticsNative.late.o', new_hap_o, 'hap_EldenHapticsNative.late.o', allow_added_undef={'_elden_screen_off_state'})
+    assert_sym_parity(hap_ar_dir / 'hap_EldenHapticsNative.late.o', new_hap_o, 'hap_EldenHapticsNative.late.o', allow_added_undef={'_elden_screen_off_state', '_thread_set_thread_name'})
     record('hap_EldenHapticsNative.late.o', 'libEldenHaptics.a', new_hap_o, ['drivers/EldenHaptics/Native.cpp'])
 
     new_hap_ar = repack_archive(hap_ar_dir, 'libEldenHaptics.a', {
@@ -2252,6 +2279,7 @@ def build_all() -> None:
     obj_swaps = {
         '/cpu.o': str(cpu_obj),
         '/sched_clutch.o': str(sc_obj),
+        '/EldenBootUiTraceProbe.o': str(uit_obj),
         '/EldenBootDiagExport.o': str(bde_obj),
         '/kern_exec.o': str(ke_obj),
         '/vm_unix.o': str(vm_obj),

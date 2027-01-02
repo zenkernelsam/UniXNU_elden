@@ -228,6 +228,9 @@ static void publishUcsi(const EldenUcsiQuery &q) {
         (unsigned)q.events_ready,q.notification_control>>16,q.connector_acks,(unsigned)q.active_connector,q.notifications);
 }
 static void worker(void *,wait_result_t) {
+#if defined(KERNEL)
+    thread_set_thread_name(current_thread(), "elden-pmic");
+#endif
     for(unsigned i=0;i<12000 && (!elden_recovery_armed() || native_owner_data_status!=0 || !elden_init_exec_accepted);++i)IOSleep(10);
     if(!elden_recovery_armed() || native_owner_data_status!=0 || !elden_init_exec_accepted) {
         report("\nELDEN_PMIC refused baseline gate\n");thread_terminate(current_thread());return;
