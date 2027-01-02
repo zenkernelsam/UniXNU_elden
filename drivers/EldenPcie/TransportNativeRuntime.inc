@@ -42,10 +42,8 @@ static int transport_irq_attach(void *,uint32_t id,void(*handler)(void *),void *
 }
 static int transport_irq_mask(void *,uint32_t id,bool mask){return id==EldenMsiIntid?(int)armcpu_spi_mask(id,mask):-22;}
 static void transport_wake(void *p){
-    Context *c=static_cast<Context *>(p);
-    if(__atomic_exchange_n(&c->transport_wake,1u,__ATOMIC_ACQ_REL)==0u){
-        thread_wakeup((event_t)&c->transport_wake);
-    }
+    Context *c=static_cast<Context *>(p);__atomic_store_n(&c->transport_wake,1u,__ATOMIC_RELEASE);
+    thread_wakeup((event_t)&c->transport_wake);
 }
 static void transport_run(Context *c){
     c->transport_stage=1;int rc=transport_admit(c,false);

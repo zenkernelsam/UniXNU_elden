@@ -423,11 +423,9 @@ static inline bool initialize(Control *c,const scmi::Io &io,const Config &cfg,bo
         /* Sprint 16B C1: Lower idle floor from kDefaultFloor=3 (960/1689.6 MHz) to Stock Android 16 floor
          * (Silver OPP 1 = 556.8 MHz, Prime OPP 0 = 1017.6 MHz). */
         domain.floor=cpufreq::clip(d==0u?1u:0u,cap);
-        /* Apple Interactive-First: snappy touch-burst floor (1.55 / 1.85 GHz, gated by
-         * TouchBurstState in RuntimeFull8Core.inc to 180 ms per gesture) and lower continuous
-         * GPU-frame floor (1.15 / 1.40 GHz) so 60-120 fps light games follow real CPU load. */
-        domain.touch=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1550000u:1850000u),cap);
-        domain.gpu=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1152000u:1401600u),cap);
+        /* Wave A (T-04): gentle step-up for touch/UI & light-game responsiveness while keeping low idle floor. */
+        domain.touch=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1824000u:2246400u),cap);
+        domain.gpu=cpufreq::clip(cpufreq::capIndex(c->perf.domain[d],d==0u?1401600u:1689600u),cap);
         domain.launch=cpufreq::clip(domain.launch,cap);
         domain.cap=cpufreq::clip(domain.cap,cap);domain.offCap=cpufreq::clip(domain.offCap,cap);
         if(c->perfMode){

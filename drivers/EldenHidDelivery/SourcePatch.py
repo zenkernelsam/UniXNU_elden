@@ -47,24 +47,11 @@ def derive(name):
         if(!self || !self->inputLoop)return kIOReturnNotReady;
         IOReturn result=kIOReturnNotReady;
         // Worker context only. The publisher serializes the snapshot across
-        // all attempts; W1-C avoids 3x8ms=24ms WorkLoop stalls:
-        // - kIOReturnNotReady (no driver): fail fast immediately.
-        // - kIOReturnBusy (seqlock writer): brief 100us yield.
-        // - kIOReturnNoMemory: bounded 2x1ms retry.
-        unsigned oomRetries=0;
+        // all attempts; Wave A restores StageB v7 non-busy 3x2ms = 6ms wait.
         for(unsigned attempt=0;attempt<4;++attempt){
             result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);
-            if(result==kIOReturnNotReady)break;
-            if(result==kIOReturnBusy){
-                if(attempt!=3)IODelay(100);
-                continue;
-            }
-            if(result==kIOReturnNoMemory){
-                if(++oomRetries<=2)IOSleep(1);
-                else break;
-                continue;
-            }
-            break;
+            if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;
+            if(attempt!=3)IOSleep(2);
         }
         return result;
     }''')

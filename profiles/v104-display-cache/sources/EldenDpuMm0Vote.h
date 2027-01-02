@@ -148,11 +148,11 @@ static __attribute__((noinline)) bool ensureMapped() {
     return gMm0.drv2 != nullptr && gMm0.cmdDbReady != 0u;
 }
 
-static __attribute__((noinline)) void voteKBps(uint32_t avgKBps, uint32_t peakKBps) {
+static __attribute__((noinline)) void voteKBps(uint32_t avgKBps, uint32_t peakKBps, bool force = false) {
     if (!gMm0.mm0Enabled || !ensureMapped()) return;
     const uint32_t ab = mm0Field(avgKBps, gMm0.mm0Unit, gMm0.mm0Width, kMm0BusChannels);
     const uint32_t ib = mm0Field(peakKBps, gMm0.mm0Unit, gMm0.mm0Width, 1u);
-    if (gMm0.voteCount != 0u && ab == gMm0.lastAbVote && ib == gMm0.lastIbVote) return;
+    if (!force && gMm0.voteCount != 0u && ab == gMm0.lastAbVote && ib == gMm0.lastIbVote) return;
 
     Sm8750RpmhCmd cmd = {
         gMm0.mm0Addr,
@@ -224,8 +224,8 @@ static __attribute__((noinline)) void onDisplayOff(bool scanoutStopped) {
 
 static __attribute__((noinline)) void onDisplayOn() {
     if (!gMm0.mm0Enabled) return;
-    if (gMm0.lastAbVote != 0u) return; /* avoid redundant 120 Hz wake vote */
-    voteKBps(scanoutAvgKBps(kVtotal120, kBaseHz), kMm0PeakKBps);
+    /* Wave A: force re-vote on wake instead of skipping via cached lastAbVote. */
+    voteKBps(scanoutAvgKBps(kVtotal120, kBaseHz), kMm0PeakKBps, true);
 }
 
 static __attribute__((noinline)) void shutdown() {

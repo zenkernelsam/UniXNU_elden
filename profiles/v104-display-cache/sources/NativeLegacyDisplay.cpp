@@ -752,7 +752,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000ull;
     }
     uint32_t irqSafetyTimeoutUs() const {
-        return gopT104LocklessFence ? 5000u : 2000u;
+        return gopT104LocklessFence ? 10000u : 2000u;
     }
     void logPllStats(const char *tag) {
         const uint32_t minUs=vsyncPeriodMinUs==0xffffffffu?0u:vsyncPeriodMinUs;

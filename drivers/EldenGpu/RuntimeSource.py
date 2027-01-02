@@ -1039,7 +1039,7 @@ extern "C" void elden_gpu_dcvs_tune_tick(uint32_t outstanding) {
             } else if(want<effMin) {want=effMin;reason=2u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
             else if(want>effMin && busyPct<=(topPct>15u?(topPct-15u):50u)) {
                 const uint32_t streak=__atomic_add_fetch(&dcvsDownStreak,1u,__ATOMIC_ACQ_REL);
-                if(streak>=2u) {want=want-1u;reason=3u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
+                if(streak>=3u) {want=want-1u;reason=3u;__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
             } else {__atomic_store_n(&dcvsDownStreak,0u,__ATOMIC_RELEASE);}
         } else {
             const uint32_t idleWant=elden_gpu_dcvs_idle_target(cur,effMin,quietUs,inColdFloor?1:0,recentDispWait?1:0);

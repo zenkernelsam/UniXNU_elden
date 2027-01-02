@@ -250,10 +250,20 @@ static void test_wave1_offline_contracts() {
     assert(gov_h.find("ScmiGuardScope guard(c);") != std::string::npos);
 
     const auto tr = read_text("drivers/EldenPcie/TransportNativeRuntime.inc");
-    assert(tr.find("__atomic_exchange_n(&c->transport_wake,1u,__ATOMIC_ACQ_REL)==0u") != std::string::npos);
+    assert(tr.find("__atomic_store_n(&c->transport_wake,1u,__ATOMIC_RELEASE);") != std::string::npos);
+    assert(tr.find("__atomic_exchange_n(&c->transport_wake,1u,__ATOMIC_ACQ_REL)==0u") == std::string::npos);
 
     const auto mhi = read_text("drivers/EldenPcie/MhiRuntime.inc");
-    assert(mhi.find("__atomic_store_n(&c->transport_wake,0u,__ATOMIC_RELEASE);") != std::string::npos);
+    assert(mhi.find("__atomic_store_n(&c->transport_wake,0u,__ATOMIC_RELEASE);") == std::string::npos);
+    assert(mhi.find("elden-wifi-pcie") != std::string::npos);
+
+    const auto pmic = read_text("drivers/EldenPmicGlink/PmicClient.cpp");
+    assert(pmic.find("5500u:3000u") != std::string::npos);
+    assert(pmic.find("elden-pmic") != std::string::npos);
+
+    const auto gpu = read_text("drivers/EldenGpu/RuntimeSource.py");
+    assert(gpu.find("if(streak>=3u)") != std::string::npos);
+    assert(gpu.find("mbIdleStreak") != std::string::npos);
 
     const auto vid = read_text("drivers/EldenVideo/PianoVideo.cpp");
     assert(vid.find("(q >= 400u) ? 32u") != std::string::npos);
@@ -279,25 +289,34 @@ static void test_wave1_offline_contracts() {
                              "com.apple.sharingd", "com.apple.nearbyd"}) {
         assert(safe_block.find(keep) == std::string::npos);
     }
+    assert(wdp.find("int clean_opt = 0;") != std::string::npos);
+    assert(wdp.find("(audiomxd_en ? 15u : 16u) : 15u") != std::string::npos);
     const auto lpol = read_text("scripts/h36b_launchd_policy.py");
     assert(lpol.find("com.apple.backupd.plist") != std::string::npos);
     assert(lpol.find("com.apple.mobileaccessoryupdater.plist") != std::string::npos);
 
-    /* W1-C: Dual-VSync HW anchor protection + non-blocking touchNotify + elden-mg-clean reclaimed */
+    /* W1-C / Wave A: Dual-VSync HW anchor protection + non-busy touchNotify + MM0 forced wake + boot-args */
     const auto disp = read_text("profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp");
     assert(disp.find("vsyncLastHwIrqAbs") != std::string::npos);
     assert(disp.find("if(gopVsyncPll)vsyncPllAnchor=doneAbs;") == std::string::npos);
     assert(disp.find("elden_period_est_push(&dispPeriodEst,estInputNs)") != std::string::npos);
+    assert(disp.find("gopT104LocklessFence ? 10000u : 2000u") != std::string::npos);
+
+    const auto mm0 = read_text("profiles/v104-display-cache/sources/EldenDpuMm0Vote.h");
+    assert(mm0.find("if (gMm0.lastAbVote != 0u) return;") == std::string::npos);
+    assert(mm0.find("voteKBps(scanoutAvgKBps(kVtotal120, kBaseHz), kMm0PeakKBps, true);") != std::string::npos);
 
     const auto sp = read_text("drivers/EldenHidDelivery/SourcePatch.py");
-    assert(sp.find("if(result==kIOReturnNotReady)break;") != std::string::npos);
-    assert(sp.find("IODelay(100);") != std::string::npos);
+    assert(sp.find("IOSleep(2)") != std::string::npos);
+    assert(sp.find("IODelay(100)") == std::string::npos);
     assert(sp.find("IOSleep(8)") == std::string::npos);
 
     const auto pkg = read_text("scripts/build_and_package_stage7_fullstack_g162ab_110g.py");
     assert(pkg.find("R1-BT-04") != std::string::npos);
     assert(pkg.find("ELDEN_BT_CLK_GATE") != std::string::npos);
     assert(pkg.find("'NativeHidInput.late.o': new_hid_o") != std::string::npos);
+    assert(pkg.find("elden-touch-fast=1") != std::string::npos);
+    assert(pkg.find("elden-touch-latch=0") != std::string::npos);
     assert(pkg.find("ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))") != std::string::npos);
 
     /* Option B: One-shot pure-scalar smoba Metal cache cleaner */

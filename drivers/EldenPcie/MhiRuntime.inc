@@ -148,9 +148,6 @@ static void runtime_run(Context *c){
         int fault=__atomic_load_n(&c->msi.irq_error,__ATOMIC_ACQUIRE);
         if(fault){rc=fault;break;}
         if(!elden_wifi_smmu_ready()){rc=-5;break;}
-        /* W1-A: Clear edge-triggered wake latch before draining MSI + stepping so
-         * work already visible in this round cannot trigger a phantom second wake. */
-        __atomic_store_n(&c->transport_wake,0u,__ATOMIC_RELEASE);
         /* Drain pending MSI bits before stepping so SleepWatch & L45 see real IRQs. */
         uint32_t msi_bits=elden_pcie_msi_pending(&c->msi);
         if(msi_bits){

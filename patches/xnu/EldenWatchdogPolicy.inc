@@ -928,7 +928,8 @@ elden_smoba_metal_cache_clean_g162(proc_t p, user_addr_t scratch)
     static const char smoba_id[] = "com.tencent.smoba";
     static const char metalib_pfx[] = "metalib_";
     int32_t res = 0;
-    int clean_opt = 1;
+    /* Wave A (R-01): default OFF so PID 1 never runs synchronous recursive unlink at cold boot. */
+    int clean_opt = 0;
     PE_parse_boot_argn("elden-smoba-metal-clean", &clean_opt, sizeof(clean_opt));
     if (clean_opt == 0) {
         printf("ELDEN_SMOBA_METAL_CLEAN clean=0 marker=g162 found=0 msl=0 metalib=0 err=0\n");
@@ -1374,7 +1375,7 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         (prefs_unban ? (audiomxd_en ? policy_unported_prefs_safe_audiomxd : policy_unported_prefs_safe) : policy_unported);
     printf("ELDEN_PREFS_POLICY unban=%u audiomxd=%u svcs=%u\n",
         prefs_unban ? 1u : 0u, (unsigned)audiomxd_en,
-        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 14u : 15u) : 14u));
+        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 15u : 16u) : 15u));
     size_t policy_bytes = strlen(policy);
     if (policy_bytes > 0x1000) return EINVAL;
 

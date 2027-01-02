@@ -366,7 +366,7 @@ static void worker(void *,wait_result_t) {
             if(ucsiEnable==1 && message.size>=4 && messageOwner(message.bytes)==ELDEN_UCSI_OWNER) {
                 int result=elden_ucsi_receive(&ucsi,message.bytes,message.size);
                 if(!ucsi.pending)ucsiDeadline=0;
-                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u))?7500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}
+                if(result==EldenUcsiCycle){const uint32_t ucsiGapMs=(&elden_screen_off_state && (__atomic_load_n(&elden_screen_off_state,__ATOMIC_ACQUIRE)&1u))?5500u:3000u;publishUcsi(ucsi);clock_interval_to_deadline(ucsiGapMs,kMillisecondScale,&ucsiRefresh);clock_interval_to_deadline(10000,kMillisecondScale,&ucsiCommittedExpiry);}
                 continue;
             }
             if(notifyEnable==1 && message.size>=12 && messageOwner(message.bytes)==ELDEN_CHARGE_OWNER &&

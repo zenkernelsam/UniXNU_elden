@@ -1043,35 +1043,10 @@ def build_all() -> None:
     assert_sym_parity(disp_ar_dir / 'EldenUserWaitProbe.o', new_uwp_o, 'EldenUserWaitProbe.o', allow_added_undef={'_clock_get_uptime', '_memcmp'})
     record('EldenUserWaitProbe.o', 'libNativeLegacyDisplay.late.a', new_uwp_o, ['scripts/driver-patches/EldenUserWaitProbe.c'])
 
-    # NativeHidInput.late.o (W1-C atop StageB v7 NativeHidInput.cpp: preserves InRange+118x190mm+ScanTime+Pencil80B)
+    # NativeHidInput.late.o (Wave A T-03: preserve StageB v7 non-busy 3x2ms IOSleep(2) + InRange+118x190mm+ScanTime+Pencil80B)
     hid_txt = (STAGEB_WORK / 'NativeHidInput.cpp').read_text('utf-8')
-    hid_txt = rep_once(
-        hid_txt,
-        '        // Worker context only. The publisher serializes the snapshot across\n'
-        '        // all attempts; Wave 31s2 short retry outside work-loop gate (3x2ms = 6ms max).\n'
-        '        for(unsigned attempt=0;attempt<4;++attempt){\n'
-        '            result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);\n'
-        '            if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;\n'
-        '            if(attempt!=3)IOSleep(2);\n'
-        '        }',
-        '        // Worker context only. W1-C: fail fast on NotReady, 100us yield on Busy, bounded 2x1ms on OOM.\n'
-        '        unsigned oomRetries=0;\n'
-        '        for(unsigned attempt=0;attempt<4;++attempt){\n'
-        '            result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);\n'
-        '            if(result==kIOReturnNotReady)break;\n'
-        '            if(result==kIOReturnBusy){\n'
-        '                if(attempt!=3)IODelay(100);\n'
-        '                continue;\n'
-        '            }\n'
-        '            if(result==kIOReturnNoMemory){\n'
-        '                if(++oomRetries<=2)IOSleep(1);\n'
-        '                else break;\n'
-        '                continue;\n'
-        '            }\n'
-        '            break;\n'
-        '        }',
-        'NativeHidInput.cpp W1-C touchNotify non-blocking retry',
-    )
+    _require('IOSleep(2)' in hid_txt and 'IODelay(100)' not in hid_txt,
+             'StageB NativeHidInput.cpp expected non-busy IOSleep(2) without IODelay(100)')
     new_hid_src = WORK / 'NativeHidInput.cpp'
     new_hid_src.write_text(hid_txt, 'utf-8')
     hid_jidx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/NativeHidInput.cpp'))
@@ -2523,6 +2498,9 @@ def build_all() -> None:
             _require(req in toks, f'{name}: missing required boot-arg {req}')
         _require('elden-mg-clean=1' not in toks, f'{name}: permanent elden-mg-clean=1 should be reclaimed')
         _require('efcc=1' not in toks, f'{name}: forbidden efcc=1 present')
+        _require('elden-smmu-huge=1' not in toks, f'{name}: permanently forbidden elden-smmu-huge=1 present')
+        for req_wa in ('elden-touch-fast=1', 'elden-touch-latch=0', 'elden-touch-burst-ms=220', 'gpu-dcvs-active-min=4', 'elden-prime-first=1'):
+            _require(req_wa in toks, f'{name}: missing Wave A boot-arg {req_wa}')
         tpl = base_tpl.replace(f'args = "{old_args}"', f'args = "{new_args}"', 1)
         _require('amfi_get_out_of_my_way' not in tpl, 'amfi_get_out_of_my_way present in unixnu.toml')
         ident = (
@@ -2578,20 +2556,30 @@ def build_all() -> None:
             'fat_free_bytes': free_b, 'avb_rollback_index': 1738713600,
         }
 
-    # W1-C: Drop permanent elden-mg-clean=1 (+17 B boot-args headroom; stops wiping MobileGestalt every boot)
+    # Wave A (T-01, T-02): gentle boot-args convergence (<= 900 B for 120hz-full, keep all safety locks)
     args_stageb_p0 = ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))
-    args_stageb_p0 = ' '.join(t for t in args_stageb_p0.split() if t != 'elden-mg-clean=1')
+    _drop_wa = {'elden-mg-clean=1', 'elden-cpu-cap0=2496000', 'elden-cpu-cap1=2841600', 'elden-gpu-max-opp=8'}
+    _rep_wa = {
+        'elden-touch-fast=0': 'elden-touch-fast=1',
+        'elden-touch-latch=1': 'elden-touch-latch=0',
+        'elden-touch-burst-ms=180': 'elden-touch-burst-ms=220',
+        'gpu-dcvs-active-min=3': 'gpu-dcvs-active-min=4',
+        'elden-prime-first=0': 'elden-prime-first=1',
+    }
+    args_stageb_p0 = ' '.join(_rep_wa.get(t, t) for t in args_stageb_p0.split() if t not in _drop_wa)
+    args_stageb_p0 = ensure_args(args_stageb_p0, (
+        'elden-touch-fast=1', 'elden-touch-latch=0', 'elden-touch-burst-ms=220',
+        'gpu-dcvs-active-min=4', 'elden-prime-first=1',
+    ))
     images = [
-        make_img('boot-signed-g162ab-stageb-110g-120hz-full.img', args_stageb_p0, tc_v4d, gpu_v4d, max_args=1023),
+        make_img('boot-signed-g162ab-stageb-110g-120hz-full.img', args_stageb_p0, tc_v4d, gpu_v4d, max_args=900),
     ]
-    # Also build matching 120hz-pixreg-bench image using h39c-pixreg's adrenoprobed (198688 B) + same Metal bundle
-    pixreg_ref_img = EDL_WORK / 'stage7-fullstack-h39c-110g/boot-signed-h39c-110g-120hz-pixreg-bench.img'
-    if pixreg_ref_img.is_file():
-        _, _, _, fat_pr = extract_fat(pixreg_ref_img)
-        pr_entries = parse_gpuaddon_ngpuadd2(fat_pr.read('EFI/UniXNU/Payloads/kernel.macho.gpuaddon'))
-        pr_probe = next((e for e in pr_entries if e[0] == 'bin/adrenoprobed'), None)
-        _require(pr_probe is not None and pr_probe[2] == 198688, f'unexpected pixreg adrenoprobed in {pixreg_ref_img}')
-        pr_raw = zlib.decompress(pr_probe[3])
+    # Optional matching 120hz-pixreg-bench image using staged adrenoprobed-pixreg-arm64 (198688 B) + same Metal bundle
+    pixreg_bin_p = OUT_WIN / 'adrenoprobed-pixreg-arm64'
+    if pixreg_bin_p.is_file():
+        pr_raw = pixreg_bin_p.read_bytes()
+        _require(len(pr_raw) == 198688, f'unexpected pixreg adrenoprobed size {len(pr_raw)}')
+        pr_probe = ('bin/adrenoprobed', 0o755, len(pr_raw), zlib.compress(pr_raw, level=9))
         _ncmds = struct.unpack_from('<I', pr_raw, 16)[0]
         _co = 32
         _cso = _css = 0
@@ -2659,7 +2647,7 @@ def build_all() -> None:
         ],
         'pending_opt_in_gates': PENDING_OPT_IN_GATES,
         'promoted_kill_switches': PROMOTED_KILL_SWITCHES,
-        'default_profile_disclosure': 'elden-thermal-profile=0 (85.0C passive / 102.0C cutoff / 45.0C battery), elden-wifi-aspm=0, elden-prime-first=0, efcc=0, elden-audio=0',
+        'default_profile_disclosure': 'elden-thermal-profile=0 (85.0C passive / 102.0C cutoff / 45.0C battery), elden-wifi-aspm=0, elden-prime-first=1, gpu-dcvs-active-min=4, elden-touch-fast=1, elden-touch-latch=0, elden-touch-burst-ms=220, efcc=0, elden-audio=0',
         'images': images,
     }
     mp = OUT_WIN / 'manifest-g162ab-stageb-110g.json'
