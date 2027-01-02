@@ -293,6 +293,15 @@ static void test_wave1_offline_contracts() {
     assert(pkg.find("ELDEN_BT_CLK_GATE") != std::string::npos);
     assert(pkg.find("'NativeHidInput.late.o': new_hid_o") != std::string::npos);
     assert(pkg.find("ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))") != std::string::npos);
+
+    /* Option B: One-shot pure-scalar smoba Metal cache cleaner */
+    for (const char *tok : {"elden_smoba_metal_cache_clean_g162", "ELDEN_SMOBA_METAL_CLEAN",
+                            "NativeAdrenoMetalV2-msl-cache", "metalib_",
+                            ".elden_smoba_metal_clean_g162", "com.tencent.smoba",
+                            "elden-smoba-metal-clean"}) {
+        assert(wdp.find(tok) != std::string::npos);
+    }
+    assert(wdp.find("char meta[2048];") != std::string::npos);
     std::printf("PASS all Wave 1 (W1-A/B/C) offline contracts\n");
 }
 
