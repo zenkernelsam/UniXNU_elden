@@ -536,7 +536,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!request)return false;
         if(isValidated(request))return true;
         for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedEffSurf[i]=nullptr;return true;}
-        return false; /* Goal 16.2B: never silently evict validated[0] when full */
+        const OriginalLegacySwapRequest *pending=pendingSwapRequest();
+        for(unsigned i=0;i<8;++i){
+            const OriginalLegacySwapRequest *e=validated[i];
+            if(e!=pending && e!=gpuRequest && e!=presentPendingReq && e!=latchRequest &&
+               e!=fenceFor && e!=tearFor && e!=rotReqPending){
+                OSSafeReleaseNULL(validatedEffSurf[i]);
+                validated[i]=request;
+                static volatile uint32_t reclaimCount=0u;
+                const uint32_t rc=__atomic_add_fetch(&reclaimCount,1u,__ATOMIC_RELAXED);
+                if(rc<=8u || (rc&63u)==0u){
+                    IOLog("\nELDEN_DISPLAY validated_reclaim count=%u slot=%u\n",rc,i);
+                }
+                return true;
+            }
+        }
+        return false; /* All 8 slots are actively in-flight */
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuLength=0;

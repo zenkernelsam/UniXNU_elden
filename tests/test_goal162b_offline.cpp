@@ -316,8 +316,18 @@ static void test_wave1_offline_contracts() {
     assert(pkg.find("ELDEN_BT_CLK_GATE") != std::string::npos);
     assert(pkg.find("'NativeHidInput.late.o': new_hid_o") != std::string::npos);
     assert(pkg.find("elden-touch-fast=1") != std::string::npos);
-    assert(pkg.find("elden-touch-latch=0") != std::string::npos);
+    assert(pkg.find("elden-touch-latch=1") != std::string::npos);
     assert(pkg.find("ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))") != std::string::npos);
+
+    /* Wave B: stale validated[8] slot reclaim, userland #<tid> kthread lookup, /stack & /signal & HID fix */
+    assert(disp.find("ELDEN_DISPLAY validated_reclaim") != std::string::npos);
+    assert(disp.find("const OriginalLegacySwapRequest *pending=pendingSwapRequest();") != std::string::npos);
+    const auto uit = read_text("patches/xnu/EldenBootUiTraceProbe.c");
+    assert(uit.find("thread->thread_id != target_tid") != std::string::npos);
+    const auto lan = read_text("userland/laninstalld/elden_laninstalld.c");
+    assert(lan.find("strcmp(target, \"/stack\")") != std::string::npos);
+    assert(lan.find("strcmp(target, \"/signal\")") != std::string::npos);
+    assert(lan.find("if (g_iokit_h && (!g_hid_client || !g_hid_dispatch || !g_hid_finger))") != std::string::npos);
 
     /* Option B: One-shot pure-scalar smoba Metal cache cleaner */
     for (const char *tok : {"elden_smoba_metal_cache_clean_g162", "ELDEN_SMOBA_METAL_CLEAN",

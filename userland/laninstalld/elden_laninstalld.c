@@ -32,8 +32,10 @@
 #include <limits.h>
 #include <strings.h>
 #include <sys/time.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach-o/loader.h>
+#include <mach-o/dyld_images.h>
 #include <dispatch/dispatch.h>
 
 /* Minimal Darwin PF_ROUTE ABI for iPhoneOS SDK (net/route.h omitted from iOS SDK) */
@@ -1172,12 +1174,14 @@ static int ensure_hid_client(void) {
     pthread_mutex_lock(&g_hid_mu);
     if (!g_iokit_h) {
         g_iokit_h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
-        if (g_iokit_h) {
-            g_hid_dispatch = (fn_IOHIDEventSystemClientDispatchEvent)dlsym(g_iokit_h, "IOHIDEventSystemClientDispatchEvent");
-            g_hid_kbd = (fn_IOHIDEventCreateKeyboardEvent)dlsym(g_iokit_h, "IOHIDEventCreateKeyboardEvent");
-            g_hid_finger = (fn_IOHIDEventCreateDigitizerFingerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerFingerEvent");
-            g_hid_hand = (fn_IOHIDEventCreateDigitizerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerEvent");
-            g_hid_append = (fn_IOHIDEventAppendEvent)dlsym(g_iokit_h, "IOHIDEventAppendEvent");
+    }
+    if (g_iokit_h && (!g_hid_client || !g_hid_dispatch || !g_hid_finger)) {
+        if (!g_hid_dispatch) g_hid_dispatch = (fn_IOHIDEventSystemClientDispatchEvent)dlsym(g_iokit_h, "IOHIDEventSystemClientDispatchEvent");
+        if (!g_hid_kbd) g_hid_kbd = (fn_IOHIDEventCreateKeyboardEvent)dlsym(g_iokit_h, "IOHIDEventCreateKeyboardEvent");
+        if (!g_hid_finger) g_hid_finger = (fn_IOHIDEventCreateDigitizerFingerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerFingerEvent");
+        if (!g_hid_hand) g_hid_hand = (fn_IOHIDEventCreateDigitizerEvent)dlsym(g_iokit_h, "IOHIDEventCreateDigitizerEvent");
+        if (!g_hid_append) g_hid_append = (fn_IOHIDEventAppendEvent)dlsym(g_iokit_h, "IOHIDEventAppendEvent");
+        if (!g_hid_client) {
             fn_IOHIDEventSystemClientCreateSimpleClient fn_simple =
                 (fn_IOHIDEventSystemClientCreateSimpleClient)dlsym(g_iokit_h, "IOHIDEventSystemClientCreateSimpleClient");
             fn_IOHIDEventSystemClientCreate fn_create =
@@ -3363,6 +3367,250 @@ static void handle_client(int cfd) {
     }
     if (strcmp(target, "/gpu-diag") == 0 && strcmp(method, "GET") == 0) {
         handle_gpu_diag(cfd, query);
+        close(cfd);
+        return;
+    }
+    if (strcmp(target, "/signal") == 0 && strcmp(method, "POST") == 0) {
+        char pid_s[32] = {0}, sig_s[32] = {0}, confirm_s[16] = {0};
+        get_query_param(query, "pid", pid_s, sizeof(pid_s));
+        get_query_param(query, "sig", sig_s, sizeof(sig_s));
+        get_query_param(query, "confirm", confirm_s, sizeof(confirm_s));
+        int pid = pid_s[0] ? atoi(pid_s) : 0;
+        int sig = sig_s[0] ? atoi(sig_s) : 0;
+        if (strcmp(confirm_s, "1") != 0 || pid <= 1 || (sig != SIGABRT && sig != SIGTERM)) {
+            send_http_json(cfd, 400, "Bad Request",
+                "{\"ok\":false,\"error\":\"require confirm=1, pid>1, sig in {6,15}\"}\n");
+            close(cfd);
+            return;
+        }
+        errno = 0;
+        int rc = kill((pid_t)pid, sig);
+        int err = errno;
+        char resp[192];
+        snprintf(resp, sizeof(resp),
+            "{\"ok\":%s,\"pid\":%d,\"sig\":%d,\"rc\":%d,\"errno\":%d}\n",
+            rc == 0 ? "true" : "false", pid, sig, rc, err);
+        send_http_json(cfd, 200, "OK", resp);
+        close(cfd);
+        return;
+    }
+    if (strcmp(target, "/stack") == 0 && strcmp(method, "GET") == 0) {
+        char pid_s[32] = {0};
+        get_query_param(query, "pid", pid_s, sizeof(pid_s));
+        int pid = pid_s[0] ? atoi(pid_s) : 0;
+        if (pid <= 0) {
+            send_http_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_or_invalid_pid\"}\n");
+            close(cfd);
+            return;
+        }
+        typedef int (*fn_proc_pidinfo)(int, int, uint64_t, void *, int);
+        typedef kern_return_t (*fn_task_for_pid)(mach_port_t, int, mach_port_t *);
+        typedef kern_return_t (*fn_mach_vm_read_overwrite)(vm_map_t, uint64_t, uint64_t, uint64_t, uint64_t *);
+        static fn_proc_pidinfo s_st_pidinfo = NULL;
+        static fn_task_for_pid s_st_tfp = NULL;
+        static fn_mach_vm_read_overwrite s_st_vmro = NULL;
+        static int s_st_resolved = 0;
+        if (!s_st_resolved) {
+            s_st_pidinfo = (fn_proc_pidinfo)dlsym(RTLD_DEFAULT, "proc_pidinfo");
+            s_st_tfp = (fn_task_for_pid)dlsym(RTLD_DEFAULT, "task_for_pid");
+            s_st_vmro = (fn_mach_vm_read_overwrite)dlsym(RTLD_DEFAULT, "mach_vm_read_overwrite");
+            s_st_resolved = 1;
+        }
+        if (!s_st_tfp) {
+            send_http_json(cfd, 501, "Not Implemented", "{\"ok\":false,\"error\":\"no_task_for_pid\"}\n");
+            close(cfd);
+            return;
+        }
+        mach_port_t task = MACH_PORT_NULL;
+        kern_return_t kr = s_st_tfp(mach_task_self(), pid, &task);
+        if (kr != KERN_SUCCESS || task == MACH_PORT_NULL) {
+            char ebuf[160];
+            snprintf(ebuf, sizeof(ebuf),
+                "{\"ok\":false,\"pid\":%d,\"error\":\"task_for_pid\",\"kr\":%d}\n", pid, (int)kr);
+            send_http_json(cfd, 200, "OK", ebuf);
+            close(cfd);
+            return;
+        }
+        char *out = (char *)calloc(1, 131072);
+        if (!out) {
+            mach_port_deallocate(mach_task_self(), task);
+            send_http_json(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"oom\"}\n");
+            close(cfd);
+            return;
+        }
+        struct elden_st_threadinfo {
+            uint64_t pth_user_time;
+            uint64_t pth_system_time;
+            int32_t  pth_cpu_usage;
+            int32_t  pth_policy;
+            int32_t  pth_run_state;
+            int32_t  pth_flags;
+            int32_t  pth_sleep_time;
+            int32_t  pth_curpri;
+            int32_t  pth_priority;
+            int32_t  pth_maxpriority;
+            char     pth_name[64];
+        };
+        size_t pos = 0, cap = 131072;
+        uint64_t sc_slide = 0, sc_base = 0;
+        uint32_t dyld_ver = 0, img_count = 0;
+        uint64_t img_arr_addr = 0;
+        struct task_dyld_info dyld_info;
+        memset(&dyld_info, 0, sizeof(dyld_info));
+        mach_msg_type_number_t dcnt = TASK_DYLD_INFO_COUNT;
+        if (task_info(task, TASK_DYLD_INFO, (task_info_t)&dyld_info, &dcnt) == KERN_SUCCESS &&
+            dyld_info.all_image_info_addr != 0) {
+            struct dyld_all_image_infos aii;
+            memset(&aii, 0, sizeof(aii));
+            uint64_t got = 0;
+            vm_size_t vgot = 0;
+            kern_return_t rkr = s_st_vmro
+                ? s_st_vmro(task, (uint64_t)dyld_info.all_image_info_addr, (uint64_t)sizeof(aii), (uint64_t)(uintptr_t)&aii, &got)
+                : vm_read_overwrite(task, (vm_address_t)dyld_info.all_image_info_addr, (vm_size_t)sizeof(aii), (vm_address_t)&aii, &vgot);
+            if (rkr == KERN_SUCCESS) {
+                dyld_ver = aii.version;
+                img_count = aii.infoArrayCount;
+                img_arr_addr = (uint64_t)(uintptr_t)aii.infoArray;
+                sc_slide = (uint64_t)aii.sharedCacheSlide;
+                sc_base = (uint64_t)aii.sharedCacheBaseAddress;
+            }
+        }
+        append_fmt(out, cap, &pos,
+            "{\"ok\":true,\"pid\":%d,\"dyld_version\":%u,\"image_count\":%u,"
+            "\"shared_cache_base\":\"0x%llx\",\"shared_cache_slide\":\"0x%llx\",\"images\":[",
+            pid, dyld_ver, img_count, (unsigned long long)sc_base, (unsigned long long)sc_slide);
+        if (img_arr_addr != 0 && img_count > 0) {
+            uint32_t to_read = img_count > 48u ? 48u : img_count;
+            struct dyld_image_info imgs[48];
+            memset(imgs, 0, sizeof(imgs));
+            uint64_t got = 0;
+            vm_size_t vgot = 0;
+            uint64_t bytes = (uint64_t)to_read * sizeof(struct dyld_image_info);
+            kern_return_t rkr = s_st_vmro
+                ? s_st_vmro(task, img_arr_addr, bytes, (uint64_t)(uintptr_t)imgs, &got)
+                : vm_read_overwrite(task, (vm_address_t)img_arr_addr, (vm_size_t)bytes, (vm_address_t)imgs, &vgot);
+            if (rkr == KERN_SUCCESS) {
+                int emitted = 0;
+                for (uint32_t i = 0; i < img_count && emitted < 32 && pos + 256 < cap; i++) {
+                    struct dyld_image_info cur;
+                    if (i < to_read) {
+                        cur = imgs[i];
+                    } else {
+                        uint64_t g1 = 0;
+                        vm_size_t vg1 = 0;
+                        uint64_t ea = img_arr_addr + (uint64_t)i * sizeof(struct dyld_image_info);
+                        kern_return_t ek = s_st_vmro
+                            ? s_st_vmro(task, ea, (uint64_t)sizeof(cur), (uint64_t)(uintptr_t)&cur, &g1)
+                            : vm_read_overwrite(task, (vm_address_t)ea, (vm_size_t)sizeof(cur), (vm_address_t)&cur, &vg1);
+                        if (ek != KERN_SUCCESS) break;
+                    }
+                    char ipath[256];
+                    memset(ipath, 0, sizeof(ipath));
+                    if (cur.imageFilePath != NULL) {
+                        uint64_t g2 = 0;
+                        vm_size_t vg2 = 0;
+                        (void)(s_st_vmro
+                            ? s_st_vmro(task, (uint64_t)(uintptr_t)cur.imageFilePath, sizeof(ipath) - 1, (uint64_t)(uintptr_t)ipath, &g2)
+                            : vm_read_overwrite(task, (vm_address_t)cur.imageFilePath, sizeof(ipath) - 1, (vm_address_t)ipath, &vg2));
+                        ipath[sizeof(ipath) - 1] = '\0';
+                    }
+                    const char *base = strrchr(ipath, '/');
+                    base = base ? (base + 1) : ipath;
+                    int important = (i < 24u) ||
+                        strstr(base, "NativeAdrenoMetalV2") != NULL ||
+                        strstr(base, "QuartzCore") != NULL ||
+                        strstr(base, "IOMobileFramebuffer") != NULL ||
+                        strcmp(base, "Metal") == 0;
+                    if (!important) continue;
+                    char besc[256];
+                    json_escape(base, besc, sizeof(besc));
+                    append_fmt(out, cap, &pos, "%s{\"idx\":%u,\"addr\":\"0x%llx\",\"name\":\"%s\"}",
+                        emitted ? "," : "", i, (unsigned long long)(uintptr_t)cur.imageLoadAddress, besc);
+                    emitted++;
+                }
+            }
+        }
+        append_fmt(out, cap, &pos, "],\"threads\":[");
+        thread_act_array_t threads = NULL;
+        mach_msg_type_number_t tcount = 0;
+        kr = task_threads(task, &threads, &tcount);
+        if (kr == KERN_SUCCESS && threads != NULL) {
+            mach_msg_type_number_t limit = tcount > 64u ? 64u : tcount;
+            int temitted = 0;
+            for (mach_msg_type_number_t i = 0; i < limit && pos + 1024 < cap; i++) {
+                thread_identifier_info_data_t idinfo;
+                memset(&idinfo, 0, sizeof(idinfo));
+                mach_msg_type_number_t icnt = THREAD_IDENTIFIER_INFO_COUNT;
+                uint64_t tid = 0;
+                if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&idinfo, &icnt) == KERN_SUCCESS) {
+                    tid = idinfo.thread_id;
+                }
+                struct elden_st_threadinfo ti;
+                memset(&ti, 0, sizeof(ti));
+                if (tid != 0 && s_st_pidinfo) {
+                    (void)s_st_pidinfo(pid, 15 /* PROC_PIDTHREADID64INFO */, tid, &ti, (int)sizeof(ti));
+                    ti.pth_name[sizeof(ti.pth_name) - 1] = '\0';
+                }
+                arm_thread_state64_t st;
+                memset(&st, 0, sizeof(st));
+                mach_msg_type_number_t scnt = ARM_THREAD_STATE64_COUNT;
+                kern_return_t skr = thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &scnt);
+                uint64_t pc = 0, lr = 0, fp = 0, sp = 0;
+                uint32_t cpsr = 0;
+                if (skr == KERN_SUCCESS) {
+                    pc = (uint64_t)st.__pc;
+                    lr = (uint64_t)st.__lr;
+                    fp = (uint64_t)st.__fp;
+                    sp = (uint64_t)st.__sp;
+                    cpsr = st.__cpsr;
+                }
+                char nesc[192];
+                json_escape(ti.pth_name, nesc, sizeof(nesc));
+                uint64_t pc_s = pc & 0x0000007fffffffffULL;
+                uint64_t lr_s = lr & 0x0000007fffffffffULL;
+                append_fmt(out, cap, &pos,
+                    "%s{\"tid\":%llu,\"name\":\"%s\",\"cpu_usage\":%d,\"run_state\":%d,"
+                    "\"user_ms\":%llu,\"sys_ms\":%llu,\"state_kr\":%d,"
+                    "\"pc\":\"0x%llx\",\"lr\":\"0x%llx\",\"fp\":\"0x%llx\",\"sp\":\"0x%llx\",\"cpsr\":\"0x%x\",\"frames\":[",
+                    temitted ? "," : "", (unsigned long long)tid, nesc,
+                    ti.pth_cpu_usage, ti.pth_run_state,
+                    (unsigned long long)(ti.pth_user_time / 1000000ULL),
+                    (unsigned long long)(ti.pth_system_time / 1000000ULL),
+                    (int)skr,
+                    (unsigned long long)pc_s, (unsigned long long)lr_s,
+                    (unsigned long long)fp, (unsigned long long)sp, cpsr);
+                if (skr == KERN_SUCCESS) {
+                    uint64_t cur_fp = fp & 0x0000007fffffffffULL;
+                    for (int f = 0; f < 12; f++) {
+                        if (cur_fp == 0 || (cur_fp & 7ULL) != 0) break;
+                        uint64_t pair[2] = {0, 0};
+                        uint64_t got = 0;
+                        vm_size_t vgot = 0;
+                        kern_return_t fkr = s_st_vmro
+                            ? s_st_vmro(task, cur_fp, 16ULL, (uint64_t)(uintptr_t)pair, &got)
+                            : vm_read_overwrite(task, (vm_address_t)cur_fp, 16, (vm_address_t)pair, &vgot);
+                        if (fkr != KERN_SUCCESS || (s_st_vmro ? got : (uint64_t)vgot) != 16ULL) break;
+                        uint64_t nfp = pair[0] & 0x0000007fffffffffULL;
+                        uint64_t ret = pair[1] & 0x0000007fffffffffULL;
+                        if (ret == 0) break;
+                        append_fmt(out, cap, &pos, "%s\"0x%llx\"", f ? "," : "", (unsigned long long)ret);
+                        if (nfp <= cur_fp || nfp - cur_fp > (16ULL << 20)) break;
+                        cur_fp = nfp;
+                    }
+                }
+                append_fmt(out, cap, &pos, "]}");
+                temitted++;
+                mach_port_deallocate(mach_task_self(), threads[i]);
+            }
+            for (mach_msg_type_number_t i = limit; i < tcount; i++) {
+                mach_port_deallocate(mach_task_self(), threads[i]);
+            }
+            vm_deallocate(mach_task_self(), (vm_address_t)threads, (vm_size_t)tcount * sizeof(thread_act_t));
+        }
+        append_fmt(out, cap, &pos, "]}\n");
+        mach_port_deallocate(mach_task_self(), task);
+        send_http_json(cfd, 200, "OK", out);
+        free(out);
         close(cfd);
         return;
     }

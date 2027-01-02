@@ -2499,7 +2499,7 @@ def build_all() -> None:
         _require('elden-mg-clean=1' not in toks, f'{name}: permanent elden-mg-clean=1 should be reclaimed')
         _require('efcc=1' not in toks, f'{name}: forbidden efcc=1 present')
         _require('elden-smmu-huge=1' not in toks, f'{name}: permanently forbidden elden-smmu-huge=1 present')
-        for req_wa in ('elden-touch-fast=1', 'elden-touch-latch=0', 'elden-touch-burst-ms=220', 'gpu-dcvs-active-min=4', 'elden-prime-first=1'):
+        for req_wa in ('elden-touch-fast=1', 'elden-touch-latch=1', 'elden-touch-burst-ms=220', 'gpu-dcvs-active-min=4', 'elden-prime-first=1'):
             _require(req_wa in toks, f'{name}: missing Wave A boot-arg {req_wa}')
         tpl = base_tpl.replace(f'args = "{old_args}"', f'args = "{new_args}"', 1)
         _require('amfi_get_out_of_my_way' not in tpl, 'amfi_get_out_of_my_way present in unixnu.toml')
@@ -2556,19 +2556,19 @@ def build_all() -> None:
             'fat_free_bytes': free_b, 'avb_rollback_index': 1738713600,
         }
 
-    # Wave A (T-01, T-02): gentle boot-args convergence (<= 900 B for 120hz-full, keep all safety locks)
+    # Wave B (Touch power balance): elden-touch-fast=1 elden-touch-latch=1 (<= 900 B for 120hz-full, keep all safety locks)
     args_stageb_p0 = ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))
     _drop_wa = {'elden-mg-clean=1', 'elden-cpu-cap0=2496000', 'elden-cpu-cap1=2841600', 'elden-gpu-max-opp=8'}
     _rep_wa = {
         'elden-touch-fast=0': 'elden-touch-fast=1',
-        'elden-touch-latch=1': 'elden-touch-latch=0',
+        'elden-touch-latch=0': 'elden-touch-latch=1',
         'elden-touch-burst-ms=180': 'elden-touch-burst-ms=220',
         'gpu-dcvs-active-min=3': 'gpu-dcvs-active-min=4',
         'elden-prime-first=0': 'elden-prime-first=1',
     }
     args_stageb_p0 = ' '.join(_rep_wa.get(t, t) for t in args_stageb_p0.split() if t not in _drop_wa)
     args_stageb_p0 = ensure_args(args_stageb_p0, (
-        'elden-touch-fast=1', 'elden-touch-latch=0', 'elden-touch-burst-ms=220',
+        'elden-touch-fast=1', 'elden-touch-latch=1', 'elden-touch-burst-ms=220',
         'gpu-dcvs-active-min=4', 'elden-prime-first=1',
     ))
     images = [
@@ -2647,7 +2647,7 @@ def build_all() -> None:
         ],
         'pending_opt_in_gates': PENDING_OPT_IN_GATES,
         'promoted_kill_switches': PROMOTED_KILL_SWITCHES,
-        'default_profile_disclosure': 'elden-thermal-profile=0 (85.0C passive / 102.0C cutoff / 45.0C battery), elden-wifi-aspm=0, elden-prime-first=1, gpu-dcvs-active-min=4, elden-touch-fast=1, elden-touch-latch=0, elden-touch-burst-ms=220, efcc=0, elden-audio=0',
+        'default_profile_disclosure': 'elden-thermal-profile=0 (85.0C passive / 102.0C cutoff / 45.0C battery), elden-wifi-aspm=0, elden-prime-first=1, gpu-dcvs-active-min=4, elden-touch-fast=1, elden-touch-latch=1, elden-touch-burst-ms=220, efcc=0, elden-audio=0',
         'images': images,
     }
     mp = OUT_WIN / 'manifest-g162ab-stageb-110g.json'

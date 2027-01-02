@@ -319,10 +319,74 @@ static __attribute__((noinline)) int elden_kthread_scan_kernel(
         best_state, best_pri, kpc, klr, best_event, best_frames, 6u);
 }
 
-/* Phase 2: Match any XNU task by exact/substring BSD proc name without holding long locks. */
+/* Phase 2: Match any XNU task by exact #<tid> OR exact/substring BSD proc name without holding long locks. */
 static __attribute__((noinline)) int elden_kthread_scan_tasks(
     const char *needle, char *out, unsigned size)
 {
+    uint64_t target_tid = 0ull;
+    if (needle[0] == '#' && needle[1] >= '0' && needle[1] <= '9') {
+        uint64_t parsed = 0ull;
+        unsigned i = 1u;
+        for (; needle[i] >= '0' && needle[i] <= '9' && i < 21u; ++i) {
+            parsed = parsed * 10ull + (uint64_t)(needle[i] - '0');
+        }
+        if (needle[i] == 0) target_tid = parsed;
+    }
+
+    if (target_tid != 0ull) {
+        if (!lck_mtx_try_lock(&tasks_threads_lock)) return -1;
+        uint64_t kframes[4] = {0};
+        uint64_t upc = 0, ulr = 0, event = 0;
+        unsigned state = 0, tcount = 0, visited = 0;
+        int pri = 0, matched_pid = -1, got = 0;
+        char matched_name[32];
+        matched_name[0] = 0;
+        task_t t;
+        queue_iterate(&tasks, t, task_t, tasks) {
+            if (++visited > 256u) break;
+            if (!t || t == kernel_task) continue;
+            if (!task_lock_try(t)) continue;
+            unsigned tvis = 0, tc = 0;
+            int found = 0;
+            thread_t thread;
+            queue_iterate(&t->threads, thread, thread_t, task_threads) {
+                if (++tvis > 64u) break;
+                ++tc;
+                if (thread->thread_id != target_tid) continue;
+                bool irq = ml_set_interrupts_enabled(false);
+                if (simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
+                    arm_saved_state_t *st = thread->machine.upcb;
+                    if (st && is_saved_state64(st)) {
+                        upc = ELDEN_BT_STRIP_PC((uint64_t)get_saved_state_pc(st));
+                        ulr = ELDEN_BT_STRIP_PC((uint64_t)get_saved_state_lr(st));
+                    }
+                    elden_kernel_stack_locked(thread, kframes, 4u);
+                    state = (unsigned)thread->state;
+                    pri = thread->sched_pri;
+                    event = (uint64_t)thread->wait_event;
+                    thread_unlock(thread);
+                    got = 1;
+                }
+                ml_set_interrupts_enabled(irq);
+                found = 1;
+                break;
+            }
+            if (found) {
+                struct proc *p = (struct proc *)get_bsdtask_info(t);
+                const char *pname = p ? proc_best_name(p) : NULL;
+                strlcpy(matched_name, (pname && pname[0]) ? pname : "?", sizeof(matched_name));
+                matched_pid = task_pid(t);
+                tcount = tc;
+            }
+            task_unlock(t);
+            if (found) break;
+        }
+        lck_mtx_unlock(&tasks_threads_lock);
+        if (!got) return -1;
+        return elden_kthread_format(out, size, matched_pid, matched_name, tcount,
+            state, pri, upc, ulr, event, kframes, 4u);
+    }
+
     if (!lck_mtx_try_lock(&tasks_threads_lock)) return -1;
     task_t matched = TASK_NULL;
     int matched_pid = -1;
