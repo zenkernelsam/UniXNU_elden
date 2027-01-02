@@ -939,11 +939,72 @@ def build_all() -> None:
     assert_sym_parity(disp_ar_dir / 'EldenUserWaitProbe.o', new_uwp_o, 'EldenUserWaitProbe.o', allow_added_undef={'_clock_get_uptime', '_memcmp'})
     record('EldenUserWaitProbe.o', 'libNativeLegacyDisplay.late.a', new_uwp_o, ['scripts/driver-patches/EldenUserWaitProbe.c'])
 
+    # NativeHidInput.late.o (W1-C atop StageB v7 NativeHidInput.cpp: preserves InRange+118x190mm+ScanTime+Pencil80B)
+    hid_txt = (STAGEB_WORK / 'NativeHidInput.cpp').read_text('utf-8')
+    hid_txt = rep_once(
+        hid_txt,
+        '        // Worker context only. The publisher serializes the snapshot across\n'
+        '        // all attempts; Wave 31s2 short retry outside work-loop gate (3x2ms = 6ms max).\n'
+        '        for(unsigned attempt=0;attempt<4;++attempt){\n'
+        '            result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);\n'
+        '            if(result!=kIOReturnNoMemory && result!=kIOReturnNotReady && result!=kIOReturnBusy)break;\n'
+        '            if(attempt!=3)IOSleep(2);\n'
+        '        }',
+        '        // Worker context only. W1-C: fail fast on NotReady, 100us yield on Busy, bounded 2x1ms on OOM.\n'
+        '        unsigned oomRetries=0;\n'
+        '        for(unsigned attempt=0;attempt<4;++attempt){\n'
+        '            result=self->inputLoop->runAction(&NativeHidInput::touchAction,self);\n'
+        '            if(result==kIOReturnNotReady)break;\n'
+        '            if(result==kIOReturnBusy){\n'
+        '                if(attempt!=3)IODelay(100);\n'
+        '                continue;\n'
+        '            }\n'
+        '            if(result==kIOReturnNoMemory){\n'
+        '                if(++oomRetries<=2)IOSleep(1);\n'
+        '                else break;\n'
+        '                continue;\n'
+        '            }\n'
+        '            break;\n'
+        '        }',
+        'NativeHidInput.cpp W1-C touchNotify non-blocking retry',
+    )
+    new_hid_src = WORK / 'NativeHidInput.cpp'
+    new_hid_src.write_text(hid_txt, 'utf-8')
+    hid_jidx = next(i for i, j in enumerate(ncap['jobs']) if j['file'].endswith('/NativeHidInput.cpp'))
+    hcmd_w1 = strip_ubsan_and_fp(list(nres[str(hid_jidx)]['command']))
+    if '-ivfsoverlay' in hcmd_w1:
+        hvi_w1 = hcmd_w1.index('-ivfsoverlay') + 1
+        hov_w1 = json.loads(pathlib.Path(hcmd_w1[hvi_w1]).read_text('utf-8'))
+        hov_w1['fallthrough'] = True
+        hov_w1_p = WORK / 'NativeHidInput.w1c.overlay.json'
+        hov_w1_p.write_text(json.dumps(hov_w1), 'utf-8')
+        hcmd_w1[hvi_w1] = str(hov_w1_p)
+    old_hsrc_w1 = next(x for x in hcmd_w1 if x.endswith('/NativeHidInput.cpp'))
+    hcmd_w1[hcmd_w1.index(old_hsrc_w1)] = str(new_hid_src)
+    raw_hid_o = WORK / 'NativeHidInput.raw.o'
+    new_hid_o = WORK / 'NativeHidInput.late.o'
+    hcmd_w1[hcmd_w1.index('-o') + 1] = str(raw_hid_o)
+    ins_hw1 = hcmd_w1.index('-cc1') + 1
+    hcmd_w1 = hcmd_w1[:ins_hw1] + [*MACRO_PREFIX_FLAGS, '-target-feature', '-neon', '-target-feature', '-fp-armv8'] + hcmd_w1[ins_hw1:]
+    run(hcmd_w1, 'compile-NativeHidInput-w1c', gpu_cwd)
+    run([
+        LLVM_OBJCOPY, '--remove-section=__DATA,__mod_init_func',
+        '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
+        str(raw_hid_o), str(new_hid_o),
+    ], 'late-NativeHidInput-w1c', WORK)
+    assert_zero_fp(new_hid_o, 'NativeHidInput.late.o')
+    _require(mod_init_size(new_hid_o) == 0, 'NativeHidInput.late.o mod_init != 0')
+    hid_nm_w1 = subprocess.check_output([str(LLVM_NM), str(new_hid_o)], text=True)
+    _require('_elden_pen_set_sink' in hid_nm_w1 and '__GLOBAL__sub_I_NativeHidInput.cpp' in hid_nm_w1,
+             'NativeHidInput.late.o missing pen sink or static init')
+    record('NativeHidInput.late.o', 'libNativeLegacyDisplay.late.a', new_hid_o, ['StageB NativeHidInput.cpp', 'drivers/EldenHidDelivery/SourcePatch.py'])
+
     new_disp_ar = repack_archive(disp_ar_dir, 'libNativeLegacyDisplay.late.a', {
         'NativeLegacyDisplay.late.o': new_disp_o,
         'EldenUserWaitProbe.o': new_uwp_o,
+        'NativeHidInput.late.o': new_hid_o,
     }, 'libNativeLegacyDisplay-g162ab')
-    print('[PASS] 3. libNativeLegacyDisplay.late.a rebuilt (Display + Pacing + Estimator + UserWaitProbe, 0 FP/SIMD)', flush=True)
+    print('[PASS] 3. libNativeLegacyDisplay.late.a rebuilt (Display + Pacing + Estimator + UserWaitProbe + W1-C NativeHidInput, 0 FP/SIMD)', flush=True)
 
     # ==================================================================
     # 4. libEldenAdspRuntime.a: AdspProbe.o + FatVolume.o
@@ -1244,8 +1305,11 @@ def build_all() -> None:
     assert_sym_parity(bt_ar_dir / 'BtBridge.o', new_br_o, 'BtBridge.o')
     record('BtBridge.o', 'libEldenBluetooth.a', new_br_o, ['drivers/EldenBluetooth/BridgeSource.py'])
 
+    # NativeHost.o: keep H36D production bt_src/NativeHost.cpp (preserves _elden_bt_native_init_result,
+    # client_uniqueid, discovery_report, AND R1-BT-04 2ms/16ms adaptive polling) + apply CAS & THREAD_ABORTSAFE.
     nh_cpp_path = bt_src_dir / 'NativeHost.cpp'
     nh_txt = nh_cpp_path.read_text('utf-8')
+    _require('R1-BT-04' in nh_txt and 'bt_active_win' in nh_txt, 'H36D NativeHost.cpp missing R1-BT-04 adaptive poll')
     nh_txt = rep_once(
         nh_txt,
         '        if(!error)h->control=nullptr;\n',
@@ -1267,7 +1331,10 @@ def build_all() -> None:
     new_nh_o = WORK / 'NativeHost.o'
     compile_bt_unit('NativeHost', bt_all_repl, new_nh_o, 'compile-NativeHost-g162ab')
     assert_sym_parity(bt_ar_dir / 'NativeHost.o', new_nh_o, 'NativeHost.o')
-    record('NativeHost.o', 'libEldenBluetooth.a', new_nh_o, ['drivers/EldenBluetooth/NativeHost.cpp'])
+    nh_bytes = new_nh_o.read_bytes()
+    _require(b'ELDEN_BT_CLK_GATE' in nh_bytes and b'ELDEN_BT_HOST published' in nh_bytes,
+             'NativeHost.o missing expected R1-BT-04 / CLK_GATE markers')
+    record('NativeHost.o', 'libEldenBluetooth.a', new_nh_o, ['H36D bt_src/NativeHost.cpp (R1-BT-04 + _elden_bt_native_init_result)', 'Goal 16.2B CAS/THREAD_ABORTSAFE'])
 
     new_uart_o = WORK / 'UartPlatform.o'
     compile_bt_unit('UartPlatform', {'UartPlatform.c': bt_dir / 'UartPlatform.c', 'UartPlatform.h': bt_dir / 'UartPlatform.h'}, new_uart_o, 'compile-UartPlatform-g162ab')
@@ -2301,10 +2368,11 @@ def build_all() -> None:
         _require('amfi_get_out_of_my_way' not in toks, 'amfi_get_out_of_my_way present')
         for req in (
             'elden-audio=0', 'efcc=0', 'elden-dpu-panel-off=0', 'elden-gop-console',
-            'elden-wifi-aspm=0', 'elden-mg-clean=1', 'elden-thermal-profile=0',
+            'elden-wifi-aspm=0', 'elden-thermal-profile=0',
             'elden-screen-class=14', 'elden-model=ipad13,4', 'elden-stage-manager=1', 'efp=3',
         ):
             _require(req in toks, f'{name}: missing required boot-arg {req}')
+        _require('elden-mg-clean=1' not in toks, f'{name}: permanent elden-mg-clean=1 should be reclaimed')
         _require('efcc=1' not in toks, f'{name}: forbidden efcc=1 present')
         tpl = base_tpl.replace(f'args = "{old_args}"', f'args = "{new_args}"', 1)
         _require('amfi_get_out_of_my_way' not in tpl, 'amfi_get_out_of_my_way present in unixnu.toml')
@@ -2361,7 +2429,9 @@ def build_all() -> None:
             'fat_free_bytes': free_b, 'avb_rollback_index': 1738713600,
         }
 
-    args_stageb_p0 = ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-mg-clean=1', 'elden-thermal-profile=0'))
+    # W1-C: Drop permanent elden-mg-clean=1 (+17 B boot-args headroom; stops wiping MobileGestalt every boot)
+    args_stageb_p0 = ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))
+    args_stageb_p0 = ' '.join(t for t in args_stageb_p0.split() if t != 'elden-mg-clean=1')
     images = [
         make_img('boot-signed-g162ab-stageb-110g-120hz-full.img', args_stageb_p0, tc_v4d, gpu_v4d, max_args=1023),
     ]

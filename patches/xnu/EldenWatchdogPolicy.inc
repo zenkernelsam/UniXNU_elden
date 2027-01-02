@@ -1185,6 +1185,11 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.ReportMemoryException</key><true/>"
         "<key>com.apple.spotlightknowledged</key><true/>"
         "<key>com.apple.mds</key><true/>"
+        "<key>com.apple.backupd</key><true/>"
+        "<key>com.apple.backupd-helper</key><true/>"
+        "<key>com.apple.fitcored</key><true/>"
+        "<key>com.apple.fitnesscoachingd</key><true/>"
+        "<key>com.apple.homeenergyd</key><true/>"
         "</dict></plist>\n";
     /* Wave 52-S16 opt-in elden-audiomxd=1: enable com.apple.audiomxd for BT A2DP (AW88461/AW86937 stay locked). */
     static const char policy_unported_prefs_safe_audiomxd[] = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
@@ -1197,6 +1202,11 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         "<key>com.apple.ReportMemoryException</key><true/>"
         "<key>com.apple.spotlightknowledged</key><true/>"
         "<key>com.apple.mds</key><true/>"
+        "<key>com.apple.backupd</key><true/>"
+        "<key>com.apple.backupd-helper</key><true/>"
+        "<key>com.apple.fitcored</key><true/>"
+        "<key>com.apple.fitnesscoachingd</key><true/>"
+        "<key>com.apple.homeenergyd</key><true/>"
         "</dict></plist>\n";
     int unported = 0;
     if (!PE_parse_boot_argn("elden-disable-unported-services", &unported, sizeof(unported)))
@@ -1215,7 +1225,7 @@ elden_watchdog_policy(proc_t p, user_addr_t scratch)
         (prefs_unban ? (audiomxd_en ? policy_unported_prefs_safe_audiomxd : policy_unported_prefs_safe) : policy_unported);
     printf("ELDEN_PREFS_POLICY unban=%u audiomxd=%u svcs=%u\n",
         prefs_unban ? 1u : 0u, (unsigned)audiomxd_en,
-        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 10u : 11u) : 15u));
+        !unported ? 1u : (prefs_unban ? (audiomxd_en ? 14u : 15u) : 14u));
     size_t policy_bytes = strlen(policy);
     if (policy_bytes > 0x1000) return EINVAL;
 

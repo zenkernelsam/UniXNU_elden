@@ -4,6 +4,10 @@ from __future__ import annotations
 import copy
 
 NEARBYD_KEY = "/System/Library/LaunchDaemons/com.apple.nearbyd.plist"
+KEEPALIVE_FALSE_EXTRA_KEYS: tuple[str, ...] = (
+    "/System/Library/LaunchDaemons/com.apple.backupd.plist",
+    "/System/Library/LaunchDaemons/com.apple.mobileaccessoryupdater.plist",
+)
 
 PROTECTED_DAEMONS: tuple[str, ...] = (
     "/System/Library/LaunchDaemons/com.apple.driverkitd.plist",
@@ -52,6 +56,9 @@ def apply_h36b_launchd_policy(ld_dict: dict) -> dict:
 
     if NEARBYD_KEY in lds:
         lds[NEARBYD_KEY]["KeepAlive"] = False
+    for extra_key in KEEPALIVE_FALSE_EXTRA_KEYS:
+        if extra_key in lds and isinstance(lds[extra_key], dict):
+            lds[extra_key]["KeepAlive"] = False
 
     for key in PROTECTED_DAEMONS:
         if key not in lds:

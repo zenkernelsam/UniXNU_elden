@@ -231,6 +231,71 @@ static void test_p0_stageb_source_contracts() {
     std::printf("PASS all P0 StageB source contracts\n");
 }
 
+static void test_wave1_offline_contracts() {
+    /* W1-A: ScmiGuardScope + exact source contracts (live GovernorControl.h is exercised
+     * with generated EldenCpuFreqPolicy.h by tools/test_cpu_governor.py). */
+    const auto rt8 = read_text("drivers/EldenCpuPower/RuntimeFull8Core.inc");
+    assert(rt8.find("governorControl.scmiGuard = elden_psci_inhibit_cl5;") != std::string::npos);
+    assert(rt8.find("ScmiCl5Guard scmiGuard;\n                    elden_cpufreq::step(") == std::string::npos);
+
+    const auto gov_h = read_text("drivers/EldenCpuPower/GovernorControl.h");
+    assert(gov_h.find("void (*scmiGuard)(int delta) = nullptr;") != std::string::npos);
+    assert(gov_h.find("struct ScmiGuardScope {") != std::string::npos);
+    assert(gov_h.find("ScmiGuardScope guard(c);") != std::string::npos);
+
+    const auto tr = read_text("drivers/EldenPcie/TransportNativeRuntime.inc");
+    assert(tr.find("__atomic_exchange_n(&c->transport_wake,1u,__ATOMIC_ACQ_REL)==0u") != std::string::npos);
+
+    const auto mhi = read_text("drivers/EldenPcie/MhiRuntime.inc");
+    assert(mhi.find("__atomic_store_n(&c->transport_wake,0u,__ATOMIC_RELEASE);") != std::string::npos);
+
+    const auto vid = read_text("drivers/EldenVideo/PianoVideo.cpp");
+    assert(vid.find("(q >= 400u) ? 32u") != std::string::npos);
+
+    const auto hap = read_text("drivers/EldenHaptics/Native.cpp");
+    assert(hap.find("screenOff?250:50") != std::string::npos);
+
+    const auto nh = read_text("drivers/EldenBluetooth/NativeHost.cpp");
+    assert(nh.find("R1-BT-04") != std::string::npos);
+    assert(nh.find("bt_active_win") != std::string::npos);
+
+    /* W1-B: Non-essential launchd storm daemons disabled, core daemons stay enabled */
+    const auto wdp = read_text("patches/xnu/EldenWatchdogPolicy.inc");
+    const auto ps = wdp.find("policy_unported_prefs_safe[]");
+    const auto pe = wdp.find("policy_unported_prefs_safe_audiomxd[]");
+    assert(ps != std::string::npos && pe != std::string::npos && ps < pe);
+    const auto safe_block = wdp.substr(ps, pe - ps);
+    for (const char *k : {"com.apple.backupd", "com.apple.backupd-helper", "com.apple.fitcored",
+                          "com.apple.fitnesscoachingd", "com.apple.homeenergyd"}) {
+        assert(safe_block.find(k) != std::string::npos);
+    }
+    for (const char *keep : {"com.apple.locationd", "com.apple.bluetoothd",
+                             "com.apple.sharingd", "com.apple.nearbyd"}) {
+        assert(safe_block.find(keep) == std::string::npos);
+    }
+    const auto lpol = read_text("scripts/h36b_launchd_policy.py");
+    assert(lpol.find("com.apple.backupd.plist") != std::string::npos);
+    assert(lpol.find("com.apple.mobileaccessoryupdater.plist") != std::string::npos);
+
+    /* W1-C: Dual-VSync HW anchor protection + non-blocking touchNotify + elden-mg-clean reclaimed */
+    const auto disp = read_text("profiles/v104-display-cache/sources/NativeLegacyDisplay.cpp");
+    assert(disp.find("vsyncLastHwIrqAbs") != std::string::npos);
+    assert(disp.find("if(gopVsyncPll)vsyncPllAnchor=doneAbs;") == std::string::npos);
+    assert(disp.find("elden_period_est_push(&dispPeriodEst,estInputNs)") != std::string::npos);
+
+    const auto sp = read_text("drivers/EldenHidDelivery/SourcePatch.py");
+    assert(sp.find("if(result==kIOReturnNotReady)break;") != std::string::npos);
+    assert(sp.find("IODelay(100);") != std::string::npos);
+    assert(sp.find("IOSleep(8)") == std::string::npos);
+
+    const auto pkg = read_text("scripts/build_and_package_stage7_fullstack_g162ab_110g.py");
+    assert(pkg.find("R1-BT-04") != std::string::npos);
+    assert(pkg.find("ELDEN_BT_CLK_GATE") != std::string::npos);
+    assert(pkg.find("'NativeHidInput.late.o': new_hid_o") != std::string::npos);
+    assert(pkg.find("ensure_args(old_args, ('elden-wifi-aspm=0', 'elden-thermal-profile=0'))") != std::string::npos);
+    std::printf("PASS all Wave 1 (W1-A/B/C) offline contracts\n");
+}
+
 int main() {
     test_writebooster_and_deliverpool();
     test_period_estimator_and_pacing();
@@ -238,6 +303,7 @@ int main() {
     test_wifi_11d_guard();
     test_phase2_source_contracts();
     test_p0_stageb_source_contracts();
+    test_wave1_offline_contracts();
     std::printf("ALL GOAL 16.2B OFFLINE TESTS PASS\n");
     return 0;
 }

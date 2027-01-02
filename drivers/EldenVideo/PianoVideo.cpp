@@ -1679,7 +1679,7 @@ extern "C" bool piano_video_native_wait(uint32_t seen,uint32_t ms,bool awaitingH
       IOSleep(1u);
     } else {
       const uint32_t q = __atomic_add_fetch(&gNoIrqQuiet, 1u, __ATOMIC_RELAXED);
-      const uint32_t sleepMs = (q >= 200u) ? 16u : ((q >= 100u) ? 8u : ((q >= 50u) ? 4u : ((q >= 25u) ? 2u : 1u)));
+      const uint32_t sleepMs = (q >= 400u) ? 32u : ((q >= 200u) ? 16u : ((q >= 100u) ? 8u : ((q >= 50u) ? 4u : ((q >= 25u) ? 2u : 1u))));
       if (__atomic_load_n(&gNoIrqKick, __ATOMIC_ACQUIRE) != k0) {
         __atomic_store_n(&gNoIrqQuiet, 0u, __ATOMIC_RELEASE);
         IOSleep(1u);

@@ -753,6 +753,7 @@ static void governorFull8Worker(void) {
         govLastTsensSampleUs = 0ULL;
         const elden_cpufreq::Config config = {{cap0Khz, cap1Khz}, false, soffCap != 0, true, govPerfMode != 0u};
         bool initialized = false;
+        governorControl.scmiGuard = elden_psci_inhibit_cl5;
         {
             ScmiCl5Guard scmiGuard;
             initialized = elden_cpufreq::initialize(&governorControl, io, config, governorFull8Ready(epoch));
@@ -972,10 +973,9 @@ static void governorFull8Worker(void) {
                         break;
                     }
                 }
-                {
-                    ScmiCl5Guard scmiGuard;
-                    elden_cpufreq::step(&governorControl, input);
-                }
+                /* W1-A: ScmiGuardScope inside request()/confirm() guards actual SCMI/FC I/O only;
+                 * steady/idle 20 ms windows do not inhibit cluster cl5 residency. */
+                elden_cpufreq::step(&governorControl, input);
                 if (governorControl.transientErrors != lastTransient) {
                     lastTransient = governorControl.transientErrors;
                     if (lastTransient <= 8) {

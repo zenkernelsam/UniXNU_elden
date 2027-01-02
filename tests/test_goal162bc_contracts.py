@@ -42,7 +42,7 @@ class Goal162BCContracts(unittest.TestCase):
         self.assertIn("static volatile uint32_t gNoIrqQuiet = 0u;", text)
         self.assertIn("static volatile uint32_t gNoIrqKick = 0u;", text)
         self.assertIn("__atomic_fetch_add(&gNoIrqKick, 1u, __ATOMIC_RELEASE);", text)
-        self.assertIn("const uint32_t sleepMs = (q >= 200u) ? 16u", text)
+        self.assertIn("const uint32_t sleepMs = (q >= 400u) ? 32u : ((q >= 200u) ? 16u", text)
 
     def test_gpu_seqlock_acquire_fence(self) -> None:
         text = (REPO / "drivers/EldenGpu/RuntimeSource.py").read_text(encoding="utf-8")

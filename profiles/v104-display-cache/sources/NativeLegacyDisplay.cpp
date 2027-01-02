@@ -335,10 +335,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 if(off) {
                     self->vsyncPausedOff=true;
                     self->vsyncPllAnchor=0;
+                    self->vsyncLastHwIrqAbs=0;
                     if(self->vsyncTimer) { self->vsyncTimer->cancelTimeout(); self->vsyncArmed=false; }
                 } else if(self->vsyncPausedOff) {
                     self->vsyncPausedOff=false;
                     self->vsyncPllAnchor=0;
+                    self->vsyncLastHwIrqAbs=0;
                     self->vsyncLastTickAbs=0;
                     if(self->vsyncTimer && self->vsyncArmed) { self->vsyncTimer->cancelTimeout(); self->vsyncArmed=false; }
                     self->armVsync();
@@ -553,7 +555,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // client queue at +5592 never changes while the sender walks it.
     IOTimerEventSource *vsyncTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0;
-    uint64_t vsyncPllAnchor=0,vsyncPllMaxSlew=0;
+    uint64_t vsyncPllAnchor=0,vsyncPllMaxSlew=0,vsyncLastHwIrqAbs=0;
     uint64_t latchLeadAbs=0,latchPollAbs=0;
     unsigned vsyncHz=0;
     bool vsyncArmed=false;
@@ -811,10 +813,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(jit>vsyncJitterMaxUs)vsyncJitterMaxUs=jit;
         }
         vsyncLastTickAbs=now;
+        // W1-C: Read real HW DPU VSync IRQ timestamp once before updating period estimator
+        // and PLL anchor so SW timer jitter never collides with HW VBlank cadence.
+        const uint64_t hwIrqTs=(gopVsyncPll && elden_dpu_direct::isActive())
+            ? elden_dpu_direct::lastVsyncTimestampAbs() : 0ull;
+        const bool hwIrqFresh=(hwIrqTs!=0ull && now>=hwIrqTs && (now-hwIrqTs)<=vsyncInterval*16ull);
         if(dispPacingReady) {
             uint64_t nowNs=0;absolutetime_to_nanoseconds(now,&nowNs);
-            const uint64_t estNs=elden_period_est_push(&dispPeriodEst,nowNs);
-            if(estNs)dispFlipFsm.period_ns=estNs;
+            uint64_t estInputNs=nowNs;
+            if(hwIrqFresh) {
+                if(hwIrqTs!=vsyncLastHwIrqAbs) {
+                    vsyncLastHwIrqAbs=hwIrqTs;
+                    absolutetime_to_nanoseconds(hwIrqTs,&estInputNs);
+                } else {
+                    estInputNs=0ull;
+                }
+            }
+            if(estInputNs!=0ull) {
+                const uint64_t estNs=elden_period_est_push(&dispPeriodEst,estInputNs);
+                if(estNs)dispFlipFsm.period_ns=estNs;
+            }
             const uint64_t committed=elden_disp_flip_on_vsync_isr(&dispFlipFsm,nowNs);
             if(committed!=0ull && elden_relbuf_push(&dispRelbuf,committed,nowNs))++dispPacingRelbufPushed;
             (void)elden_disp_flip_watchdog_tick(&dispFlipFsm,nowNs);
@@ -831,11 +849,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         vsyncNext+=vsyncInterval;
         if(vsyncNext<=now){vsyncNext=now+vsyncInterval;++vsyncLateCount;native_legacy_vsync_observed(3,vsyncHz);}
-        // M4.7 P0-6 (c01b760) + Sprint 16C: refresh vsyncPllAnchor from real HW VSync IRQ timestamp when active.
-        if(gopVsyncPll && elden_dpu_direct::isActive()) {
-            const uint64_t irqTs=elden_dpu_direct::lastVsyncTimestampAbs();
-            if(irqTs && now>=irqTs && (now-irqTs)<=vsyncInterval*16ull) vsyncPllAnchor=irqTs;
-        }
+        if(hwIrqFresh) vsyncPllAnchor=hwIrqTs;
         if(gopVsyncPll && vsyncInterval && vsyncPllMaxSlew && vsyncPllAnchor &&
            now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=vsyncInterval*16ull && vsyncNext>vsyncPllAnchor) {
             const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;
@@ -909,7 +923,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         if(tearTimer)tearTimer->cancelTimeout();
         tearFor=nullptr;
-        vsyncPllAnchor=0;latchCoarseWake=false;latchRequest=nullptr;
+        vsyncPllAnchor=0;vsyncLastHwIrqAbs=0;latchCoarseWake=false;latchRequest=nullptr;
         if(!vsyncTimer)return;
         vsyncTimer->cancelTimeout();
         if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(vsyncTimer);
@@ -1686,8 +1700,15 @@ public:
                 if(elden_dpu_direct::tryDirectScanout(surface,memory,width,height,sourceStride,allocation)) {
                     lastDirectCapture(memory,(uint32_t)width,(uint32_t)height,(uint32_t)sourceStride,allocation);
                     const uint64_t doneAbs=mach_absolute_time();
-                    /* G14-R4: Keep 165 Hz vsyncPllAnchor synchronized on direct scanout flips too. */
-                    if(gopVsyncPll)vsyncPllAnchor=doneAbs;
+                    /* W1-C: Never overwrite real HW DPU VSync IRQ anchor with arbitrary SW flip doneAbs. */
+                    if(gopVsyncPll) {
+                        const uint64_t hwIrqTs=elden_dpu_direct::lastVsyncTimestampAbs();
+                        if(hwIrqTs && doneAbs>=hwIrqTs && (doneAbs-hwIrqTs)<=vsyncInterval*16ull) {
+                            vsyncPllAnchor=hwIrqTs;
+                        } else if(!vsyncPllAnchor) {
+                            vsyncPllAnchor=doneAbs;
+                        }
+                    }
                     if(dispPacingReady) {
                         uint64_t doneNs=0;absolutetime_to_nanoseconds(doneAbs,&doneNs);
                         dispPacingLastDeadlineNs=elden_disp_pacer_next_deadline(&dispPacer,doneNs,doneNs);

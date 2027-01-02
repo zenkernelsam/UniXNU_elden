@@ -54,6 +54,18 @@ struct Control {
     /* Goal 14.2-Perf-A: Opt-in asymmetric DVFS (500 us up / 5 ms down / 45 us all-idle). */
     bool asymDvfs;
     bool allIdle;
+    /* W1-A: Scope cl5 inhibition strictly to actual SCMI/FastChannel hardware I/O
+     * instead of holding ScmiCl5Guard across every 20 ms idle governor step. */
+    void (*scmiGuard)(int delta) = nullptr;
+};
+struct ScmiGuardScope {
+    void (*fn)(int delta);
+    explicit ScmiGuardScope(Control *c) : fn(c ? c->scmiGuard : nullptr) {
+        if (fn) fn(1);
+    }
+    ~ScmiGuardScope() {
+        if (fn) fn(-1);
+    }
 };
 
 /* Goal 16.2-CPU-01: Unified thermal profile preserving 45.0 C battery wall.
@@ -440,7 +452,10 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     bool wasDirty=c->dirty[d];c->dirty[d]=true;
     if(c->fcActive[d]&&c->fcSet){
         const bool raising=(target>c->governor.domain[d].level);
-        c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
+        {
+            ScmiGuardScope guard(c);
+            c->fcSet(c->fcCtx,d,c->perf.domain[d].levels[target].value);
+        }
         ++c->sets;++c->fcSets;if(restore)++c->restoreSets;
         uint64_t at=now(c),rate=c->asymDvfs
             ? asymNextSetTicks(c->perf.channel.io.hz,c->perf.domain[d].rateLimitUs,raising,c->allIdle)
@@ -454,7 +469,11 @@ static inline bool request(Control *c,unsigned d,unsigned target,bool restore){
     }
     const bool raising=(target>c->governor.domain[d].level);
     c->permitSet=true;
-    scmi::Result result=scmi::levelSet(&c->perf,d,target);
+    scmi::Result result;
+    {
+        ScmiGuardScope guard(c);
+        result=scmi::levelSet(&c->perf,d,target);
+    }
     c->permitSet=false;
     ++c->sets;if(restore)++c->restoreSets;
     uint64_t at=now(c),rate=c->asymDvfs
@@ -497,7 +516,12 @@ static inline void confirm(Control *c){
     uint64_t at=now(c);if(at<c->nextRead)return;
     if(c->fcActive[c->pendingDomain]&&c->fcGet){
         unsigned d=c->pendingDomain;
-        uint32_t raw=c->fcGet(c->fcCtx,d),index=0;
+        uint32_t raw=0;
+        {
+            ScmiGuardScope guard(c);
+            raw=c->fcGet(c->fcCtx,d);
+        }
+        uint32_t index=0;
         c->nextRead=at+cpufreq::ticks(c->perf.channel.io.hz,2);
         if(scmi::levelIndex(c->perf.domain[d],raw,&index)){
             c->observed=index;
@@ -541,7 +565,12 @@ static inline void confirm(Control *c){
         fail(c,ConfirmationTimeout);c->phase=Held;
         return;
     }
-    uint32_t index=0,raw=0;scmi::Result r=scmi::levelGet(&c->perf,c->pendingDomain,&index,&raw);
+    uint32_t index=0,raw=0;
+    scmi::Result r;
+    {
+        ScmiGuardScope guard(c);
+        r=scmi::levelGet(&c->perf,c->pendingDomain,&index,&raw);
+    }
     c->nextRead=now(c)+c->minimumWindow;
     if(!scmi::ok(r)){
         bool transient=c->tolerateTransient&&r.error==scmi::kStatus&&
