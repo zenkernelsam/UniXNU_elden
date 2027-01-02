@@ -308,9 +308,10 @@ extern "C" void elden_battery_runtime_update(const EldenChargeRawSnapshot *raw,u
     EldenBatterySnapshot s;int rc=elden_battery_gate_update(&batteryReadiness,raw,&contract,age_ms,&s);
     if(rc){
         if(elden_tsens_level_tick)elden_tsens_level_tick();
-        /* Preserve gate progress: link-loss handling below resets it, whereas
-         * a first coherent sample needs the following cycle to confirm it. */
-        cacheTemperature(nullptr,0);
+        /* Preserve gate progress and cached battery temperature across transient
+         * holds (matches verified v4d libEldenPmicClient_v3.a hold-skip behavior;
+         * prevents transient Wi-Fi/PMIC admission drops). True link loss clears
+         * the cache in elden_battery_runtime_unavailable(). */
         if(battery)battery->unavailable(raw->epoch,rc);
         elden_battery_stats[0]=3;elden_battery_stats[7]=rc;
         char text[176];snprintf(text,sizeof(text),"\nELDEN_BATTERY held epoch=%u cycle=%u reason=%d confirmations=%u\n",raw->epoch,raw->cycle,rc,batteryReadiness.confirmations);

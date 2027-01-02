@@ -194,12 +194,50 @@ static void test_phase2_source_contracts() {
     std::printf("PASS all Goal 16.2B + G16.1-UX-02 source contracts\n");
 }
 
+static void test_p0_stageb_source_contracts() {
+    /* P0-1: BatteryRuntime.cpp must NOT clear temperatureCache on transient hold (if(rc)),
+     * while elden_battery_runtime_unavailable() MUST still clear it on true link loss. */
+    const auto bat = read_text("drivers/EldenPmicGlink/BatteryRuntime.cpp");
+    const auto updPos = bat.find("extern \"C\" void elden_battery_runtime_update(");
+    const auto unavPos = bat.find("extern \"C\" void elden_battery_runtime_unavailable(");
+    assert(updPos != std::string::npos && unavPos != std::string::npos && updPos < unavPos);
+    const auto holdStart = bat.find("if(rc){", updPos);
+    const auto holdEnd = bat.find("report(text);return;", holdStart);
+    assert(holdStart != std::string::npos && holdEnd != std::string::npos && holdEnd < unavPos);
+    const auto holdBlock = bat.substr(holdStart, holdEnd - holdStart);
+    assert(holdBlock.find("cacheTemperature(nullptr,0)") == std::string::npos);
+    const auto unavBlock = bat.substr(unavPos);
+    assert(unavBlock.find("cacheTemperature(nullptr,0)") != std::string::npos);
+
+    /* P0-2: XNU fullscreen pager patch in patches/xnu/elden-screen-class-21h461.patch */
+    const auto scp = read_text("patches/xnu/elden-screen-class-21h461.patch");
+    assert(scp.find("0x1cfa46000ULL") != std::string::npos);
+    assert(scp.find("0x19b2000ULL") != std::string::npos);
+    assert(scp.find("0x19b23d4ULL") != std::string::npos);
+    assert(scp.find("0xf1, 0x6d, 0xce, 0xf8") != std::string::npos);
+    assert(scp.find("0xf4, 0x0a, 0x00, 0x34") != std::string::npos);
+    assert(scp.find("0x17ffffd2u") != std::string::npos);
+    assert(scp.find("ELDEN_SB_FULLSCREEN") != std::string::npos);
+    assert(scp.find("elden-sb-fullscreen") != std::string::npos);
+
+    /* P0-3: Packaging script must be StageB-based with zero H39c base hardcoding */
+    const auto pkg = read_text("scripts/build_and_package_stage7_fullstack_g162ab_110g.py");
+    assert(pkg.find("stage7-fullstack-h39c-110g") == std::string::npos);
+    assert(pkg.find("com.apple.iokit.IOHIDEventDriver") != std::string::npos);
+    assert(pkg.find("0xfffffff005ab4ae0") != std::string::npos);
+    assert(pkg.find("0xfffffff004aaecfc") != std::string::npos);
+    assert(pkg.find("mac-address-wifi0") != std::string::npos);
+    assert(pkg.find("ELDEN_SB_FULLSCREEN") != std::string::npos);
+    std::printf("PASS all P0 StageB source contracts\n");
+}
+
 int main() {
     test_writebooster_and_deliverpool();
     test_period_estimator_and_pacing();
     test_charge_policy_no_0x61();
     test_wifi_11d_guard();
     test_phase2_source_contracts();
+    test_p0_stageb_source_contracts();
     std::printf("ALL GOAL 16.2B OFFLINE TESTS PASS\n");
     return 0;
 }

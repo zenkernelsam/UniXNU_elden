@@ -51,7 +51,7 @@
  			if (kr == KERN_SUCCESS) {
 --- a/bsd/vm/vm_unix.c
 +++ b/bsd/vm/vm_unix.c
-@@ -4285,4 +4285,115 @@
+@@ -4285,4 +4285,179 @@
  extern int fbdp_no_panic;
  SYSCTL_INT(_vm, OID_AUTO, fbdp_no_panic, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &fbdp_no_panic, 0, "");
  #endif /* MACH_ASSERT */
@@ -90,6 +90,48 @@
 +static uint32_t elden_sc_class = 11u;
 +static uint32_t elden_sc_logged = 0;
 +
++/* 21H461 SpringBoard -[SBApplication _classicModeFromSupportedTypes] fullscreen fix (G16.1-UX-02):
++ * dyld_shared_cache_arm64.25 (UUID F16DCEF8-C446-3805-9163-C0138E4DCAD1)
++ * VA 0x1cfa463d4 / fileoff 0x19b23d4 (page 0x19b2000, in-page 0x3d4):
++ * cbz w20, 0x1cfa46530 (0x34000af4) -> b 0x1cfa4631c (0x17ffffd2, SBApplicationClassicModeNone = 0).
++ * Paired with elden-screen-class=14 to keep the soft keyboard.
++ * Optional kill-switch: elden-sb-fullscreen=0 (default 1). */
++#define ELDEN_SB_PAGE_VMADDR   0x1cfa46000ULL
++#define ELDEN_SB_PAGE_FILEOFF  0x19b2000ULL
++#define ELDEN_SB_PAGE_SIZE     0x1000ULL
++#define ELDEN_SB_EDIT_FILEOFF  0x19b23d4ULL
++#define ELDEN_SB_SIG_LEN       16u
++static const uint8_t elden_sb_uuid[16] = {
++	0xf1, 0x6d, 0xce, 0xf8, 0xc4, 0x46, 0x38, 0x05,
++	0x91, 0x63, 0xc0, 0x13, 0x8e, 0x4d, 0xca, 0xd1
++};
++static const uint8_t elden_sb_stock[ELDEN_SB_SIG_LEN] = {
++	0xf4, 0x0a, 0x00, 0x34, 0x82, 0x0b, 0x45, 0x95,
++	0x40, 0x40, 0x60, 0x1e, 0x61, 0x40, 0x60, 0x1e
++};
++static uint32_t elden_sb_logged = 0;
++
++static int
++elden_sb_fullscreen_page(const void *src, void *dst, unsigned long long src_offset, __unused void *ops)
++{
++	uint8_t *out = (uint8_t *)dst;
++	bcopy(src, dst, ELDEN_SB_PAGE_SIZE);
++	if (src_offset <= ELDEN_SB_EDIT_FILEOFF &&
++	    ELDEN_SB_EDIT_FILEOFF + ELDEN_SB_SIG_LEN <= src_offset + ELDEN_SB_PAGE_SIZE) {
++		size_t off = (size_t)(ELDEN_SB_EDIT_FILEOFF - src_offset);
++		if (memcmp(out + off, elden_sb_stock, ELDEN_SB_SIG_LEN) == 0) {
++			uint32_t insn = 0x17ffffd2u;
++			memcpy(out + off, &insn, sizeof(insn));
++			if (!(os_atomic_or_orig(&elden_sb_logged, 1u, relaxed) & 1u)) {
++				printf("ELDEN_SB_FULLSCREEN patched=1\n");
++			}
++		} else if (!(os_atomic_or_orig(&elden_sb_logged, 2u, relaxed) & 2u)) {
++			printf("ELDEN_SB_FULLSCREEN patched=0 reason=page-bytes-mismatch off=0x%llx\n", src_offset);
++		}
++	}
++	return 0;
++}
++
 +static int
 +elden_screen_class_page(const void *src, void *dst, unsigned long long src_offset, __unused void *ops)
 +{
@@ -122,6 +164,7 @@
 +	uint64_t *range_offset, uint64_t *range_size)
 +{
 +	static int enabled = -1;
++	static int sb_enabled = -1;
 +	if (enabled < 0) {
 +		unsigned arg = 1u;
 +		(void)PE_parse_boot_argn("elden-screen-class", &arg, sizeof(arg));
@@ -132,7 +175,53 @@
 +			enabled = 1;
 +		}
 +	}
-+	if (!enabled || file_object == VM_OBJECT_NULL || vp == NULLVP) {
++	if (sb_enabled < 0) {
++		unsigned sb_arg = 1u;
++		(void)PE_parse_boot_argn("elden-sb-fullscreen", &sb_arg, sizeof(sb_arg));
++		sb_enabled = (sb_arg != 0u) ? 1 : 0;
++	}
++	if ((!enabled && !sb_enabled) || file_object == VM_OBJECT_NULL || vp == NULLVP) {
++		return MEMORY_OBJECT_NULL;
++	}
++	if (sb_enabled &&
++	    ELDEN_SB_PAGE_VMADDR >= unslid_address &&
++	    ELDEN_SB_PAGE_VMADDR + ELDEN_SB_PAGE_SIZE <= unslid_address + size &&
++	    ELDEN_SB_PAGE_FILEOFF >= file_offset &&
++	    ELDEN_SB_PAGE_FILEOFF + ELDEN_SB_PAGE_SIZE <= file_offset + size &&
++	    (ELDEN_SB_PAGE_VMADDR - unslid_address) == (ELDEN_SB_PAGE_FILEOFF - file_offset)) {
++		uint8_t sbhdr[ELDEN_SC_UUID_OFF + sizeof(elden_sb_uuid)];
++		int sb_resid = 0;
++		int sb_err = vn_rdwr(UIO_READ, vp, (caddr_t)sbhdr, (int)sizeof(sbhdr), 0, UIO_SYSSPACE,
++		    IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &sb_resid, current_proc());
++		if (sb_err == 0 && sb_resid == 0 &&
++		    memcmp(sbhdr, elden_sc_magic, sizeof(elden_sc_magic)) == 0 &&
++		    memcmp(sbhdr + ELDEN_SC_UUID_OFF, elden_sb_uuid, sizeof(elden_sb_uuid)) == 0) {
++			uint8_t sbsig[ELDEN_SB_SIG_LEN];
++			sb_resid = 0;
++			sb_err = vn_rdwr(UIO_READ, vp, (caddr_t)sbsig, (int)sizeof(sbsig), (off_t)ELDEN_SB_EDIT_FILEOFF,
++			    UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(vfs_context_current()), &sb_resid, current_proc());
++			if (sb_err == 0 && sb_resid == 0 && memcmp(sbsig, elden_sb_stock, sizeof(elden_sb_stock)) == 0) {
++				static int sb_cookie = 0;
++				struct pager_crypt_info sb_ci = {
++					.page_decrypt = elden_sb_fullscreen_page,
++					.crypt_end = NULL,
++					.crypt_ops = &sb_cookie,
++					.crypt_refcnt = 0,
++				};
++				memory_object_t sb_mo = apple_protect_pager_setup(
++					file_object, ELDEN_SB_PAGE_FILEOFF, ELDEN_SB_PAGE_FILEOFF,
++					&sb_ci, 0, ELDEN_SB_PAGE_SIZE, TRUE);
++				if (sb_mo != MEMORY_OBJECT_NULL) {
++					*range_offset = ELDEN_SB_PAGE_VMADDR - unslid_address;
++					*range_size = ELDEN_SB_PAGE_SIZE;
++					return sb_mo;
++				}
++			} else if (!(os_atomic_or_orig(&elden_sb_logged, 2u, relaxed) & 2u)) {
++				printf("ELDEN_SB_FULLSCREEN patched=0 reason=verify-mismatch err=%d\n", sb_err);
++			}
++		}
++	}
++	if (!enabled) {
 +		return MEMORY_OBJECT_NULL;
 +	}
 +	if (ELDEN_SC_PAGE_VMADDR < unslid_address ||
